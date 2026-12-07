@@ -239,6 +239,21 @@ def test_emit_with_prompt_redraws_only_when_interactive(capsys):
     assert output.startswith("\r\033[2K") and output.endswith("你：")
 
 
+def test_echo_user_line_replaces_terminal_echo_when_interactive(monkeypatch):
+    captured = io.StringIO()
+    got = []
+    with monkeypatch.context() as patch:
+        patch.setattr(cli_chat.sys, "stdout", captured)
+        cli_chat.echo_user_line(got.append, "还行", user_name="Danill", interactive=True)
+        assert got == ["Danill：还行"]
+        assert captured.getvalue().startswith("\033[1A\r\033[2K")
+
+        before = len(captured.getvalue())
+        cli_chat.echo_user_line(got.append, "还行", user_name="Danill", interactive=False)
+        assert len(captured.getvalue()) == before
+        assert got == ["Danill：还行", "Danill：还行"]
+
+
 def test_set_interactive_toggles_flag():
     try:
         assert cli_chat._interactive is False
@@ -495,6 +510,25 @@ def test_user_line_echoed_only_when_prompt_is_suppressed(make_core):
         if expected_count:
             assert prompts[1] == ""
         assert out.count("Danill：hi") == expected_count
+
+
+def test_suppressed_prompt_echo_clears_previous_line(make_core, monkeypatch):
+    core = make_core()
+    core.client = FakeClient(["回复"])
+    lines = iter(["", "还行", "/exit"])
+    captured = io.StringIO()
+    out = []
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli_chat.sys, "stdout", captured)
+        cli_chat.set_interactive(True)
+        try:
+            cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=out.append, user_name="Danill")
+        finally:
+            cli_chat.set_interactive(False)
+
+    assert out.count("Danill：还行") == 1
+    assert "\033[1A\r\033[2K" in captured.getvalue()
 
 
 def test_slash_command_output_has_no_speaker_prefix(make_core):
