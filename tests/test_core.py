@@ -272,13 +272,20 @@ def test_prompt_preview_does_not_write_log(make_core):
     assert core.client.calls == 2 and core.purify_client.calls == 0
 
 
-def test_build_core_wires_real_clients(tmp_path, example_yaml_path, monkeypatch):
+@pytest.mark.parametrize(("protocol", "client_type"), [
+    ("google", GeminiClient),
+    ("openai", OpenAICompatClient),
+])
+def test_build_core_wires_real_clients(tmp_path, example_yaml_path, monkeypatch, protocol, client_type):
     profiles = tmp_path / "profiles"
     _write_profiles(profiles)
     cfg = yaml.safe_load(example_yaml_path.read_text(encoding="utf-8"))
     cfg["paths"] = {"memory_dir": str(profiles), "db_path": str(tmp_path / "episodic.db")}
     cfg["api_keys"].update(gemini="unused-test-key", glm="unused-test-key")
     cfg["models"].update(main_chat="test-main", fast_worker_a="test-purify")
+    if protocol == "openai":
+        cfg["models"]["main_chat_protocol"] = protocol
+        cfg["endpoints"]["gemini"] = "http://fake"
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
 
@@ -288,8 +295,12 @@ def test_build_core_wires_real_clients(tmp_path, example_yaml_path, monkeypatch)
     monkeypatch.setattr(cli_chat, "FastEmbedEmbedder", blocked)
     core = cli_chat.build_core(path, embedder=FakeEmbedder(8))
     with core.store:
-        assert isinstance(core.client, GeminiClient)
+        assert isinstance(core.client, client_type)
+        if protocol == "openai":
+            assert core.client.base_url == "http://fake"
+            assert core.client.disable_thinking_kwargs is True
         assert isinstance(core.purify_client, OpenAICompatClient)
+        assert core.purify_client.disable_thinking_kwargs is True
         assert core.pager._client is core.purify_client
         assert core.client.model == "test-main"
         assert core.purify_client.model == "test-purify"

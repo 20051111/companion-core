@@ -113,6 +113,26 @@ def test_openai_compat_explicitly_disables_thinking(fake_config, base_url):
         assert "base_url" not in captured
 
 
+def test_openai_compat_can_omit_thinking_kwargs(fake_config):
+    sdk = _RecordingSDK()
+    captured = {}
+
+    def create(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+    sdk.chat.completions.create = create
+    client = OpenAICompatClient(
+        api_key=fake_config.api_keys.glm, model=fake_config.models.fast_worker_a,
+        disable_thinking_kwargs=False, client_factory=lambda **kw: sdk,
+    )
+    assert client.chat(**_call_args()) == "ok"
+    assert "reasoning_effort" not in captured
+    assert "extra_body" not in captured
+    assert captured["model"] == fake_config.models.fast_worker_a
+    assert captured["messages"][-1] == {"role": "user", "content": "c"}
+
+
 def test_fake_client_semantics():
     client = FakeClient(["r1", "r2"])
     assert client.chat(**_call_args()) == "r1"

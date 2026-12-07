@@ -1,4 +1,4 @@
-"""统一聊天客户端协议（D14）与三个实现；所有真实调用显式关闭 Thinking。"""
+"""统一聊天客户端协议（D14）与三个实现；默认显式关闭 Thinking。"""
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -88,6 +88,7 @@ class OpenAICompatClient:
         model: str,
         base_url: str = "",
         provider: str = "",
+        disable_thinking_kwargs: bool = True,
         client_factory: Callable[..., Any] | None = None,
     ) -> None:
         if api_key.strip() == "":
@@ -97,6 +98,7 @@ class OpenAICompatClient:
         self.model = model
         self.base_url = base_url
         self.provider = provider
+        self.disable_thinking_kwargs = disable_thinking_kwargs
         self._client_factory = client_factory
         self._client: Any | None = None
 
@@ -117,13 +119,12 @@ class OpenAICompatClient:
         messages = [{"role": "system", "content": system_instruction}]
         messages.extend({"role": message["role"], "content": message["text"]} for message in history)
         messages.append({"role": "user", "content": user_text})
+        kwargs: dict[str, Any] = {"model": self.model, "messages": messages}
+        if self.disable_thinking_kwargs:
+            kwargs["reasoning_effort"] = "none"
+            kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
         try:
-            response = self._get_client().chat.completions.create(
-                model=self.model,
-                messages=messages,
-                reasoning_effort="none",
-                extra_body={"thinking": {"type": "disabled"}},
-            )
+            response = self._get_client().chat.completions.create(**kwargs)
         except Exception as exc:
             raise LLMError(f"openai-compat call failed: {exc}") from exc
         text = response.choices[0].message.content
