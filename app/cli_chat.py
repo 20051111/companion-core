@@ -212,11 +212,16 @@ def run_repl(
     pending: queue.Queue[str | None] = queue.Queue()
     output_lock = threading.Lock()
     awaiting_input = threading.Event()
+    processing = threading.Event()
+    prompt_visible = threading.Event()
 
     def emit(message: str) -> None:
         with output_lock:
             emit_with_prompt(
-                output_fn, message, interactive=_interactive, awaiting_input=awaiting_input.is_set()
+                output_fn,
+                message,
+                interactive=_interactive,
+                awaiting_input=awaiting_input.is_set() and prompt_visible.is_set(),
             )
 
     def consume() -> None:
@@ -224,9 +229,9 @@ def run_repl(
             text = pending.get()
             if text is None:
                 return
-            stripped = text.strip()
-
+            processing.set()
             try:
+                stripped = text.strip()
                 if not stripped.startswith("/"):
                     for bubble in core.handle_turn(text):
                         emit(bubble)
@@ -254,18 +259,30 @@ def run_repl(
                     emit(f"未知命令：{command}")
             except (CoreError, LLMError) as exc:
                 emit(f"错误：{exc}")
+            finally:
+                processing.clear()
 
     worker = threading.Thread(target=consume, name="companion-repl-worker")
     worker.start()
     stopping = False
+    just_empty = False
     try:
         while not stopping:
             try:
+                busy = processing.is_set() or not pending.empty()
+                show_prompt = not busy and not just_empty
+                prompt = PROMPT if show_prompt else ""
+                if show_prompt:
+                    prompt_visible.set()
+                else:
+                    prompt_visible.clear()
                 awaiting_input.set()
                 try:
-                    text = input_fn(PROMPT)
+                    text = input_fn(prompt)
                 finally:
                     awaiting_input.clear()
+                    prompt_visible.clear()
+                just_empty = not text.strip()
                 parts = text.split(maxsplit=1)
                 if parts:
                     stopping = parts[0] in {"/exit", "/quit"}
