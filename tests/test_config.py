@@ -43,16 +43,17 @@ def _get(cfg, dotted_path):
 def _mutate(example_yaml_path, tmp_path):
     template = _load_template_yaml(example_yaml_path)
 
-    def load_mutated(dotted_path, value):
+    def load_mutated(dotted_path, value, *additional_updates):
         updated = deepcopy(template)
-        parent = updated
-        *groups, name = dotted_path.split(".")
-        for group in groups:
-            parent = parent[group]
-        if value is _DELETE:
-            del parent[name]
-        else:
-            parent[name] = value
+        for path, new_value in ((dotted_path, value), *additional_updates):
+            parent = updated
+            *groups, name = path.split(".")
+            for group in groups:
+                parent = parent[group]
+            if new_value is _DELETE:
+                del parent[name]
+            else:
+                parent[name] = new_value
         source = tmp_path / "config.yaml"
         source.write_text(yaml.safe_dump(updated, allow_unicode=True), encoding="utf-8")
         return load_config(source, repo_root=tmp_path)
@@ -60,13 +61,13 @@ def _mutate(example_yaml_path, tmp_path):
     return load_mutated
 
 
-def test_template_has_exactly_39_leaves(example_yaml_path):
+def test_template_has_exactly_41_leaves(example_yaml_path):
     template = _load_template_yaml(example_yaml_path)
     assert set(template) == {
         "paths", "api_keys", "endpoints", "models", "window", "retrieval", "pager", "logging", "timezone",
     }
     leaves = dict(_leaves(template))
-    assert len(leaves) == 39
+    assert len(leaves) == 41
     assert {path for path, value in leaves.items() if isinstance(value, list)} == {
         "retrieval.anchor_phrases.recall", "retrieval.anchor_phrases.decision", "pager.categories",
     }
@@ -76,7 +77,7 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
     template_leaves = dict(_leaves(_load_template_yaml(example_yaml_path)))
     declared = list(iter_leaf_fields())
     dataclass_leaves = dict(declared)
-    assert len(declared) == 39
+    assert len(declared) == 41
     assert template_leaves.keys() == dataclass_leaves.keys()
     assert list(dataclass_leaves) == list(template_leaves)
     for path, value in template_leaves.items():
@@ -101,6 +102,8 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "models.main_chat": "",
         "models.fast_worker_a": "",
         "models.fast_worker_b": "",
+        "models.main_chat_protocol": "google",
+        "models.disable_thinking_kwargs": True,
         "models.embedding": "BAAI/bge-m3",
         "window.hard_limit_tokens": 35000,
         "window.evict_target_tokens": 15000,
@@ -130,7 +133,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "logging.file": "",
         "timezone": "Asia/Shanghai",
     }
-    assert len(expected) == 39
+    assert len(expected) == 41
     for path, value in expected.items():
         assert _get(cfg, path) == value, path
     assert isinstance(cfg.window.hard_limit_tokens, int)
@@ -175,6 +178,8 @@ def test_empty_strings_are_allowed_at_config_layer(example_yaml_path, monkeypatc
     ("api_keys.gemini", True),
     ("endpoints.glm", None),
     ("models.fast_worker_a", 3),
+    ("models.disable_thinking_kwargs", "true"),
+    ("models.main_chat_protocol", True),
 ])
 def test_type_error_raises_config_error(path, value, _mutate):
     with pytest.raises(ConfigError) as error:
@@ -204,6 +209,7 @@ def test_type_error_raises_config_error(path, value, _mutate):
     ("pager.purify_max_retries", -1),
     ("pager.dedup_threshold", 1.1),
     ("models.embedding", ""),
+    ("models.main_chat_protocol", "grpc"),
     ("window.token_estimator", ""),
     ("window.tiktoken_encoding", ""),
     ("timezone", ""),
@@ -212,6 +218,14 @@ def test_out_of_range_raises_config_error(path, value, _mutate):
     with pytest.raises(ConfigError) as error:
         _mutate(path, value)
     assert path in str(error.value)
+
+
+def test_openai_protocol_requires_endpoint(_mutate):
+    with pytest.raises(ConfigError, match=r"endpoints\.gemini"):
+        _mutate("models.main_chat_protocol", "openai")
+    cfg = _mutate("models.main_chat_protocol", "openai", ("endpoints.gemini", "http://x"))
+    assert cfg.models.main_chat_protocol == "openai"
+    assert cfg.endpoints.gemini == "http://x"
 
 
 def test_weights_not_conserved_raises(_mutate):

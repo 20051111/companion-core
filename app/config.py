@@ -41,6 +41,8 @@ class ModelsCfg:
     main_chat: str
     fast_worker_a: str
     fast_worker_b: str
+    main_chat_protocol: str
+    disable_thinking_kwargs: bool
     embedding: str
 
 
@@ -162,6 +164,8 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
         if path in {"models.embedding", "window.token_estimator", "window.tiktoken_encoding", "timezone"}:
             if not value.strip():
                 raise ConfigError(f"{path}: expected a non-empty string")
+        if path == "models.main_chat_protocol" and value not in ("google", "openai"):
+            raise ConfigError(f"{path}: must be 'google' or 'openai'")
         if path == "logging.level":
             value = value.upper()
             if value not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
@@ -173,6 +177,11 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
                     return str((root / candidate).resolve())
             except (OSError, RuntimeError, ValueError) as exc:
                 raise ConfigError(f"{path}: {exc}") from exc
+        return value
+
+    if kind is bool:
+        if not isinstance(value, bool):
+            raise ConfigError(f"{path}: expected a boolean")
         return value
 
     if kind is int:
@@ -225,4 +234,6 @@ def load_config(path: str | Path, *, repo_root: str | Path | None = None) -> Con
         raise ConfigError(
             "retrieval.weight_sim, retrieval.weight_recency, retrieval.weight_importance: must sum to 1"
         )
+    if cfg.models.main_chat_protocol == "openai" and not cfg.endpoints.gemini:
+        raise ConfigError("endpoints.gemini: required when models.main_chat_protocol is 'openai'")
     return cfg

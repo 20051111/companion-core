@@ -38,12 +38,20 @@ def build_core(
     config_path: str | Path | None = None, *, embedder: Embedder | None = None,
 ) -> CompanionCore:
     cfg = load_config("config.yaml" if config_path is None else config_path)
-    client = GeminiClient(
-        api_key=cfg.api_keys.gemini, model=cfg.models.main_chat, endpoint=cfg.endpoints.gemini,
-    )
+    if cfg.models.main_chat_protocol == "google":
+        client = GeminiClient(
+            api_key=cfg.api_keys.gemini, model=cfg.models.main_chat, endpoint=cfg.endpoints.gemini,
+        )
+    else:
+        client = OpenAICompatClient(
+            api_key=cfg.api_keys.gemini, model=cfg.models.main_chat,
+            base_url=cfg.endpoints.gemini, provider="gemini",
+            disable_thinking_kwargs=cfg.models.disable_thinking_kwargs,
+        )
     purify_client = OpenAICompatClient(
         api_key=cfg.api_keys.glm, model=cfg.models.fast_worker_a,
         base_url=cfg.endpoints.glm, provider="glm",
+        disable_thinking_kwargs=cfg.models.disable_thinking_kwargs,
     )
     if embedder is None:
         embedder = FastEmbedEmbedder(cfg.models.embedding)

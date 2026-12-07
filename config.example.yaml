@@ -33,6 +33,8 @@ models:
   main_chat: ""                 # 主对话（Gemini 4 Hydrogen）真实 model id —— S6 实测回填
   fast_worker_a: ""             # 重文本代谢（GLM-5.4）真实 model id —— S6 实测回填
   fast_worker_b: ""             # 高频嗅探/灾备（MiniMax-M4）真实 model id —— S6 实测回填
+  main_chat_protocol: google   # 主对话协议：google（原生 SDK，默认，支持全模态）| openai（任意 OpenAI 兼容 /chat/completions，此时 endpoints.gemini 必填）
+  disable_thinking_kwargs: true # openai 协议下是否传 reasoning_effort="none" + extra_body.thinking.disabled；严格服务商拒绝未知字段时改 false
   embedding: BAAI/bge-m3        # 本地 CPU，向量维度由 embedder 运行时探测
 
 # ---------- 活跃窗口与换页阈值（生产值） ----------
