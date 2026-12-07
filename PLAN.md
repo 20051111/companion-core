@@ -193,7 +193,7 @@
 - [x] S1 原始日志与 SQLite 存储
 - [x] S1.5 LLM 客户端协议与 Fake 注入
 - [x] S2 Embedding 与三层漏斗检索
-- [ ] S3 XML 语义边界与缓存锁死拼装
+- [x] S3 XML 语义边界与缓存锁死拼装
 - [ ] S4 35k/15k 换页与提纯入库
 - [ ] S5 `handle_turn` 与终端外壳
 - [ ] S6 端到端实测（integration，非 L3）
@@ -208,6 +208,8 @@
 | S1.5 | 返工 1 轮（任务单事实错） | 任务单写的 Gemini `contents` 扁平 `{role, text}` 会被真实 SDK 拒绝（`Content.text: Extra inputs are not permitted`），改为 `gt.Content(role, parts=[gt.Part(text)])`，L3 停手正确 |
 | S2 | **PLAN 断言 2 笔误** | 原文「长度 4 → 触发检索；长度 5 → 不检索」与 `ARCHITECTURE.md` §5.1「`<= 4` 跳过」相反（同句括号已写「严格按 `<= 4` 判定」）。**按 ARCHITECTURE 执行**：长度 4 不检索、长度 5 检索；测试按此口径 |
 | S2 | 任务单口径澄清 | 回溯锚点命中时：有效门槛**替换**为 `recall_anchor_sim_threshold`，候选走同一双通道排序，仅名额扩至 `recall_anchor_top_k`，不做二次补位 |
+| S3 | **依赖补齐（L2 自行批准）** | `requirements.txt` 新增 `tzdata>=2024.1`：D11 要求 `<turn_context>` 按 `config.timezone` 本地时区展示，stdlib `zoneinfo` 在 Windows 上无此包会抛 `ZoneInfoNotFoundError`（已实测）。纯数据包、零网络、零副作用，不属架构变更 |
+| S3 | 返工 1 轮（任务单口径） | 模板 `<soul>\n{…}\n</soul>` 两侧换行与「`.text == 原文`」断言冲突；裁决：模板字节保持，断言改为 `.text == "\n" + 原文 + "\n"`（不用 strip），另加模板字节全等断言 |
 
 （以下由 L2 追加）
 
