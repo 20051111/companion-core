@@ -1,0 +1,296 @@
+"""Offline Stage 5 acceptance tests for the conversation core and CLI."""
+
+import ast
+import inspect
+import json
+from contextlib import ExitStack
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+from app import cli_chat
+from app.config import load_config
+from app.context_builder import ContextBuilder
+from app.core import CompanionCore, CoreError, configure, handle_turn, split_bubbles
+from app.embedder import FakeEmbedder
+from app.llm import FakeClient, GeminiClient, OpenAICompatClient
+from app.memory_pager import MemoryPager, estimate_tokens
+from app.rawlog import RawLog
+from app.retrieval import Retriever
+from app.store import Store
+
+
+def _clock() -> int:
+    return 1765121400
+
+
+def _write_profiles(directory):
+    directory.mkdir(parents=True)
+    (directory / "SOUL.md").write_text("静态角色", encoding="utf-8")
+    (directory / "USER.md").write_text("静态档案", encoding="utf-8")
+
+
+def _read_jsonl(raw_log):
+    return [json.loads(line) for line in raw_log.path.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.fixture
+def make_core(tmp_path, example_yaml_path):
+    with ExitStack() as stack:
+        def build(name="core", *, replies=("ok|||fine",), purify_replies=("[]",), full_window=False):
+            root = tmp_path / name
+            profiles = root / "profiles"
+            _write_profiles(profiles)
+            cfg = load_config(example_yaml_path, repo_root=root)
+            raw_log = RawLog(profiles / "raw_logs.jsonl", clock=_clock)
+            if full_window:
+                for index, role in enumerate(("user", "assistant", "user", "assistant")):
+                    raw_log.append(role, f"message {index}:" + " word" * 38)
+                cfg = replace(cfg, window=replace(cfg.window, hard_limit_tokens=50, evict_target_tokens=20))
+            store = stack.enter_context(Store(root / "episodic.db", categories=cfg.pager.categories, clock=_clock))
+            embedder = FakeEmbedder(8)
+            client = FakeClient(replies)
+            purify_client = FakeClient(purify_replies)
+            retriever = Retriever(store=store, embedder=embedder, retrieval_cfg=cfg.retrieval, clock=_clock)
+            context_builder = ContextBuilder(
+                raw_log=raw_log, store=store, retriever=retriever, memory_dir=profiles,
+                timezone_name=cfg.timezone, clock=_clock,
+            )
+            pager = MemoryPager(
+                raw_log=raw_log, store=store, embedder=embedder, client=purify_client,
+                config=cfg, clock=_clock, purify_instruction=cli_chat.PURIFY_INSTRUCTION,
+            )
+            return CompanionCore(
+                config=cfg, raw_log=raw_log, store=store, retriever=retriever,
+                context_builder=context_builder, client=client, pager=pager, purify_client=purify_client,
+            )
+
+        yield build
+
+
+def test_handle_turn_signature_contract(make_core):
+    signature = inspect.signature(handle_turn)
+    assert str(signature) == "(text: str, media: list | None = None) -> list[str]"
+    core = make_core(replies=("ok", "ok"))
+    assert inspect.signature(core.handle_turn) == signature
+    assert core.handle_turn("hi", media=None) == core.handle_turn("hi", media=[]) == ["ok"]
+    assert [line["media_refs"] for line in _read_jsonl(core.raw_log)] == [[], [], [], []]
+
+
+def test_split_bubbles_rules():
+    cases = {
+        "a|||||b": ["a", "b"], "a|||b|||c": ["a", "b", "c"], "hello": ["hello"],
+        "": [], "|||": [], "  x ||| y  ": ["x", "y"], "|||  ||| x | y || z |||": ["x | y || z"],
+    }
+    for text, expected in cases.items():
+        assert split_bubbles(text) == expected
+
+
+def test_log_double_write_and_d12_raw_reply(make_core):
+    original_reply = "  first|||||second\n"
+    core = make_core(replies=(original_reply,))
+    text = "  刚到家 & 喝杯水  "
+    assert core.raw_log.read_all() == []
+    assert core.handle_turn(text) == ["first", "second"]
+    user, assistant = _read_jsonl(core.raw_log)
+    assert [user["role"], assistant["role"]] == ["user", "assistant"]
+    assert [user["msg_id"], assistant["msg_id"]] == [1, 2]
+    assert user["text"] == text
+    assert assistant["text"] == original_reply
+    _, history, user_text = core.client.call_log[0]
+    assert history == ()
+    assert "<recalled_memories>" in user_text
+    assert user_text.endswith("  刚到家 &amp; 喝杯水  ")
+
+
+def test_media_refs_passthrough(make_core):
+    core = make_core(replies=("ok", "ok", "ok"))
+    refs = ["memory/media/a.png"]  # Opaque paths, not opened by the core.
+    core.handle_turn("图", media=refs)
+    core.handle_turn("无图")
+    core.handle_turn("空图", media=[])
+    lines = _read_jsonl(core.raw_log)
+    assert [line["media_refs"] for line in lines[::2]] == [refs, [], []]
+    assert [line["media_refs"] for line in lines[1::2]] == [[], [], []]
+
+
+def test_single_llm_call_per_turn(make_core):
+    core = make_core()
+    assert core.handle_turn("请记住这个上下文") == ["ok", "fine"]
+    assert core.client.calls == 1
+    assert core.purify_client.calls == 0
+
+
+def test_d9_log_discipline_across_app(repo_root):
+    forbidden = {"loguru", "structlog", "logbook"}
+    for path in (repo_root / "app").rglob("*.py"):
+        source = path.read_text(encoding="utf-8")
+        if path.name != "cli_chat.py":
+            assert "print(" not in source, path
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                assert all(alias.name.split(".")[0] not in forbidden for alias in node.names), path
+            if isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module.split(".")[0] not in forbidden, path
+
+
+def test_evict_hook_after_reply_and_failure_isolated(make_core, caplog):
+    facts = [{"fact": "用户习惯睡前阅读", "category": "fact", "importance": 3}]
+    success = make_core("success", full_window=True, purify_replies=(json.dumps(facts),))
+    failure = make_core("failure", full_window=True, purify_replies=("bad", "bad"))
+    exception = make_core("exception", full_window=True)
+    observed = []
+
+    def raise_after_reading_log():
+        observed.extend(_read_jsonl(exception.raw_log))
+        raise RuntimeError("pager unavailable")
+
+    exception.pager = SimpleNamespace(evict=raise_after_reading_log)
+    for core in (success, failure, exception):
+        before = _read_jsonl(core.raw_log)
+        assert len(before) == 4
+        assert core.handle_turn("再来一句") == ["ok", "fine"]
+        after = _read_jsonl(core.raw_log)
+        assert len(after) == 6 and after[:4] == before
+        assert [(m["msg_id"], m["role"], m["text"]) for m in after[4:]] == [
+            (5, "user", "再来一句"), (6, "assistant", "ok|||fine"),
+        ]
+        assert core.client.calls == 1
+    assert success.purify_client.calls == 1
+    assert success.store.count() == len(facts)
+    assert success.stats()["active_cursor_id"] > 0
+    assert failure.purify_client.calls == 2
+    assert failure.store.count() == 0
+    assert failure.stats()["active_cursor_id"] == 0
+    assert observed == _read_jsonl(exception.raw_log)
+    assert "Memory paging failed after reply" in caplog.text
+
+
+def test_slash_commands_never_call_model(make_core):
+    core = make_core()
+    keyword = "offline diagnostic keyword"
+    core.store.insert("测试记忆", FakeEmbedder(8).embed([keyword])[0])
+    lines = iter(["/stats", "/evict", f"/search {keyword}", "/prompt"])
+    output = []
+    cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append)
+    assert core.client.calls == core.purify_client.calls == 0
+    assert len(output) == 4
+    assert "below_threshold" in output[1]
+    assert "测试记忆" in output[2] and "cosine=1.000" in output[2]
+    for tag in ("soul", "user_profile", "recalled_memories", "turn_context"):
+        assert f"<{tag}>" in output[3]
+    assert core.raw_log.read_all() == []
+
+
+def test_stats_output_fields(make_core):
+    core = make_core()
+    core.raw_log.append("user", "a previous conversation")
+    core.raw_log.append("assistant", "old reply")
+    core.store.set_active_cursor(2)
+    core.raw_log.append("user", "still active")
+    core.store.insert("测试记忆", FakeEmbedder(8).embed(["测试记忆"])[0])
+    tokens = estimate_tokens(
+        "still active", token_estimator=core.config.window.token_estimator,
+        tiktoken_encoding=core.config.window.tiktoken_encoding,
+    )
+    expected = {"window_tokens": tokens, "active_cursor_id": 2, "memory_count": 1}
+    assert core.stats() == expected
+    lines = iter(["/stats", "/quit"])
+    output = []
+    cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append)
+    assert len(output) == 1
+    for field, value in expected.items():
+        assert f"{field}: {value}" in output[0]
+
+
+def test_repl_handles_empty_ctrl_c_eof(make_core):
+    core = make_core()
+    output = []
+    lines = iter(["", "   ", "  一句完整对话  "])
+
+    def read_then_eof(_):
+        try:
+            return next(lines)
+        except StopIteration as exc:
+            raise EOFError from exc
+
+    cli_chat.run_repl(core, input_fn=read_then_eof, output_fn=output.append)
+    assert output == ["ok", "fine"]
+    before = _read_jsonl(core.raw_log)
+    assert [m["text"] for m in before] == ["  一句完整对话  ", "ok|||fine"]
+
+    def interrupt(_):
+        raise KeyboardInterrupt
+
+    cli_chat.run_repl(core, input_fn=interrupt, output_fn=output.append)
+    assert _read_jsonl(core.raw_log) == before
+    assert core.client.calls == 1
+
+
+def test_module_level_handle_turn_requires_configure(make_core):
+    configure(None)
+    with pytest.raises(CoreError, match="not configured"):
+        handle_turn("hello")
+    core = make_core()
+    try:
+        configure(core)
+        assert handle_turn("hi", ["a.png"]) == ["ok", "fine"]
+        assert _read_jsonl(core.raw_log)[0]["media_refs"] == ["a.png"]
+    finally:
+        configure(None)
+
+
+def test_d13_no_duplicate_estimate_tokens(repo_root):
+    definitions = []
+    for path in (repo_root / "app").rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "estimate_tokens":
+                definitions.append(path.name)
+    assert definitions == ["memory_pager.py"]
+
+
+def test_prompt_preview_does_not_write_log(make_core):
+    core = make_core(replies=("first", "second"))
+    initial = core.prompt_preview()
+    assert core.raw_log.read_all() == []
+    core.handle_turn("hello & goodbye")
+    core.handle_turn("next <message>")
+    before = _read_jsonl(core.raw_log)
+    last = core.prompt_preview()
+    assert _read_jsonl(core.raw_log) == before
+    system_instruction, history, user_text = core.client.call_log[-1]
+    assert last == {
+        "system_instruction": system_instruction,
+        "history": list(history),
+        "user_text": user_text,
+        "tags": ["soul", "user_profile", "recalled_memories", "turn_context"],
+    }
+    assert initial["system_instruction"] == system_instruction
+    assert last["user_text"].endswith("next &lt;message&gt;")
+    assert core.client.calls == 2 and core.purify_client.calls == 0
+
+
+def test_build_core_wires_real_clients(tmp_path, example_yaml_path, monkeypatch):
+    profiles = tmp_path / "profiles"
+    _write_profiles(profiles)
+    cfg = yaml.safe_load(example_yaml_path.read_text(encoding="utf-8"))
+    cfg["paths"] = {"memory_dir": str(profiles), "db_path": str(tmp_path / "episodic.db")}
+    cfg["api_keys"].update(gemini="unused-test-key", glm="unused-test-key")
+    cfg["models"].update(main_chat="test-main", fast_worker_a="test-purify")
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+
+    def blocked(*args, **kwargs):
+        pytest.fail("FastEmbed must not be constructed with an injected embedder")
+
+    monkeypatch.setattr(cli_chat, "FastEmbedEmbedder", blocked)
+    core = cli_chat.build_core(path, embedder=FakeEmbedder(8))
+    with core.store:
+        assert isinstance(core.client, GeminiClient)
+        assert isinstance(core.purify_client, OpenAICompatClient)
+        assert core.pager._client is core.purify_client
+        assert core.client.model == "test-main"
+        assert core.purify_client.model == "test-purify"
+        assert core.raw_log.read_all() == []

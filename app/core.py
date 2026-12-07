@@ -1,0 +1,131 @@
+"""Protocol-independent conversation flow and local diagnostics."""
+
+import logging
+import re
+
+from app.config import Config
+from app.context_builder import BuiltContext, ContextBuildError, ContextBuilder
+from app.llm import ChatClient
+from app.memory_pager import EvictResult, MemoryPager, PagerError, estimate_tokens
+from app.rawlog import RawLog, RawLogError
+from app.retrieval import Hit, RetrievalError, Retriever
+from app.store import Store, StoreError
+
+logger = logging.getLogger(__name__)
+
+_PROMPT_TAGS = ("soul", "user_profile", "recalled_memories", "turn_context")
+
+
+class CoreError(Exception):
+    """The core is unconfigured or a local conversation operation failed."""
+
+
+def split_bubbles(text: str) -> list[str]:
+    return [bubble for part in re.split(r"\|{3,}", text) if (bubble := part.strip())]
+
+
+class CompanionCore:
+    def __init__(
+        self,
+        *,
+        config: Config,
+        raw_log: RawLog,
+        store: Store,
+        retriever: Retriever,
+        context_builder: ContextBuilder,
+        client: ChatClient,
+        pager: MemoryPager,
+        purify_client: ChatClient | None = None,
+    ) -> None:
+        self.config = config
+        self.raw_log = raw_log
+        self.store = store
+        self.retriever = retriever
+        self.context_builder = context_builder
+        self.client = client
+        self.pager = pager
+        self.purify_client = purify_client
+        self._last_prompt: BuiltContext | None = None
+
+    def handle_turn(self, text: str, media: list | None = None) -> list[str]:
+        try:
+            self.raw_log.append("user", text, media_refs=media)
+            prompt = self.context_builder.build(text)
+            reply = self.client.chat(
+                system_instruction=prompt.system_instruction,
+                history=prompt.history,
+                user_text=prompt.user_text,
+            )
+            self.raw_log.append("assistant", reply)
+        except (RawLogError, ContextBuildError, RetrievalError, StoreError) as exc:
+            raise CoreError(str(exc)) from exc
+
+        self._last_prompt = prompt
+        try:
+            self.pager.evict()
+        except Exception:
+            # Paging is best-effort: the reply and both raw messages are already saved.
+            logger.exception("Memory paging failed after reply")
+        return split_bubbles(reply)
+
+    def stats(self) -> dict[str, int]:
+        window = self.config.window
+        try:
+            cursor = self.store.get_active_cursor()
+            tokens = sum(
+                estimate_tokens(
+                    message.text,
+                    token_estimator=window.token_estimator,
+                    tiktoken_encoding=window.tiktoken_encoding,
+                )
+                for message in self.raw_log.active_window(cursor)
+            )
+            return {
+                "window_tokens": tokens,
+                "active_cursor_id": cursor,
+                "memory_count": self.store.count(),
+            }
+        except (RawLogError, StoreError, PagerError) as exc:
+            raise CoreError(str(exc)) from exc
+
+    def evict(self) -> EvictResult:
+        """Run one paging attempt using the configured threshold."""
+        try:
+            return self.pager.evict()
+        except (RawLogError, StoreError, PagerError) as exc:
+            raise CoreError(str(exc)) from exc
+
+    def search(self, query_text: str) -> list[Hit]:
+        try:
+            return self.retriever.search(query_text)
+        except (RetrievalError, StoreError) as exc:
+            raise CoreError(str(exc)) from exc
+
+    def prompt_preview(self) -> dict:
+        """Inspect the last completed turn's prompt, or preview an empty input."""
+        try:
+            prompt = self._last_prompt if self._last_prompt is not None else self.context_builder.build("")
+        except (RawLogError, ContextBuildError, RetrievalError, StoreError) as exc:
+            raise CoreError(str(exc)) from exc
+        return {
+            "system_instruction": prompt.system_instruction,
+            "history": [message.copy() for message in prompt.history],
+            "user_text": prompt.user_text,
+            "tags": list(_PROMPT_TAGS),
+        }
+
+
+_default_core: CompanionCore | None = None
+
+
+def configure(core: CompanionCore | None) -> None:
+    """Install (or clear) the instance used by the module-level adapter."""
+    global _default_core
+    _default_core = core
+
+
+def handle_turn(text: str, media: list | None = None) -> list[str]:
+    core = _default_core
+    if core is None:
+        raise CoreError("CompanionCore is not configured")
+    return core.handle_turn(text, media)
