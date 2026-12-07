@@ -3,6 +3,7 @@
 import ast
 import inspect
 import json
+import logging
 from contextlib import ExitStack
 from dataclasses import replace
 from types import SimpleNamespace
@@ -121,6 +122,19 @@ def test_single_llm_call_per_turn(make_core):
     assert core.handle_turn("请记住这个上下文") == ["ok", "fine"]
     assert core.client.calls == 1
     assert core.purify_client.calls == 0
+
+
+def test_configure_logging_silences_http_clients(tmp_path, example_yaml_path):
+    cfg = load_config(example_yaml_path, repo_root=tmp_path)
+    noisy_loggers = ("httpx", "httpcore", "openai", "urllib3")
+    try:
+        cli_chat._configure_logging(cfg.logging)
+        for name in noisy_loggers:
+            assert logging.getLogger(name).level == logging.WARNING
+        assert logging.getLogger("app.core").level == logging.NOTSET
+    finally:
+        for name in noisy_loggers:
+            logging.getLogger(name).setLevel(logging.NOTSET)
 
 
 def test_d9_log_discipline_across_app(repo_root):
