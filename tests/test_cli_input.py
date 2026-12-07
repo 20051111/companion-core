@@ -1,0 +1,440 @@
+"""Offline tests of the Windows REPL line editor; no real console or key reads."""
+
+import io
+import os
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from app import cli_chat
+from app.core import CoreError
+from tests.test_core import _BlockingFirstChat, make_core  # noqa: F401
+
+CLEAR = "\r\033[2K"
+UP_CLEAR = "\033[1A" + CLEAR
+PROMPT = "你："
+
+
+def _wait(event):
+    assert event.wait(timeout=5), "expected event did not arrive"
+
+
+def _unexpected(*args):
+    pytest.fail(f"unexpected call: {args!r}")
+
+
+@pytest.fixture
+def terminal(monkeypatch):
+    monkeypatch.setattr(cli_chat, "_interactive", True)
+    monkeypatch.setattr(cli_chat.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(cli_chat, "msvcrt", SimpleNamespace(getwch=_unexpected, kbhit=_unexpected))
+    monkeypatch.setattr(cli_chat._console, "get_mode", lambda: None)
+    stream = io.StringIO()
+    writes, output = [], []
+
+    def width(cols):
+        monkeypatch.setattr(cli_chat.shutil, "get_terminal_size", lambda: os.terminal_size((cols, 24)))
+
+    def write(block):
+        writes.append(block)
+        stream.write(block)
+
+    def run(core, keys, **kwargs):
+        keys = iter(keys)
+        options = dict(
+            read_key=lambda: next(keys), poll_key=lambda: True, write_fn=write,
+            output_fn=output.append, base_window=0.0,
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(cli_chat.sys, "stdout", stream)
+            cli_chat.run_repl(core, **(options | kwargs))
+
+    width(80)
+    return SimpleNamespace(run=run, writes=writes, output=output, stream=stream, write=write, width=width)
+
+
+def test_multiline_reply_and_submission_are_separate_atomic_blocks(make_core, terminal):
+    core = make_core(replies=("甲|||乙\n丙",))
+    replied = threading.Event()
+    submit = CLEAR + "你：hi\n"
+    reply = CLEAR + "TA：甲\nTA：乙\nTA：丙\n" + PROMPT
+
+    def write(block):
+        terminal.write(block)
+        if "TA：" in block:
+            replied.set()
+
+    def keys():
+        yield from "hi\r"
+        _wait(replied)
+        yield from "/exit\r"
+
+    terminal.run(core, keys(), write_fn=write)
+    assert [block for block in terminal.writes if "TA：" in block] == [reply]
+    assert terminal.writes.count(submit) == 1
+    assert terminal.writes.index(reply) == terminal.writes.index(submit) + 1
+    assert reply.count(CLEAR) == 1
+    assert submit.endswith("\n") and not submit.endswith("\n\n")
+    assert "\n\n" not in "".join(terminal.writes)
+    lines = reply.removeprefix(CLEAR).split("\n")
+    assert lines[-1] == PROMPT and all(line.startswith("TA：") for line in lines[:-1])
+    assert terminal.output == []
+
+
+@pytest.mark.parametrize("draft", ["我还", "下一句"])
+def test_reply_preserves_draft_then_submission_hides_prompt(make_core, terminal, monkeypatch, draft):
+    core = make_core()
+    client = core.client = _BlockingFirstChat(("回复", "第二次回复"))
+    first_reply = threading.Event()
+    second_reply = threading.Event()
+    release_second = threading.Event()
+    chat = client.chat
+
+    def gated_chat(**kwargs):
+        if client.calls == 1 and not release_second.wait(timeout=5):
+            raise CoreError("timed out waiting to release the second chat")
+        return chat(**kwargs)
+
+    monkeypatch.setattr(client, "chat", gated_chat)
+    first_submit = CLEAR + "你：hi\n"
+    completed = draft + ("在" if draft == "我还" else "")
+    second_submit = CLEAR + f"你：{completed}\n"
+
+    def write(block):
+        terminal.write(block)
+        if "TA：回复\n" in block:
+            first_reply.set()
+        elif "TA：第二次回复\n" in block:
+            second_reply.set()
+
+    def keys():
+        yield from "hi\r"
+        _wait(client.started)
+        yield from draft
+        assert terminal.writes[-(len(draft) + 1):] == [first_submit, *draft]
+        client.release.set()
+        _wait(first_reply)
+        assert terminal.writes[-1] == CLEAR + "TA：回复\n" + PROMPT + draft
+        if completed != draft:
+            yield "在"
+        yield "\r"
+        yield "x"
+        assert terminal.writes[-2:] == [second_submit, "x"]
+        release_second.set()
+        _wait(second_reply)
+        yield "\b"
+        yield from "/exit\r"
+
+    try:
+        terminal.run(core, keys(), write_fn=write)
+    finally:
+        client.release.set()
+    assert core.client.call_log[1][2].endswith(completed)
+    assert "\n\n" not in "".join(terminal.writes)
+
+
+def test_second_submission_before_first_reply_also_has_no_blank_line(make_core, terminal):
+    core = make_core()
+    client = core.client = _BlockingFirstChat(("回复", "再次回复"))
+    replied = threading.Event()
+
+    def write(block):
+        terminal.write(block)
+        if "TA：回复\n" in block:
+            replied.set()
+
+    def keys():
+        yield from "hi\r"
+        _wait(client.started)
+        yield from "再一句\r"
+        assert terminal.writes[-1] == CLEAR + "你：再一句\n"
+        client.release.set()
+        _wait(replied)
+
+    try:
+        terminal.run(core, keys(), write_fn=write)
+    finally:
+        client.release.set()
+    submit = terminal.writes.index(CLEAR + "你：再一句\n")
+    assert terminal.writes[submit + 1] == CLEAR + "TA：回复\n" + PROMPT
+    assert "\n\n" not in "".join(terminal.writes)
+
+
+@pytest.mark.parametrize("fallback", ["no_tty", "no_msvcrt", "custom_input"])
+def test_fallback_does_not_use_key_or_block_hooks(make_core, terminal, monkeypatch, fallback):
+    core = make_core(replies=("ok",))
+    prompts = []
+    lines = iter(["hi", "/exit"])
+
+    def read(prompt):
+        prompts.append(prompt)
+        return next(lines)
+
+    if fallback == "no_tty":
+        monkeypatch.setattr(cli_chat.sys.stdin, "isatty", lambda: False)
+    elif fallback == "no_msvcrt":
+        monkeypatch.setattr(cli_chat, "msvcrt", None)
+
+    if fallback != "custom_input":
+        # Stand in for the default input so the identity check doesn't mask
+        # the TTY / msvcrt condition that this case is testing.
+        monkeypatch.setattr(cli_chat, "input", read, raising=False)
+    else:
+        assert cli_chat._should_take_over(input) is True
+    terminal.run(core, (), input_fn=read, read_key=_unexpected, poll_key=_unexpected, write_fn=_unexpected)
+    assert prompts[0] == PROMPT
+    assert terminal.writes == []
+    assert terminal.output == ["TA：ok"]
+
+
+def test_only_submission_block_writes_newline_on_enter(make_core, terminal):
+    core = make_core()
+    client = core.client = _BlockingFirstChat(("回复",))
+
+    def keys():
+        yield from "hi\r"
+        _wait(client.started)
+        assert terminal.stream.getvalue() == PROMPT + "hi" + CLEAR + "你：hi\n"
+        assert terminal.stream.getvalue().count("\n") == 1
+        assert terminal.writes[-1] == CLEAR + "你：hi\n"
+        client.release.set()
+
+    try:
+        terminal.run(core, keys())
+    finally:
+        client.release.set()
+
+
+def test_backspace_removes_joined_surrogate_as_one_code_point(make_core, terminal):
+    core = make_core(replies=("ok",))
+    terminal.run(core, "你好\ud83d\ude00\b\r/exit\r")
+    assert "😀" in terminal.writes
+    assert "\ud83d" not in terminal.writes and "\ude00" not in terminal.writes
+    assert CLEAR + "你：你好\n" in terminal.writes
+    assert core.client.call_log[0][2].endswith("你好")
+
+
+@pytest.mark.parametrize("exit_keys", ["/exit\r", "\x03", "\x1a", "\x04"])
+def test_exit_or_interrupt_drains_in_flight_turn(make_core, terminal, monkeypatch, exit_keys):
+    core = make_core()
+    client = core.client = _BlockingFirstChat(("回复",))
+    joining, returned = threading.Event(), threading.Event()
+
+    def keys():
+        yield from "hi\r"
+        _wait(client.started)
+        join = client.thread.join
+
+        def observed_join(*args, **kwargs):
+            joining.set()
+            return join(*args, **kwargs)
+
+        monkeypatch.setattr(client.thread, "join", observed_join)
+        yield from exit_keys
+
+    def run():
+        terminal.run(core, keys())
+        returned.set()
+
+    repl = threading.Thread(target=run, daemon=True)
+    repl.start()
+    try:
+        _wait(joining)
+        assert not returned.is_set()
+        if len(exit_keys) == 1:
+            assert terminal.writes[-1] == CLEAR + "\n"
+    finally:
+        client.release.set()
+        repl.join(timeout=5)
+
+    assert returned.is_set() and not client.thread.is_alive()
+    assert client.calls == 1
+    assert CLEAR + "TA：回复\n" + PROMPT in terminal.writes
+    assert [(m.role, m.text) for m in core.raw_log.read_all()] == [("user", "hi"), ("assistant", "回复")]
+
+
+def test_extended_keys_tab_and_escape_are_ignored(make_core, terminal):
+    core = make_core(replies=("ok", "ok"))
+    terminal.run(core, "\x00H\ta\x1b\r\xe0Kb\r/exit\r")
+    assert [message.text for message in core.raw_log.read_all() if message.role == "user"] == ["a", "b"]
+    assert CLEAR + "你：a\n" in terminal.writes and CLEAR + "你：b\n" in terminal.writes
+
+
+def test_polling_waits_before_retrying(make_core, terminal, monkeypatch):
+    sleeps, polls, reads = [], [], []
+    monkeypatch.setattr(cli_chat.time, "sleep", sleeps.append)
+
+    def poll():
+        polls.append(None)
+        return len(polls) > 20
+
+    def read():
+        reads.append(len(polls))
+        return "\x03"
+
+    terminal.run(make_core(), (), poll_key=poll, read_key=read)
+    assert reads == [21]
+    assert len(sleeps) == 20 and all(0 < delay <= 0.02 for delay in sleeps)
+
+
+def test_empty_enter_flushes_without_redrawing_prompt(make_core, terminal, monkeypatch):
+    core = make_core(replies=("回复",))
+    replied = threading.Event()
+    flush = cli_chat.TurnCoordinator.flush
+    flush_calls = []
+
+    def observed_flush(coordinator):
+        flush_calls.append(terminal.writes[-1])
+        return flush(coordinator)
+
+    def write(block):
+        terminal.write(block)
+        if "TA：回复" in block:
+            replied.set()
+
+    def keys():
+        yield from "hi\r\r"
+        _wait(replied)
+        yield from "/exit\r"
+
+    monkeypatch.setattr(cli_chat.TurnCoordinator, "flush", observed_flush)
+    terminal.run(core, keys(), write_fn=write, base_window=3600.0)
+    assert flush_calls == [CLEAR + "\n"]
+    empty = terminal.writes.index(CLEAR + "\n")
+    assert terminal.writes[empty + 1] == CLEAR + "TA：回复\n" + PROMPT
+
+
+def test_slash_command_barrier_precedes_stats_output(make_core, terminal, monkeypatch):
+    events = []
+    barrier = cli_chat.TurnCoordinator.barrier
+
+    def observed_barrier(coordinator):
+        events.append("barrier")
+        return barrier(coordinator)
+
+    def write(block):
+        terminal.write(block)
+        if "window_tokens:" in block:
+            events.append("stats")
+
+    monkeypatch.setattr(cli_chat.TurnCoordinator, "barrier", observed_barrier)
+    terminal.run(make_core(), "/stats\r/exit\r", write_fn=write)
+    assert events == ["barrier", "stats"]
+    assert CLEAR + "window_tokens: 0\nactive_cursor_id: 0\nmemory_count: 0\n" + PROMPT in terminal.writes
+
+
+@pytest.mark.parametrize("original_mode", [0x1F7, None])
+def test_console_restores_original_mode_when_available(make_core, terminal, monkeypatch, original_mode):
+    modes = []
+    monkeypatch.setattr(cli_chat._console, "get_mode", lambda: original_mode)
+    monkeypatch.setattr(cli_chat._console, "set_mode", modes.append)
+    terminal.run(make_core(), "/exit\r")
+    assert modes == ([] if original_mode is None else [original_mode & ~0x0001, original_mode])
+
+
+def test_defaults_to_stdout_block_writer_not_output_fn(make_core, terminal):
+    core = make_core(replies=("甲|||乙\n丙",))
+    terminal.run(core, "hi\r", write_fn=None)
+    assert terminal.output == [] and terminal.writes == []
+    assert CLEAR + "TA：甲\nTA：乙\nTA：丙\n" + PROMPT in terminal.stream.getvalue()
+
+
+@pytest.mark.parametrize(("draft", "rows"), [("a" * 12, 2), ("a" * 31, 4), ("中文" * 3, 2)])
+def test_reply_clears_all_wrapped_rows_of_hidden_prompt_draft(make_core, terminal, draft, rows):
+    terminal.width(10)
+    core = make_core()
+    client = core.client = _BlockingFirstChat(("回复",))
+    replied = threading.Event()
+
+    def write(block):
+        terminal.write(block)
+        if "TA：回复" in block:
+            replied.set()
+
+    def keys():
+        yield from "hi\r"
+        _wait(client.started)
+        yield from draft
+        client.release.set()
+        _wait(replied)
+
+    try:
+        terminal.run(core, keys(), write_fn=write)
+    finally:
+        client.release.set()
+    assert [block for block in terminal.writes if "TA：回复" in block] == [
+        CLEAR + UP_CLEAR * (rows - 1) + "TA：回复\n" + PROMPT + draft,
+    ]
+
+
+@pytest.mark.parametrize(("draft", "rows"), [("a" * 6, 1), ("a" * 7, 2), ("a" * 6 + "\u0301\u200d", 1)])
+def test_visible_prompt_counts_in_wrapped_submission(make_core, terminal, monkeypatch, draft, rows):
+    terminal.width(10)
+    core = make_core(replies=("回复", "再回"))
+    replied = threading.Event()
+    submit = cli_chat.TurnCoordinator.submit
+
+    def submit_with_fast_reply(coordinator, text):
+        submit(coordinator, text)
+        if text == "hi":
+            # No post-submit state change may hide this already-drawn prompt.
+            _wait(replied)
+
+    def write(block):
+        terminal.write(block)
+        if "TA：回复" in block:
+            replied.set()
+
+    monkeypatch.setattr(cli_chat.TurnCoordinator, "submit", submit_with_fast_reply)
+    terminal.run(core, "hi\r" + draft + "\r", write_fn=write)
+    assert CLEAR + UP_CLEAR * (rows - 1) + f"你：{draft}\n" in terminal.writes
+
+
+@pytest.mark.parametrize("bad_columns", [0, -1, "invalid", None])
+def test_unusable_terminal_width_defaults_to_80(terminal, monkeypatch, bad_columns):
+    def size():
+        if bad_columns is None:
+            raise OSError("console size not available")
+        return SimpleNamespace(columns=bad_columns)
+
+    monkeypatch.setattr(cli_chat.shutil, "get_terminal_size", size)
+    assert cli_chat._clear_input_line("a" * 80) == CLEAR
+    assert cli_chat._clear_input_line("a" * 81) == CLEAR + UP_CLEAR
+
+
+@pytest.mark.parametrize("isatty", [True, False])
+@pytest.mark.parametrize("has_msvcrt", [True, False])
+@pytest.mark.parametrize("default_input", [True, False])
+@pytest.mark.parametrize("interactive", [True, False])
+def test_takeover_requires_all_four_conditions(monkeypatch, isatty, has_msvcrt, default_input, interactive):
+    monkeypatch.setattr(cli_chat, "_interactive", interactive)
+    monkeypatch.setattr(cli_chat, "msvcrt", SimpleNamespace() if has_msvcrt else None)
+    monkeypatch.setattr(cli_chat.sys, "stdin", SimpleNamespace(isatty=lambda: isatty))
+    read = input if default_input else lambda _: ""
+    assert cli_chat._should_take_over(read) is (isatty and has_msvcrt and default_input and interactive)
+
+
+def test_failed_write_exits_and_restores_mode(make_core, terminal, monkeypatch):
+    modes = []
+    monkeypatch.setattr(cli_chat._console, "get_mode", lambda: 1)
+    monkeypatch.setattr(cli_chat._console, "set_mode", modes.append)
+
+    def write(_):
+        raise OSError("output closed")
+
+    terminal.run(make_core(), (), write_fn=write, read_key=_unexpected, poll_key=_unexpected)
+    assert modes == [0, 1]
+
+
+def test_failed_ingestion_still_replaces_input_and_writes_newline(make_core, terminal, monkeypatch):
+    core = make_core()
+
+    def fail_ingestion(*args):
+        raise CoreError("无法记录")
+
+    monkeypatch.setattr(core, "ingest_user", fail_ingestion)
+    terminal.run(core, "hi\r/exit\r")
+    submit = terminal.writes.index(CLEAR + "你：hi\n")
+    assert terminal.writes[submit + 1] == CLEAR + "错误：无法记录\n" + PROMPT
+    assert core.client.calls == 0

@@ -1,11 +1,19 @@
 """Terminal adapter and production assembly for Companion Core."""
 
+import ctypes
 import json
 import logging
 import re
+import shutil
 import sys
 import threading
 import time
+import unicodedata
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - exercised on non-Windows hosts.
+    msvcrt = None
 from collections.abc import Callable
 from pathlib import Path
 
@@ -190,6 +198,175 @@ def format_replay(messages: list[RawMessage], assistant_name: str, user_name: st
 PROMPT = "你："
 _CLEAR_LINE = "\r\033[2K"
 _UP_CLEAR_LINE = "\033[1A\r\033[2K"
+_ENABLE_PROCESSED_INPUT = 0x0001
+
+
+class _WinConsoleInput:
+    @staticmethod
+    def _input_handle(kernel32):
+        get_handle = kernel32.GetStdHandle
+        get_handle.restype = ctypes.c_void_p
+        return ctypes.c_void_p(get_handle(ctypes.c_uint32(-10)))  # STD_INPUT_HANDLE
+
+    def get_mode(self) -> int | None:
+        try:
+            kernel32 = ctypes.windll.kernel32
+            mode = ctypes.c_uint32()
+            if kernel32.GetConsoleMode(self._input_handle(kernel32), ctypes.byref(mode)):
+                return mode.value
+        except Exception:
+            pass  # Console mode is best-effort, including on non-Windows hosts.
+        return None
+
+    def set_mode(self, mode: int) -> None:
+        try:
+            kernel32 = ctypes.windll.kernel32
+            kernel32.SetConsoleMode(self._input_handle(kernel32), ctypes.c_uint32(mode))
+        except Exception:
+            pass
+
+
+_console = _WinConsoleInput()
+
+
+def _should_take_over(input_fn: Callable[[str], str]) -> bool:
+    if not _interactive or msvcrt is None or input_fn is not input or sys.stdin is None:
+        return False
+    try:
+        return sys.stdin.isatty()
+    except (OSError, ValueError):
+        return False
+
+
+def _write_stdout(text: str) -> None:
+    sys.stdout.write(text)
+    sys.stdout.flush()
+
+
+def _clear_input_line(shown_text: str) -> str:
+    try:
+        cols = shutil.get_terminal_size().columns
+        if not isinstance(cols, int) or cols <= 0:
+            cols = 80
+    except Exception:
+        cols = 80
+    width = sum(
+        2 if unicodedata.east_asian_width(ch) in {"W", "F"} else 1
+        for ch in shown_text
+        if not unicodedata.combining(ch) and unicodedata.category(ch) != "Cf"
+    )
+    # The cursor is on the last visual row. End on the first row's left edge.
+    return _CLEAR_LINE + _UP_CLEAR_LINE * max(0, (width - 1) // cols)
+
+
+class _RawLineEditor:
+    """Own the displayed input line; serialize its edits and all block writes."""
+
+    def __init__(
+        self,
+        prompt: str,
+        output_lock: threading.Lock,
+        write_fn: Callable[[str], None],
+        read_key: Callable[[], str],
+        poll_key: Callable[[], bool],
+    ) -> None:
+        self._prompt = prompt
+        self._lock = output_lock
+        self._write_fn = write_fn
+        self._read_key = read_key
+        self._poll_key = poll_key
+        self._output_failed = threading.Event()
+        self._buffer: list[str] = []
+        self._visible = False
+
+    def _write(self, text: str) -> None:
+        if not self._output_failed.is_set():
+            try:
+                self._write_fn(text)
+            except (Exception, KeyboardInterrupt):
+                # A failed write leaves the cursor position unknown. Stop reading
+                # and don't attempt more terminal writes from either thread.
+                self._output_failed.set()
+
+    def _shown_text(self) -> str:
+        return (self._prompt if self._visible else "") + "".join(self._buffer)
+
+    def start(self, replay_lines: list[str]) -> None:
+        with self._lock:
+            if replay_lines:
+                self._write("\n".join(replay_lines) + "\n")
+            self._visible = True
+            self._write(self._prompt)
+
+    def finish_input(self, output: str) -> None:
+        with self._lock:
+            clear = _clear_input_line(self._shown_text())
+            self._visible = False
+            self._buffer.clear()
+            self._write(clear + output)
+
+    def show_output(self, block: str, *, consume_input: bool = False) -> None:
+        with self._lock:
+            clear = _clear_input_line(self._shown_text())
+            if consume_input:
+                self._buffer.clear()
+            # on_reply runs before the coordinator marks the turn idle.
+            self._visible = True
+            self._write(clear + block + self._shown_text())
+
+    def close_line(self) -> None:
+        with self._lock:
+            if self._visible or self._buffer:
+                self._write(_clear_input_line(self._shown_text()))
+
+    def _next_key(self) -> str:
+        while not self._output_failed.is_set():
+            if self._poll_key():
+                key = self._read_key()
+                if key:
+                    return key
+                break
+            time.sleep(0.01)
+        raise EOFError
+
+    def read_line(self) -> str:
+        high_surrogate = None
+        while True:
+            key = self._next_key()
+            code = ord(key)
+            high, high_surrogate = high_surrogate, None
+            if 0xD800 <= code <= 0xDBFF:
+                high_surrogate = code
+                continue
+            if 0xDC00 <= code <= 0xDFFF:
+                if high is None:
+                    continue
+                key = chr(0x10000 + ((high - 0xD800) << 10) + code - 0xDC00)
+            elif key in ("\x00", "\xe0"):
+                self._next_key()  # Consume the extended key's scan code.
+                continue
+            elif key in ("\r", "\n"):
+                with self._lock:
+                    # Leave the displayed line intact until the submit callback
+                    # (or the command/empty-line handler) replaces it atomically.
+                    return "".join(self._buffer)
+            elif key in ("\x03", "\x1a", "\x04"):
+                self.finish_input("\n")
+                if key == "\x03":
+                    raise KeyboardInterrupt
+                raise EOFError
+            elif key == "\b":
+                with self._lock:
+                    if self._buffer:
+                        clear = _clear_input_line(self._shown_text())
+                        self._buffer.pop()
+                        self._write(clear + self._shown_text())
+                continue
+
+            if key.isprintable() or unicodedata.category(key) == "Cf":
+                with self._lock:
+                    self._buffer.append(key)
+                    self._write(key)
 
 
 def emit_with_prompt(
@@ -240,18 +417,34 @@ def run_repl(
     assistant_name: str = "TA",
     user_name: str = "你",
     base_window: float = 2.0,
+    write_fn: Callable[[str], None] | None = None,
+    read_key: Callable[[], str] | None = None,
+    poll_key: Callable[[], bool] | None = None,
 ) -> None:
-    if replay is not None:
-        for line in format_replay(core.history(replay), assistant_name, user_name):
-            output_fn(line)
-
     user_prompt = f"{user_name}："
     current_prompt = user_prompt
     output_lock = threading.Lock()
     awaiting_input = threading.Event()
     prompt_visible = threading.Event()
+    editor = None
+    if _should_take_over(input_fn):
+        editor = _RawLineEditor(
+            user_prompt,
+            output_lock,
+            _write_stdout if write_fn is None else write_fn,
+            msvcrt.getwch if read_key is None else read_key,
+            msvcrt.kbhit if poll_key is None else poll_key,
+        )
+
+    replay_lines = format_replay(core.history(replay), assistant_name, user_name) if replay is not None else []
+    if editor is None:
+        for line in replay_lines:
+            output_fn(line)
 
     def emit(message: str) -> None:
+        if editor is not None:
+            editor.show_output(message.rstrip("\r\n") + "\n", consume_input=True)
+            return
         with output_lock:
             emit_with_prompt(
                 output_fn,
@@ -262,43 +455,62 @@ def run_repl(
             )
 
     def on_user_message(text: str) -> None:
-        # The visible input prompt already prefixes the terminal's own echo.
-        if not current_prompt:
+        if editor is not None:
+            editor.finish_input("\n".join(with_speaker(user_name, text)) + "\n")
+        # The visible fallback prompt already prefixes the terminal's own echo.
+        elif not current_prompt:
             with output_lock:
                 echo_user_line(output_fn, text, user_name=user_name, interactive=_interactive)
 
     def on_reply(raw: str) -> None:
-        for bubble in split_bubbles(raw):
-            for line in with_speaker(assistant_name, bubble):
+        lines = [line for bubble in split_bubbles(raw) for line in with_speaker(assistant_name, bubble)]
+        if editor is not None:
+            editor.show_output("\n".join(lines) + "\n" if lines else "")
+        else:
+            for line in lines:
                 emit(line)
 
     def on_error(message: str) -> None:
-        emit(f"错误：{message}")
+        if editor is not None:
+            editor.show_output(f"错误：{message}".rstrip("\r\n") + "\n")
+        else:
+            emit(f"错误：{message}")
 
     coordinator = TurnCoordinator(
         core, base_window=base_window, on_user_message=on_user_message, on_reply=on_reply, on_error=on_error,
     )
     just_empty = False
+    original_mode = None
     try:
+        if editor is not None:
+            original_mode = _console.get_mode()
+            if original_mode is not None:
+                _console.set_mode(original_mode & ~_ENABLE_PROCESSED_INPUT)
+            editor.start(replay_lines)
         while True:
-            busy = coordinator.is_busy()
-            show_prompt = not busy and not just_empty
-            prompt = user_prompt if show_prompt else ""
-            current_prompt = prompt
-            if show_prompt:
-                prompt_visible.set()
+            if editor is not None:
+                text = editor.read_line()
             else:
-                prompt_visible.clear()
-            awaiting_input.set()
-            try:
-                text = input_fn(prompt)
-            finally:
-                awaiting_input.clear()
-                prompt_visible.clear()
+                busy = coordinator.is_busy()
+                show_prompt = not busy and not just_empty
+                prompt = user_prompt if show_prompt else ""
+                current_prompt = prompt
+                if show_prompt:
+                    prompt_visible.set()
+                else:
+                    prompt_visible.clear()
+                awaiting_input.set()
+                try:
+                    text = input_fn(prompt)
+                finally:
+                    awaiting_input.clear()
+                    prompt_visible.clear()
 
             stripped = text.strip()
             just_empty = not stripped
             if just_empty:
+                if editor is not None:
+                    editor.finish_input("\n")
                 coordinator.flush()
                 continue
             try:
@@ -308,6 +520,8 @@ def run_repl(
 
                 command, *arguments = stripped.split(maxsplit=1)
                 if command in {"/exit", "/quit"}:
+                    if editor is not None:
+                        editor.finish_input("")
                     return  # The finally block drains accepted turns before returning.
                 coordinator.barrier()
                 if command == "/stats":
@@ -330,17 +544,26 @@ def run_repl(
                 else:
                     emit(f"未知命令：{command}")
             except (CoreError, LLMError, RawLogError) as exc:
+                if editor is not None and not stripped.startswith("/"):
+                    # Ingestion failed before the synchronous submit callback.
+                    on_user_message(text)
                 emit(f"错误：{exc}")
     except (EOFError, StopIteration, KeyboardInterrupt):
         return
     finally:
-        while True:
-            try:
-                coordinator.close()
-                break
-            except KeyboardInterrupt:
-                # Keep waiting so the caller cannot close the store mid-turn.
-                continue
+        try:
+            while True:
+                try:
+                    coordinator.close()
+                    break
+                except KeyboardInterrupt:
+                    # Keep waiting so the caller cannot close the store mid-turn.
+                    continue
+            if editor is not None:
+                editor.close_line()
+        finally:
+            if original_mode is not None:
+                _console.set_mode(original_mode)
 
 
 def _configure_logging(cfg: LoggingCfg) -> None:
