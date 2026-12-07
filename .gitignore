@@ -1,0 +1,26 @@
+# ===== Companion-Core 主仓库忽略清单 =====
+# 规约来源：./AGENTS.md §2.1（目录红线与双 Git 仓库隔离）
+# 红线：仓库内仅允许提交配置模板 config.example.yaml，严禁提交真实密钥与个人数据。
+
+# --- 真实配置与密钥 ---
+config.yaml
+.env
+.env.*
+
+# --- 个人数据：memory/ 为独立 Git 仓库（v0.2），主仓库整目录忽略 ---
+memory/
+
+# --- 运行期数据：向量库与原始日志 ---
+data/
+*.db
+*.jsonl
+
+# --- Python 运行期产物 ---
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# --- 三层流水线临时任务单（用完即删，不入库） ---
+.task*.tmp
