@@ -155,18 +155,27 @@ def read_assistant_name(memory_dir: str | Path) -> str:
     return match.group(1).strip() or "TA"
 
 
-def format_replay(messages: list[RawMessage], assistant_name: str) -> list[str]:
+def read_user_name(memory_dir: str | Path) -> str:
+    """Read <name>…</name> from USER.md; fall back to "你" when absent or unreadable."""
+    try:
+        profile = (Path(memory_dir) / "USER.md").read_text(encoding="utf-8")
+    except (OSError, ValueError):  # Includes UnicodeDecodeError.
+        return "你"
+    match = re.search(r"<name>\s*(.*?)\s*</name>", profile, re.S)
+    if match is None:
+        return "你"
+    return match.group(1).strip() or "你"
+
+
+def format_replay(messages: list[RawMessage], assistant_name: str, user_name: str = "你") -> list[str]:
     """Render past messages like a live session, without ids, timestamps or banners."""
     lines: list[str] = []
     for message in messages:
         if message.role == "user":
-            lines.append(f"你：{message.text}")
+            lines.append(f"{user_name}：{message.text}")
             continue
-        bubbles = split_bubbles(message.text)
-        if not bubbles:
-            continue
-        lines.append(f"{assistant_name}：{bubbles[0]}")
-        lines.extend(bubbles[1:])
+        for bubble in split_bubbles(message.text):
+            lines.append(f"{assistant_name}：{bubble}")
     return lines
 
 
@@ -180,6 +189,7 @@ def emit_with_prompt(
     *,
     interactive: bool,
     awaiting_input: bool,
+    prompt: str = PROMPT,
 ) -> None:
     """Print one line; when the user is mid-typing in a real terminal, redraw the prompt."""
     if interactive and awaiting_input:
@@ -187,7 +197,7 @@ def emit_with_prompt(
         sys.stdout.flush()
     output_fn(message)
     if interactive and awaiting_input:
-        sys.stdout.write(PROMPT)
+        sys.stdout.write(prompt)
         sys.stdout.flush()
 
 
@@ -204,11 +214,14 @@ def run_repl(
     *,
     replay: int | None = None,
     assistant_name: str = "TA",
+    user_name: str = "你",
 ) -> None:
     if replay is not None:
-        for line in format_replay(core.history(replay), assistant_name):
+        for line in format_replay(core.history(replay), assistant_name, user_name):
             output_fn(line)
 
+    user_prompt = f"{user_name}："
+    current_prompt = user_prompt
     pending: queue.Queue[str | None] = queue.Queue()
     output_lock = threading.Lock()
     awaiting_input = threading.Event()
@@ -222,6 +235,7 @@ def run_repl(
                 message,
                 interactive=_interactive,
                 awaiting_input=awaiting_input.is_set() and prompt_visible.is_set(),
+                prompt=current_prompt,
             )
 
     def consume() -> None:
@@ -234,7 +248,7 @@ def run_repl(
                 stripped = text.strip()
                 if not stripped.startswith("/"):
                     for bubble in core.handle_turn(text):
-                        emit(bubble)
+                        emit(f"{assistant_name}：{bubble}")
                     continue
 
                 command, *arguments = stripped.split(maxsplit=1)
@@ -271,7 +285,8 @@ def run_repl(
             try:
                 busy = processing.is_set() or not pending.empty()
                 show_prompt = not busy and not just_empty
-                prompt = PROMPT if show_prompt else ""
+                prompt = user_prompt if show_prompt else ""
+                current_prompt = prompt
                 if show_prompt:
                     prompt_visible.set()
                 else:
@@ -287,6 +302,8 @@ def run_repl(
                 if parts:
                     stopping = parts[0] in {"/exit", "/quit"}
                     if not stopping:
+                        if not show_prompt and not parts[0].startswith("/"):
+                            emit(f"{user_name}：{text}")
                         pending.put(text)
             except (EOFError, StopIteration, KeyboardInterrupt):
                 stopping = True
@@ -327,6 +344,7 @@ def main() -> int:
                 core,
                 replay=20,
                 assistant_name=read_assistant_name(core.config.paths.memory_dir),
+                user_name=read_user_name(core.config.paths.memory_dir),
             )
     except (ConfigError, ContextBuildError, CoreError, StoreError, OSError) as exc:
         print(f"启动失败：{exc}", file=sys.stderr)

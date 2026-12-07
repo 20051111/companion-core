@@ -359,13 +359,11 @@ def test_replay_prints_recent_history_before_loop(make_core):
         output_fn=output.append,
         replay=20,
         assistant_name="Aurora",
+        user_name="Danill",
     )
 
     # Bannerless, id-less, timestamp-less: only the conversation itself.
-    assert output[0] == "你：message 0"
-    assert output[1] == "Aurora：message 1"
-    assert output[2] == "你：message 2"
-    assert output[3] == "Aurora：message 3"
+    assert output == ["Danill：message 0", "Aurora：message 1", "Danill：message 2", "Aurora：message 3"]
     assert all("——" not in line and "#" not in line for line in output)
     assert core.client.calls == core.pager._client.calls == 0
     assert core.raw_log.path.read_bytes() == before
@@ -402,11 +400,12 @@ def test_format_replay_is_bannerless_and_named():
         RawMessage(3, _clock(), "user", "下一句", ()),
         RawMessage(4, _clock(), "assistant", "第三条|||||第四条", ()),
     ]
-    lines = cli_chat.format_replay(messages, "Aurora")
+    lines = cli_chat.format_replay(messages, "Aurora", "Danill")
     assert isinstance(lines, list) and all(isinstance(line, str) for line in lines)
     assert all(not re.search(r"#\d+|\d{4}-\d{2}-\d{2}|——", line) for line in lines)
     assert lines == [
-        f"你：{first_text}", "Aurora：第一条", "第二条", "你：下一句", "Aurora：第三条", "第四条",
+        f"Danill：{first_text}", "Aurora：第一条", "Aurora：第二条",
+        "Danill：下一句", "Aurora：第三条", "Aurora：第四条",
     ]
     assert cli_chat.format_replay([], "Aurora") == []
 
@@ -425,6 +424,18 @@ def test_read_assistant_name_parses_and_falls_back(tmp_path):
     assert cli_chat.read_assistant_name(tmp_path) == "TA"
 
 
+def test_read_user_name_parses_and_falls_back(tmp_path):
+    profile = tmp_path / "USER.md"
+    assert cli_chat.read_user_name(tmp_path) == "你"
+    profile.write_text("<name>  Danill  </name>", encoding="utf-8")
+    assert cli_chat.read_user_name(tmp_path) == "Danill"
+    for contents in ("没有名字标签", "<name></name>", "<name> \n </name>"):
+        profile.write_text(contents, encoding="utf-8")
+        assert cli_chat.read_user_name(tmp_path) == "你"
+    profile.write_bytes(b"\xff")
+    assert cli_chat.read_user_name(tmp_path) == "你"
+
+
 def test_replay_output_has_no_timestamps_or_banners(make_core):
     core = make_core()
     core.raw_log.append("user", "前一句")
@@ -433,18 +444,71 @@ def test_replay_output_has_no_timestamps_or_banners(make_core):
     out = []
 
     def exit_after_replay(_):
-        assert out == ["你：前一句", "Aurora：回复", "补一句"]
+        assert out == ["Danill：前一句", "Aurora：回复", "Aurora：补一句"]
         return "/exit"
 
     cli_chat.run_repl(
-        core, input_fn=exit_after_replay, output_fn=out.append, replay=20, assistant_name="Aurora",
+        core, input_fn=exit_after_replay, output_fn=out.append, replay=20,
+        assistant_name="Aurora", user_name="Danill",
     )
 
     assert all(not re.search(r"——|#|\d{4}-\d{2}-\d{2}", line) for line in out)
-    assert out[0].startswith("你：")
+    assert out[0].startswith("Danill：")
     assert any(line.startswith("Aurora：") for line in out)
     assert core.client.calls == core.purify_client.calls == 0
     assert core.raw_log.path.read_bytes() == before
+
+
+def test_live_assistant_bubbles_carry_name(make_core):
+    core = make_core(replies=("甲|||乙",))
+    lines = iter(["hi", "/exit"])
+    out = []
+
+    cli_chat.run_repl(
+        core, input_fn=lambda _: next(lines), output_fn=out.append,
+        assistant_name="Aurora", user_name="Danill",
+    )
+
+    assert "Aurora：甲" in out and "Aurora：乙" in out
+    assert "甲" not in out and "乙" not in out
+
+
+def test_user_line_echoed_only_when_prompt_is_suppressed(make_core):
+    for name, inputs, expected_count in (
+        ("suppressed", ["", "hi", "/exit"], 1),
+        ("visible", ["hi", "/exit"], 0),
+    ):
+        lines = iter(inputs)
+        out = []
+        prompts = []
+
+        def read(prompt):
+            prompts.append(prompt)
+            return next(lines)
+
+        cli_chat.run_repl(
+            make_core(name), input_fn=read, output_fn=out.append,
+            assistant_name="Aurora", user_name="Danill",
+        )
+
+        assert prompts[0] == "Danill："
+        if expected_count:
+            assert prompts[1] == ""
+        assert out.count("Danill：hi") == expected_count
+
+
+def test_slash_command_output_has_no_speaker_prefix(make_core):
+    core = make_core()
+    lines = iter(["", "/stats", "/exit"])
+    out = []
+
+    cli_chat.run_repl(
+        core, input_fn=lambda _: next(lines), output_fn=out.append,
+        assistant_name="Aurora", user_name="Danill",
+    )
+
+    assert len(out) == 1 and out[0].startswith("window_tokens:")
+    assert not any(line.startswith(("Aurora：", "Danill：")) for line in out)
 
 
 def test_format_history_empty_and_truncation():
@@ -490,7 +554,7 @@ def test_repl_handles_empty_ctrl_c_eof(make_core):
             raise EOFError from exc
 
     cli_chat.run_repl(core, input_fn=read_then_eof, output_fn=output.append)
-    assert output == ["ok", "fine"]
+    assert "TA：ok" in output and "TA：fine" in output
     before = _read_jsonl(core.raw_log)
     assert [m["text"] for m in before] == ["  一句完整对话  ", "ok|||fine"]
 
@@ -581,6 +645,7 @@ def test_no_prompt_redraw_when_prompt_is_suppressed(make_core, monkeypatch):
     _sync_repl_enqueue(monkeypatch, client.started)
     captured = io.StringIO()
     prompts = []
+    messages = []
     seq = iter(["第一条", "/exit"])
     emitted = threading.Event()
 
@@ -592,8 +657,9 @@ def test_no_prompt_redraw_when_prompt_is_suppressed(make_core, monkeypatch):
         return next(seq)
 
     def output(message):
-        print(message)
-        emitted.set()
+        messages.append(message)
+        if message == "TA：回复":
+            emitted.set()
 
     with monkeypatch.context() as patch:
         patch.setattr(cli_chat.sys, "stdout", captured)
@@ -604,7 +670,8 @@ def test_no_prompt_redraw_when_prompt_is_suppressed(make_core, monkeypatch):
             cli_chat.set_interactive(False)
 
     assert prompts == ["你：", ""]
-    assert captured.getvalue() == "回复\n"
+    assert "TA：回复" in messages
+    assert captured.getvalue() == ""  # No prompt text or terminal redraw sequence.
 
 
 def test_appended_messages_are_processed_in_order(make_core):
@@ -631,7 +698,8 @@ def test_appended_messages_are_processed_in_order(make_core):
 
     assert received == ["第一条", "第二条", "第三条"]
     assert [user_text.rsplit("\n", 1)[-1] for _, _, user_text in client.call_log] == messages
-    assert output == ["回复一", "回复二", "回复三"]
+    for reply in ("回复一", "回复二", "回复三"):
+        assert f"TA：{reply}" in output
     log = core.raw_log.read_all()
     assert [m.role for m in log] == ["user", "assistant"] * 3
     assert [m.msg_id for m in log] == [1, 2, 3, 4, 5, 6]
@@ -668,7 +736,7 @@ def test_exit_waits_for_in_flight_turn(make_core):
     assert not repl.is_alive() and returned.is_set()
     assert client.thread is not None and not client.thread.is_alive()
     assert client.calls == 1
-    assert output == ["回复"]
+    assert "TA：回复" in output
     assert [(m.role, m.text) for m in core.raw_log.read_all()] == [("user", "第一条"), ("assistant", "回复")]
 
 
@@ -680,7 +748,8 @@ def test_worker_survives_single_turn_error(make_core):
     cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append)
 
     assert core.client.calls == 2
-    assert output == ["ok", "错误：fake responses exhausted"]
+    assert "TA：ok" in output
+    assert any(line.startswith("错误：") and "fake responses exhausted" in line for line in output)
     assert [(m.role, m.text) for m in core.raw_log.read_all()] == [("user", "a"), ("assistant", "ok"), ("user", "b")]
 
 
