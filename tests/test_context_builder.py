@@ -1,6 +1,7 @@
 import re
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 
@@ -69,6 +70,19 @@ def builder_args(tmp_path, example_yaml_path, store, embedder):
 def add_matching_memory(store, embedder, query=QUERY):
     vector = embedder.backend.embed([query])[0]
     return store.insert(FACT, vector, memory_id="m1")
+
+
+def test_build_passes_mark_accessed_flag(builder_args):
+    calls = []
+
+    def search(text, **kwargs):
+        calls.append((text, kwargs))
+        return []
+
+    builder = ContextBuilder(**(builder_args | {"retriever": SimpleNamespace(search=search)}))
+    builder.build("x")
+    builder.build("x", mark_accessed=False)
+    assert calls == [("x", {"mark_accessed": True}), ("x", {"mark_accessed": False})]
 
 
 def test_system_instruction_byte_identical_across_turns(builder_args, store, embedder):
