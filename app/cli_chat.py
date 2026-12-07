@@ -12,12 +12,12 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.config import ConfigError, LoggingCfg, load_config
-from app.context_builder import ContextBuildError, ContextBuilder
+from app.context_builder import ContextBuildError, ContextBuilder, format_local_time
 from app.core import CompanionCore, CoreError
 from app.embedder import Embedder, FastEmbedEmbedder
 from app.llm import GeminiClient, LLMError, OpenAICompatClient
 from app.memory_pager import EvictResult, MemoryPager
-from app.rawlog import RawLog
+from app.rawlog import RawLog, RawMessage
 from app.retrieval import Hit, Retriever
 from app.store import Store, StoreError
 
@@ -112,6 +112,25 @@ def format_prompt(prompt: dict) -> str:
     )
 
 
+def format_history(messages: list[RawMessage], timezone_name: str) -> str:
+    """Render raw messages as a local-time transcript for terminal browsing."""
+    if not messages:
+        return "（还没有对话记录）"
+    lines = []
+    for message in messages:
+        who = "你" if message.role == "user" else "TA"
+        try:
+            when = format_local_time(message.ts, timezone_name)
+        except ContextBuildError:
+            when = str(message.ts)
+        text = message.text.replace("\n", " ⏎ ")
+        if len(text) > 300:
+            text = text[:300] + "…"
+        media = f"  [媒体 {len(message.media_refs)} 个]" if message.media_refs else ""
+        lines.append(f"#{message.msg_id} {who} {when}{media}\n    {text}")
+    return "\n".join(lines)
+
+
 def run_repl(
     core: CompanionCore,
     input_fn: Callable[[str], str] = input,
@@ -144,6 +163,15 @@ def run_repl(
                     output_fn(format_search(core.search(arguments[0])) if arguments else "用法：/search <关键词>")
                 elif command == "/prompt":
                     output_fn(format_prompt(core.prompt_preview()))
+                elif command == "/history":
+                    argument = stripped[len("/history"):].strip()
+                    limit = 20
+                    if argument:
+                        if not argument.isdigit() or int(argument) < 1:
+                            output_fn("用法：/history [正整数]，默认 20")
+                            continue
+                        limit = min(int(argument), 500)
+                    output_fn(format_history(core.history(limit), core.config.timezone))
                 else:
                     output_fn(f"未知命令：{command}")
             except (CoreError, LLMError) as exc:

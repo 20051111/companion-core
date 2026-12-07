@@ -211,6 +211,7 @@
 - [x] S4 35k/15k 换页与提纯入库
 - [x] S5 `handle_turn` 与终端外壳
 - [x] S2.5 主对话协议可切（D15/D16，S5 后插入）
+- [x] S5.5 `/history` 历史浏览命令（S5 后插入）
 - [ ] S6 端到端实测（integration，非 L3）
 
 ---
@@ -228,6 +229,7 @@
 | S4 | 返工 1 轮（算法加约束 + 任务单 2 处事实错） | ① 软对齐缓冲带内先过滤「切出后剩余 < hard_limit」的候选再评分，带内无达标候选时退化为切出量最大者（防换页后立即重触发）；② 任务单 `cfg.window.__dict__` 在 `slots=True` 下不存在，改显式传参；③ 去重覆盖 SQL 同时刷新 `last_accessed`（PLAN 断言 8 要求，S1 `update_fact` 未覆盖） |
 | S5 | **PLAN 断言 8 笔误** | 原文把 `/evict` 列入「零 LLM」斜杠命令，但 ARCHITECTURE §8 定义 `/evict` = 「手动强制触发一次切块归档，单步验证断点算法与 GLM 提纯质量」，**本就要调提纯模型**。裁决：`/evict` 只要求主链路零调用，未超阈值时提纯也零调用 |
 | S5 | 任务单 5 处口径澄清 | ① `\|\|\|` 拆条：3+ 连续 `\|` 视为一个分隔符（`re.split(r"\|{3,}")`），否则 `"a\|\|\|\|\|b"` 会得到 `["a","\|\|b"]`；② `build_core` 增加 `embedder=` 注入点，装配测试不加载 FastEmbed（`Retriever.__init__` 会立即编码锚点）；③ 换页挂载测试需预置 2 轮完整对话才有 `assistant→user` 断点；④ `/prompt` 的「只读」= 不写 `raw_logs.jsonl`，检索命中刷新 `access_count` 是 S2 既定副作用；⑤ REPL 测试 `input_fn=lambda _: next(lines)`，`StopIteration` 与 `EOFError` 同处理 |
+| S5.5 | 用户增量需求 | 新增 `/history [n]`：从 `raw_logs.jsonl` 读最近 n 条（默认 20，上限 500）并以本地时间打印，**零 LLM、只读、不写文件**。解决终端窗口关闭后滚屏丢失、翻不到历史的问题 |
 
 （以下由 L2 追加）
 
