@@ -1,0 +1,423 @@
+"""Offline acceptance tests for the turn coordinator."""
+
+import threading
+import time
+from concurrent.futures import Future
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+
+import pytest
+
+from app.cli_chat import PURIFY_INSTRUCTION
+from app.config import load_config
+from app.context_builder import ContextBuilder
+from app.core import CompanionCore
+from app.embedder import FakeEmbedder
+from app.llm import FakeClient, LLMError
+from app.memory_pager import MemoryPager
+from app.rawlog import RawLog
+from app.retrieval import Retriever
+from app.session import TurnCoordinator, compute_window
+from app.store import Store
+
+
+class RecordingClient(FakeClient):
+    def __init__(self, replies, **kwargs):
+        super().__init__(replies, **kwargs)
+        self.call_times = []
+
+    def chat(self, **kwargs):
+        self.call_times.append(time.monotonic())
+        return super().chat(**kwargs)
+
+
+class BlockingClient(RecordingClient):
+    def __init__(self, replies, **kwargs):
+        super().__init__(replies, **kwargs)
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def chat(self, **kwargs):
+        first = self.calls == 0
+        reply = super().chat(**kwargs)
+        if first:
+            self.started.set()
+            if not self.release.wait(timeout=5):
+                raise LLMError("timed out waiting to release the first chat")
+        return reply
+
+
+def _clock():
+    return 1765121400
+
+
+@contextmanager
+def _build_core(tmp_path, replies, *, client_type=RecordingClient, **client_kwargs):
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "SOUL.md").write_text("静态角色", encoding="utf-8")
+    (profiles / "USER.md").write_text("静态档案", encoding="utf-8")
+    template = Path(__file__).resolve().parents[1] / "config.example.yaml"
+    cfg = load_config(template, repo_root=tmp_path)
+    raw_log = RawLog(profiles / "raw_logs.jsonl", clock=_clock)
+    embedder = FakeEmbedder(8)
+    client = client_type(replies, **client_kwargs)
+    purify_client = FakeClient(["[]"])
+    with Store(tmp_path / "episodic.db", categories=cfg.pager.categories, clock=_clock) as store:
+        retriever = Retriever(store=store, embedder=embedder, retrieval_cfg=cfg.retrieval, clock=_clock)
+        context_builder = ContextBuilder(
+            raw_log=raw_log, store=store, retriever=retriever, memory_dir=profiles,
+            timezone_name=cfg.timezone, clock=_clock,
+        )
+        pager = MemoryPager(
+            raw_log=raw_log, store=store, embedder=embedder, client=purify_client,
+            config=cfg, clock=_clock, purify_instruction=PURIFY_INSTRUCTION,
+        )
+        yield CompanionCore(
+            config=cfg, raw_log=raw_log, store=store, retriever=retriever,
+            context_builder=context_builder, client=client, pager=pager, purify_client=purify_client,
+            clock=_clock,
+        )
+
+
+def _background(action):
+    result = Future()
+
+    def run():
+        try:
+            action()
+        except BaseException as exc:
+            result.set_exception(exc)
+        else:
+            result.set_result(None)
+
+    threading.Thread(target=run, daemon=True).start()
+    return result
+
+
+def _wait_for(action):
+    # Production barrier/close wait indefinitely; bound the test driver's wait.
+    _background(action).result(timeout=5)
+
+
+@pytest.fixture
+def session(tmp_path):
+    with ExitStack() as stack:
+        def build(replies=("ok",), *, client_type=RecordingClient, base_window=0.05, **callbacks):
+            core = stack.enter_context(_build_core(tmp_path, replies, client_type=client_type))
+            coordinator = TurnCoordinator(core, base_window=base_window, **callbacks)
+            stack.callback(_wait_for, coordinator.close)
+            if isinstance(core.client, BlockingClient):
+                stack.callback(core.client.release.set)
+            return core, coordinator
+
+        yield build
+
+
+def _transcript(core):
+    return [(message.role, message.text) for message in core.raw_log.read_all()]
+
+
+def test_compute_window_rules():
+    base = 2.0
+    cases = (
+        (0.5, ("你好吗？", "在干嘛！", "今天天气真不错啊你说是不是呢对吧", "字" * 15)),
+        (2.0, ("", "   ", "[图片]", "【图片】", "在吗", "对了", "我想", "我在想一件事，", "等一下…",
+               "在吗？", "字" * 15 + "...", " [图片] 【语音】 ")),
+        (1.0, ("你好", "吃过了", "我今天很", "今天天气真不错啊你说是不是", "字" * 14)),
+    )
+    for factor, texts in cases:
+        for text in texts:
+            assert compute_window(text, base) == factor * base, text
+            assert compute_window(text, 0.0) == compute_window(text, -1.0) == 0.0
+
+
+def test_batch_merges_messages_within_window(session):
+    raw_reply = "  first|||second\n"
+    core, coordinator = session((raw_reply,))
+    texts = ["对了", "还有一件事", "明天聊"]
+    for text in texts:
+        coordinator.submit(text)
+    _wait_for(coordinator.barrier)
+
+    assert core.client.calls == 1
+    assert _transcript(core) == [("user", text) for text in texts] + [("assistant", raw_reply)]
+    assert [message.msg_id for message in core.raw_log.read_all()] == [1, 2, 3, 4]
+
+
+def test_new_message_resets_debounce(session):
+    replied = threading.Event()
+    core, coordinator = session(base_window=0.15, on_reply=lambda _: replied.set())
+    coordinator.submit("你好")
+    time.sleep(0.02)
+    second_at = time.monotonic()
+    coordinator.submit("继续说")
+    assert replied.wait(timeout=5)
+    _wait_for(coordinator.barrier)
+
+    assert core.client.calls == 1
+    assert core.client.call_times[0] >= second_at + 0.15
+    assert _transcript(core) == [("user", "你好"), ("user", "继续说"), ("assistant", "ok")]
+
+
+def test_preemption_cancels_in_flight_and_merges(session):
+    replies = []
+    core, coordinator = session(("discard", "keep"), client_type=BlockingClient, on_reply=replies.append)
+    coordinator.submit("m1")
+    coordinator.flush()
+    assert core.client.started.wait(timeout=5)
+    coordinator.submit("m2")
+    assert _transcript(core) == [("user", "m1"), ("user", "m2")]
+
+    core.client.release.set()
+    _wait_for(coordinator.barrier)
+    assert _transcript(core) == [("user", "m1"), ("user", "m2"), ("assistant", "keep")]
+    assert replies == ["keep"]
+    assert core.client.calls == 2
+    _, history, user_text = core.client.call_log[1]
+    assert user_text.splitlines()[-1] == "m2"
+    assert {"role": "user", "text": "m1"} in history
+
+
+def test_commit_point_is_not_cancelled(session):
+    first_log = []
+
+    def on_reply(reply):
+        if reply == "first":
+            first_log.extend(_transcript(core))
+            coordinator.submit("m2")
+
+    core, coordinator = session(("first", "second"), on_reply=on_reply)
+    coordinator.submit("m1")
+    _wait_for(coordinator.barrier)
+
+    assert first_log == [("user", "m1"), ("assistant", "first")]
+    assert _transcript(core) == first_log + [("user", "m2"), ("assistant", "second")]
+    assert core.client.calls == 2
+    assert [text.splitlines()[-1] for _, _, text in core.client.call_log] == ["m1", "m2"]
+
+
+def test_single_in_flight_task(session):
+    class ConcurrentClient(BlockingClient):
+        def __init__(self, replies):
+            super().__init__(replies)
+            self.lock = threading.Lock()
+            self.active = self.max_concurrent = 0
+            self.overlap = threading.Event()
+
+        def chat(self, **kwargs):
+            with self.lock:
+                self.active += 1
+                self.max_concurrent = max(self.max_concurrent, self.active)
+                if self.active > 1:
+                    self.overlap.set()
+            try:
+                return super().chat(**kwargs)
+            finally:
+                with self.lock:
+                    self.active -= 1
+
+    core, coordinator = session(("discard", "keep"), client_type=ConcurrentClient)
+    coordinator.submit("m0")
+    coordinator.flush()
+    assert core.client.started.wait(timeout=5)
+    for i in range(1, 5):
+        coordinator.submit(f"m{i}")
+    coordinator.flush()
+    assert not core.client.overlap.wait(timeout=0.1)
+    core.client.release.set()
+    _wait_for(coordinator.barrier)
+
+    assert core.client.calls == 2
+    assert core.client.max_concurrent == 1
+
+
+def test_flush_skips_remaining_wait(session):
+    replied = threading.Event()
+    core, coordinator = session(base_window=5.0, on_reply=lambda _: replied.set())
+    coordinator.submit("你好")
+    coordinator.flush()
+    assert replied.wait(timeout=1)
+    assert core.client.calls == 1
+
+
+def test_flush_is_noop_when_nothing_pending(session):
+    callbacks = []
+    core, coordinator = session(
+        on_user_message=callbacks.append, on_reply=callbacks.append, on_error=callbacks.append,
+    )
+    coordinator.flush()
+    _wait_for(coordinator.close)
+    assert callbacks == []
+    assert core.client.calls == 0
+    assert _transcript(core) == []
+
+
+def test_barrier_waits_for_pending_commit(session):
+    replies = []
+    core, coordinator = session(base_window=10.0, on_reply=replies.append)
+    coordinator.submit("你好")
+    _wait_for(coordinator.barrier)
+    assert _transcript(core) == [("user", "你好"), ("assistant", "ok")]
+    assert replies == ["ok"]
+    assert not coordinator.is_busy()
+
+
+def test_barrier_abort_cancels_and_clears_without_llm(session, monkeypatch):
+    # In legacy mode the second submit queues work without cancelling on its own.
+    core, coordinator = session(("discard", "unexpected"), client_type=BlockingClient, base_window=0.0)
+    coordinator.submit("m1")
+    coordinator.flush()
+    assert core.client.started.wait(timeout=5)
+    coordinator.submit("m2")
+    waiting = threading.Event()
+    idle_wait = coordinator._idle.wait
+
+    def observe_idle_wait():
+        waiting.set()
+        assert idle_wait(timeout=5)
+
+    monkeypatch.setattr(coordinator._idle, "wait", observe_idle_wait)
+    aborting = _background(lambda: coordinator.barrier(abort=True))
+    try:
+        assert waiting.wait(timeout=5), "abort did not reach its idle wait"
+        assert not aborting.done()
+    finally:
+        core.client.release.set()
+    aborting.result(timeout=5)
+
+    assert core.client.calls == 1
+    assert not coordinator.is_busy()
+    assert _transcript(core) == [("user", "m1"), ("user", "m2")]
+
+
+def test_retrieval_query_is_joined_batch_text(session, monkeypatch):
+    core, coordinator = session()
+    queries = []
+
+    def search(query, *, mark_accessed):
+        queries.append((query, mark_accessed))
+        return []
+
+    monkeypatch.setattr(core.retriever, "search", search)
+    texts = ["路线关键字", "还有一件事", "结束"]
+    for text in texts:
+        coordinator.submit(text)
+    _wait_for(coordinator.barrier)
+
+    assert queries == [("\n".join(texts), False)]
+    assert core.client.call_log[0][2].endswith("\n结束")
+
+
+def test_mark_accessed_deferred_to_commit(session):
+    core, coordinator = session(client_type=BlockingClient)
+    query = "offline query"
+    memory_id = core.store.insert("fixture memory", FakeEmbedder(8).embed([query])[0])
+    coordinator.submit(query)
+    coordinator.flush()
+    assert core.client.started.wait(timeout=5)
+    assert core.store.get(memory_id).access_count == 0
+    core.client.release.set()
+    _wait_for(coordinator.barrier)
+    assert core.store.get(memory_id).access_count == 1
+
+
+def test_close_waits_for_in_flight_and_leaves_no_thread(session):
+    core, coordinator = session(client_type=BlockingClient)
+    coordinator.submit("m1")
+    coordinator.flush()
+    assert core.client.started.wait(timeout=5)
+    closing = _background(coordinator.close)
+    try:
+        with pytest.raises(TimeoutError):
+            closing.result(timeout=0.05)
+    finally:
+        core.client.release.set()
+    closing.result(timeout=5)
+    assert not coordinator._worker.is_alive()
+    assert _transcript(core) == [("user", "m1"), ("assistant", "ok")]
+
+
+def test_zero_window_mode_never_merges_or_preempts(session):
+    core, coordinator = session(("a1", "a2"), client_type=BlockingClient, base_window=0.0)
+    coordinator.submit("m1")
+    assert core.client.started.wait(timeout=5)
+    coordinator.submit("m2")
+    core.client.release.set()
+    _wait_for(coordinator.close)
+
+    assert core.client.calls == 2
+    assert _transcript(core) == [("user", "m1"), ("user", "m2"), ("assistant", "a1"), ("assistant", "a2")]
+    assert [message.msg_id for message in core.raw_log.read_all()] == [1, 2, 3, 4]
+
+
+def test_error_is_reported_and_batch_kept_in_log(session):
+    class FailOnceClient(RecordingClient):
+        def chat(self, **kwargs):
+            reply = super().chat(**kwargs)
+            if self.calls == 1:
+                raise LLMError("first request failed")
+            return reply
+
+    errors = []
+    core, coordinator = session(("discard", "ok"), client_type=FailOnceClient, on_error=errors.append)
+    coordinator.submit("m1")
+    _wait_for(coordinator.barrier)
+    assert errors == ["first request failed"]
+    assert _transcript(core) == [("user", "m1")]
+
+    coordinator.submit("m2")
+    _wait_for(coordinator.barrier)
+    assert core.client.calls == 2
+    assert errors == ["first request failed"]
+    assert _transcript(core) == [("user", "m1"), ("user", "m2"), ("assistant", "ok")]
+
+
+def test_msg_ids_stay_unique_under_concurrent_ingest_and_commit(session, monkeypatch):
+    core, coordinator = session(("discard", "batch", "last"), client_type=BlockingClient)
+    coordinator.submit("initial")
+    coordinator.flush()
+    assert core.client.started.wait(timeout=5)
+
+    commit_scanned = threading.Event()
+    finish_commit = threading.Event()
+    scan_ids = core.raw_log.max_msg_id
+
+    def pause_first_commit():
+        max_id = scan_ids()
+        if threading.current_thread() is coordinator._worker and not commit_scanned.is_set():
+            commit_scanned.set()
+            assert finish_commit.wait(timeout=5), "commit was not released"
+        return max_id
+
+    monkeypatch.setattr(core.raw_log, "max_msg_id", pause_first_commit)
+
+    def submit_ten():
+        for i in range(10):
+            coordinator.submit(f"queued {i}")
+            time.sleep(0.005)
+
+    try:
+        _wait_for(submit_ten)
+        core.client.release.set()
+        coordinator.flush()
+        assert commit_scanned.wait(timeout=5), "commit did not scan the raw log"
+        # Force an ingest attempt while commit is between reading and writing the ID.
+        ingesting = threading.Event()
+
+        def submit_last():
+            ingesting.set()
+            coordinator.submit("concurrent")
+
+        pending = _background(submit_last)
+        assert ingesting.wait(timeout=5)
+        with pytest.raises(TimeoutError):
+            pending.result(timeout=0.05)
+    finally:
+        finish_commit.set()
+    pending.result(timeout=5)
+    _wait_for(coordinator.close)
+
+    log = core.raw_log.read_all()
+    assert len(log) == 14  # 12 user messages and 2 replies; the preempted reply is dropped.
+    assert [message.msg_id for message in log] == list(range(1, len(log) + 1))
