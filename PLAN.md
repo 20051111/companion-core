@@ -33,7 +33,8 @@
 | `app/rawlog.py` | `memory/raw_logs.jsonl` 只增追加（自增 `msg_id`）、活跃窗口读取（`msg_id > active_cursor_id`） |
 | `pytest.ini` | 注册 `integration` marker + `testpaths = tests` |
 | `config.example.yaml` | 唯一允许入库的配置模板（真实 `config.yaml` 被 `.gitignore` 忽略） |
-| `.gitignore` | 按 `./AGENTS.md` §2.1 清单 |
+
+> `.gitignore` 已由 L1 在建仓时落地（提交 `c71cdc3`），**不在任何 Stage 白名单内**，L2/L3 不得改动。
 
 > `ARCHITECTURE.md` §3 待 L1 在 v0.1 收尾时同步补入上述条目（本次不改，避免与 L2 施工冲突）。
 
@@ -65,14 +66,14 @@
 > - 遇任务单与规约矛盾、公式与断言互相推不出、需触碰白名单外文件 → **立即停手上报**，不得自行改任务单或改规约。
 
 ### Stage 0 — 骨架、配置与隔离基线
-- **白名单**：`app/__init__.py`、`app/config.py`、`config.example.yaml`、`pytest.ini`、`.gitignore`、`tests/__init__.py`、`tests/test_config.py`
+- **白名单**：`app/__init__.py`、`app/config.py`、`config.example.yaml`、`pytest.ini`、`tests/__init__.py`、`tests/test_config.py`
 - **验收断言**
   1. `config.example.yaml` 解析后得到的 dataclass 字段集合 == 需求字段集合（逐字段断言，缺一即失败），且包含 `window.hard_limit_tokens=35000`、`window.evict_target_tokens=15000`、`retrieval.sim_threshold=0.55`、`retrieval.top_k_recent=3`、`retrieval.top_k_far=2`、`pager.boundary_buffer_turns=5`、`pager.dedup_threshold=0.88`。
   2. 缺失必填字段（如 `api_keys.gemini`）→ 抛 `ConfigError`，**不得**回落到空串或环境变量硬编码兜底。
   3. 类型错误（如 `window.hard_limit_tokens: "35k"`）→ 抛 `ConfigError`。
   4. 所有相对路径（`memory/`、`data/episodic.db`）解析结果 == `<repo_root>/<相对路径>`，且与 cwd 无关（在 `tmp_path` 下 `chdir` 后结果不变）。
-  5. `.gitignore` 文本包含 `./AGENTS.md` §2.1 全部 8 个忽略项。
-  6. `pytest -q -m "not integration"` 在**零网络**下通过（用 `socket` 阻断断言：任一测试触发真实连接即失败）。
+  5. `pytest -q -m "not integration"` 在**零网络**下通过（用 `socket` 阻断断言：任一测试触发真实连接即失败）。
+  6. 仓库洁净度：`git status --short` 无 `config.yaml` / `memory/` / `data/` / `.venv/` 条目（只读核验，不修改 `.gitignore`）。
 - **停手上报条件**：`config.yaml` 字段命名与 `ARCHITECTURE.md` 描述冲突。
 
 ### Stage 1 — 原始日志与 SQLite 存储
@@ -179,5 +180,5 @@
 | R1 | `ARCHITECTURE.md` 提到的模型（Gemini 4 Hydrogen / GLM-5.4 / MiniMax-M4）真实可用 model id 未实测 | D3：代码不硬编码；S6 实测后回填 §4 |
 | R2 | `tiktoken` 估算 ≠ Gemini 真实 token，35k 阈值可能偏早/偏晚 | D1 允许 config 切换；S6 记录偏差率，必要时加 `token_safety_factor`（新增字段需 L1 批准） |
 | R3 | bge-m3 权重约 2GB，首次运行需下载；单测禁止加载 | 测试一律 `FakeEmbedder`；真实模型仅 S6 |
-| R4 | 主仓库尚未 `git init`，`memory/` 独立仓库未建 | 派发 L2 前由 L1 与用户确认是否初始化（`memory/` 独立仓库属 v0.2 才必需） |
+| R4 | ~~主仓库尚未 `git init`~~ **已消解**：主仓库已初始化（`c71cdc3`，分支 `main`，`core.autocrlf=false`，仓库级身份 `20051111 <20051111@users.noreply.github.com>`）。`memory/` 独立仓库按 D7 留待 v0.2 | 无需动作；L2 直接在 `main` 上作业 |
 | R5 | 根目录 `AGENTS.md` 的 `<verify_cmd>` 含 `py_compile app/*.py`，Stage 0 之前 `app/` 为空会报错 | S0 必须创建 `app/__init__.py`（已在白名单） |
