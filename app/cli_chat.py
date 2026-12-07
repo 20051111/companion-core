@@ -187,6 +187,9 @@ def _configure_logging(cfg: LoggingCfg) -> None:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         handlers.append(logging.FileHandler(log_path, encoding="utf-8"))
     logging.basicConfig(level=cfg.level, format=cfg.format, handlers=handlers)
+    # Third-party HTTP clients log every request URL at INFO; keep the chat terminal clean.
+    for noisy in ("httpx", "httpcore", "openai", "urllib3"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 def main() -> int:
