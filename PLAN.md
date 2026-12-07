@@ -212,6 +212,7 @@
 - [x] S5 `handle_turn` 与终端外壳
 - [x] S2.5 主对话协议可切（D15/D16，S5 后插入）
 - [x] S5.5 `/history` 历史浏览命令（S5 后插入）
+- [ ] S5.18 消息合并（动态防抖 + 乐观执行/抢占）—— **已推迟**，设计见 §6
 - [ ] S6 端到端实测（integration，非 L3）
 
 ---
@@ -230,6 +231,8 @@
 | S5 | **PLAN 断言 8 笔误** | 原文把 `/evict` 列入「零 LLM」斜杠命令，但 ARCHITECTURE §8 定义 `/evict` = 「手动强制触发一次切块归档，单步验证断点算法与 GLM 提纯质量」，**本就要调提纯模型**。裁决：`/evict` 只要求主链路零调用，未超阈值时提纯也零调用 |
 | S5 | 任务单 5 处口径澄清 | ① `\|\|\|` 拆条：3+ 连续 `\|` 视为一个分隔符（`re.split(r"\|{3,}")`），否则 `"a\|\|\|\|\|b"` 会得到 `["a","\|\|b"]`；② `build_core` 增加 `embedder=` 注入点，装配测试不加载 FastEmbed（`Retriever.__init__` 会立即编码锚点）；③ 换页挂载测试需预置 2 轮完整对话才有 `assistant→user` 断点；④ `/prompt` 的「只读」= 不写 `raw_logs.jsonl`，检索命中刷新 `access_count` 是 S2 既定副作用；⑤ REPL 测试 `input_fn=lambda _: next(lines)`，`StopIteration` 与 `EOFError` 同处理 |
 | S5.5 | 用户增量需求 | 新增 `/history [n]`：从 `raw_logs.jsonl` 读最近 n 条（默认 20，上限 500）并以本地时间打印，**零 LLM、只读、不写文件**。解决终端窗口关闭后滚屏丢失、翻不到历史的问题 |
+| S5.6～S5.17 | 用户实测反馈的 6 个修复 | ① S5.6 静默 httpx 日志；② **S5.12 修 S5.11 的失效修复**——openai SDK 是首次 `chat()` 才延迟 import，`httpx2` logger 在配置日志时尚未创建，遍历 `loggerDict` 无效，改为在 handler 上挂 `logging.Filter`（按 `record.name` 前缀丢弃）；③ S5.11/S5.16 输出前清行 + 重画提示符，消除输出与输入行互相覆盖；④ S5.13 空回车与 worker 忙碌时不再刷 `你：`；⑤ S5.9/S5.10 启动回放改为无感问答流（无横幅/编号/时间戳），名字从 `SOUL.md` 的 `<name>` 读；⑥ S5.14/S5.15 实时输出加说话人名字 + 用户名从 `USER.md` 的 `<name>` 读；⑦ S5.17 按**物理行**加前缀（修气泡内换行导致续行没名字） |
+| **S5.18** | **推迟（用户决定）** | 消息合并功能（动态防抖 + 乐观执行/抢占）**未施工**。4 次 L3 停手均为**任务单规格冲突**（L3 判断全部正确）：① 即时落盘 vs 旧测试的交错日志断言；② `on_user_message` 回调线程归属；③ 零窗口语义（合批/抢占是否仍生效）；④ `google-genai` 迭代器 `close()` 不关底层流。**已验证事实**：openai（httpx2）的 `stream.close()` **确实**关闭底层响应流（MockTransport 实测 `closed=True`）；`google-genai 3.7.0` 的 `generate_content_stream()` 迭代器 `close()` **不**关闭底层响应流（`HttpOptions.httpx_client` 可注入，可做 recording transport 包装实现真中断）。用户决定：**不做真打断**，合并功能换窗口做。完整设计见 §6 |
 
 （以下由 L2 追加）
 
@@ -244,3 +247,68 @@
 | R3 | bge-m3 权重约 2GB，首次运行需下载；单测禁止加载 | 测试一律 `FakeEmbedder`；真实模型仅 S6 |
 | R4 | ~~主仓库尚未 `git init`~~ **已消解**：主仓库已初始化（`c71cdc3`，分支 `main`，`core.autocrlf=false`，仓库级身份 `20051111 <20051111@users.noreply.github.com>`）。`memory/` 独立仓库按 D7 留待 v0.2 | 无需动作；L2 直接在 `main` 上作业 |
 | R5 | 根目录 `AGENTS.md` 的 `<verify_cmd>` 含 `py_compile app/*.py`，Stage 0 之前 `app/` 为空会报错 | S0 必须创建 `app/__init__.py`（已在白名单） |
+| R6 | `sim_threshold: 0.55` 是按 bge-m3 定的；实测改用 `intfloat/multilingual-e5-large` 后相似度基线偏高（无关句余弦 ≈ 0.81） | S6 实测 `/search` 分数分布后调整；已在 §6 记为待办 |
+| R7 | `config.example.yaml` 的 `models.embedding: BAAI/bge-m3` 在 fastembed 0.9.1 下**启动即崩**（`not supported in TextEmbedding`） | 用户本地 `config.yaml` 已改 `intfloat/multilingual-e5-large`；模板待 L1 修订 |
+| R8 | `MiniMax-M4` 拒绝 `reasoning_effort: none`（强制 adaptive thinking，报错 2013） | `models.disable_thinking_kwargs: false`（D16）；S1.5 断言 2「必须显式关 Thinking」对 M4 只能靠此开关绕过 |
+
+---
+
+## 6. 待办（Backlog）—— 消息合并：动态防抖 + 乐观执行与在途抢占
+
+> 用户已确认需求并拍板三条硬要求；**决定不做「HTTP 真打断」**，取消降级为「置标志 + 结果丢弃」。
+> 换窗口接手时：先读本节，再读归档任务单 `.stage5_18_deferred_task.tmp.bak`（含完整白名单与测试清单）。
+
+### 6.1 目标
+在**没有客户端输入态（Typing）事件**的前提下，兼顾「单句低延迟」与「连发拆句高合并率」。
+
+### 6.2 生命周期
+1. **接入即落盘**：每条用户消息立即 `append(user M_i)` 写独立一行日志并进 `Pending Buffer`（抢占时无需回滚/重排）。
+2. **规则动态防抖**（纯无状态字符串规则，按**最新一条**消息判定，判定顺序严格）：
+   - **长窗口 `2.0 × base`**：`strip()` 为空；或整条只由媒体占位符构成（`^(?:\[[^\]]*\]|【[^】]*】|\s)+$`）；或以 `，、：…` 结尾；或以未完起手词开头（`在吗/等下/等等/顺便/对了/那个/还有/然后/其实/我想`，模块内 tuple 常量，不引外部词库）。
+   - **短窗口 `0.5 × base`**：以 `？?！!。` 结尾；或 `len(stripped) >= 15`。
+   - **默认 `1.0 × base`**：其余。
+   - 新消息重置计时；`base_window` 为运行期参数（`run_repl(..., base_window=2.0)`），**不进 `config.yaml`**。
+   - REPL 空回车 = **立即 Flush**（跳过剩余等待）；无 pending 时是 no-op。
+3. **乐观执行 + 在途抢占**：窗口到期 → 锁定批次 → 启动 `In-Flight Task`（**生成过程中不输出**，完整生成后才进提交阶段）；提交前若来新消息 → **取消在途任务**、并入原批次、重启防抖。
+4. **提交点不可中断**：进入「写 `assistant` 日志 + 发回复」后屏蔽取消，保证外部可见回复与本地日志原子一致。
+5. **同一会话同一时刻最多 1 个在途任务**；新任务启动前必须确认被取消的旧任务已完成清理。
+
+### 6.3 日志与检索契约（不变）
+- N 行独立 `user` + 1 行 `assistant`；`msg_id` 连续；assistant 行 = 模型原始返回（D12）。
+- 检索 query = **当前批次所有消息的拼接文本**（`"\n".join(batch)`，首句关键词不丢）。
+- `ContextBuilder` 行为不变：批次前 k−1 条进 `history`，最后一条作当轮 `user_text`。
+
+### 6.4 用户拍板的三条硬要求
+- **A. HTTP 真实中断 → 已决定不做**。取消降级为「置 `cancel` 标志 + 丢弃未提交结果」（已发起的请求会跑完，代价是 token）。`app/llm.py` 若未来要做真中断：`chat()` 签名受 D14 约束**不得改**，应新增并列方法 `chat_cancellable(*, system_instruction, history, user_text, cancel)`；openai 路径用 `stream=True` + `stream.close()`（**已验证会关闭底层响应流**）；Gemini 路径需 `HttpOptions.httpx_client` 注入 + recording transport（SDK 迭代器 `close()` 不关底层流）。
+- **B. 检索副作用隔离**：检索阶段**只读**（`Retriever.search(query, *, mark_accessed=True)` 新增开关，`False` 时不写库），返回命中 IDs；`mark_accessed` 延后到 **Commit Point**，与 `assistant` 日志同步执行（`BuiltContext.recalled_ids` 已现成）。`ContextBuilder.build(user_text, *, mark_accessed=True)` 透传。
+- **C. 斜杠命令抢占顺序**：收到 `/` 开头命令 → **立即取消防抖定时器**；若 Pending Buffer 非空 → **同步等待其完成完整推理与 Commit** 后再执行命令；若命令是 `/reset` 或 `/stop` → **直接取消在途推理并清空缓冲，不触发额外 LLM 调用**。
+
+### 6.5 模块职责与边界
+| 模块 | 职责 | 边界 |
+| :--- | :--- | :--- |
+| `app/session.py`（**新建**） | `TurnCoordinator`：`submit/flush/barrier/close/is_busy` + `compute_window` 纯函数；单 worker 线程 + `queue.Queue` + `threading.Event` 取消信号 | **前端无关**（`on_user_message` / `on_reply` / `on_error` 三个回调；接 QQ Bot 只换回调）；**不得**在持锁时调回调或 `core.*` |
+| `app/core.py` | 新增四阶段：`ingest_user`（落盘，不可取消）/ `prepare(joined_query, mark_accessed=False, cancel)` / `generate(ctx, cancel)` / `commit(ctx, reply)`（提交点，屏蔽取消） | `handle_turn` **一个字不改**（S5 契约）；`__init__` 可加可选 `clock` |
+| `app/llm.py` | （本轮**不做**）`chat_cancellable` + `LLMCancelled` | `chat()` 签名不变（D14） |
+| `app/retrieval.py` | `search(query, *, mark_accessed=True)` | 噪音门/锚点/双通道/去重逻辑不动 |
+| `app/context_builder.py` | `build(user_text, *, mark_accessed=True)` 透传 | 其它逻辑不动 |
+| `app/cli_chat.py` | 薄适配器：`run_repl` 读输入 → 空回车 `flush()` / `/` 命令 `barrier(abort=…)` / 普通文本 `submit()`；输出回调接现有 `emit`（保留 S5.13 提示符策略、S5.16 清行回显、S5.17 物理行前缀） | 忙碌判定改用 `coordinator.is_busy()` |
+
+**回调线程归属（已裁决）**：`on_user_message` 在**调用 `submit()` 的前端线程**、锁外执行（它是「用户刚说完话」的本地回显，不能等可能阻塞在 `generate()` 的 worker）；`on_reply` / `on_error` 只在 worker 线程执行。`submit()` 内顺序钉死：① `ingest_user` → ② `on_user_message` → ③ 取锁取消在途（如需）→ ④ 入 buffer → ⑤ 重算 deadline → ⑥ 唤醒 worker。
+
+### 6.6 零窗口 legacy 模式（已裁决）
+`base_window <= 0` → **每条消息立即独立成批、不合批、不抢占**（只有 `barrier(abort=True)` 能取消）。现有 20 处 `run_repl(...)` 调用补 `base_window=0.0` 即可保持行为不变。
+
+### 6.7 现有测试的适配（已核对 3 条相关测试）
+- `test_appended_messages_are_processed_in_order` → **删除**（前提「三条各自成轮」不再成立），由 `tests/test_session.py` 的合并/抢占用例覆盖；另加 REPL 级回归 `test_sequential_submissions_keep_one_turn_each`（等上一轮提交后再送下一条，断言 3 次 LLM + `[user, assistant] * 3`）。
+- `test_exit_waits_for_in_flight_turn` → **不冲突**（`/exit` 不是聊天消息、不落盘），断言不动。
+- `test_worker_survives_single_turn_error` → 允许改同步方式（第 2 条等第 1 轮提交后再送），保留交错日志与 `calls == 2` 断言。
+- S5.13 的 3 条提示符测试直接读 `cli_chat.queue.Queue` / `processing` → 允许改写为通过 `run_repl` 公开行为 + `coordinator.is_busy()` 观察，**保留原意图**。
+- **即时落盘的必然推论**：在途期间新提交的消息先落盘，日志追加序只能是 `[user₁, user₂, assistant₁, assistant₂]`，**不可能**交错。
+
+### 6.8 建议拆成两步（降低风险）
+- **S5.18a 基础设施（不改现有行为）**：`retrieval.mark_accessed` 开关 + `context_builder` 透传 + `core` 四阶段方法 → 现有 217 条测试应保持全绿，可独立验收提交。
+- **S5.18b 协调层**：`session.py` + `cli_chat` 适配 + 测试适配（见 6.7）。
+
+### 6.9 其它待办
+- 按 S6 实测的 `/search` 分数分布调整 `retrieval.sim_threshold`（当前 0.55 对 e5-large 偏低，见 R6）。
+- `config.example.yaml` 的 `models.embedding` 待 L1 修订（见 R7）。
