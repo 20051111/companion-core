@@ -3,6 +3,7 @@
 import json
 import logging
 import queue
+import re
 import sys
 import threading
 import time
@@ -15,7 +16,7 @@ if not __package__:
 
 from app.config import ConfigError, LoggingCfg, load_config
 from app.context_builder import ContextBuildError, ContextBuilder, format_local_time
-from app.core import CompanionCore, CoreError
+from app.core import CompanionCore, CoreError, split_bubbles
 from app.embedder import Embedder, FastEmbedEmbedder
 from app.llm import GeminiClient, LLMError, OpenAICompatClient
 from app.memory_pager import EvictResult, MemoryPager
@@ -133,19 +134,44 @@ def format_history(messages: list[RawMessage], timezone_name: str) -> str:
     return "\n".join(lines)
 
 
+def read_assistant_name(memory_dir: str | Path) -> str:
+    """Read <name>…</name> from SOUL.md; fall back to "TA" when absent or unreadable."""
+    try:
+        soul = (Path(memory_dir) / "SOUL.md").read_text(encoding="utf-8")
+    except (OSError, ValueError):  # Includes UnicodeDecodeError.
+        return "TA"
+    match = re.search(r"<name>\s*(.*?)\s*</name>", soul, re.S)
+    if match is None:
+        return "TA"
+    return match.group(1).strip() or "TA"
+
+
+def format_replay(messages: list[RawMessage], assistant_name: str) -> list[str]:
+    """Render past messages like a live session, without ids, timestamps or banners."""
+    lines: list[str] = []
+    for message in messages:
+        if message.role == "user":
+            lines.append(f"你：{message.text}")
+            continue
+        bubbles = split_bubbles(message.text)
+        if not bubbles:
+            continue
+        lines.append(f"{assistant_name}：{bubbles[0]}")
+        lines.extend(bubbles[1:])
+    return lines
+
+
 def run_repl(
     core: CompanionCore,
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,
     *,
     replay: int | None = None,
+    assistant_name: str = "TA",
 ) -> None:
     if replay is not None:
-        messages = core.history(replay)
-        if messages:
-            output_fn("—— 上次的对话 ——")
-            output_fn(format_history(messages, core.config.timezone))
-            output_fn("—— 继续 ——")
+        for line in format_replay(core.history(replay), assistant_name):
+            output_fn(line)
 
     pending: queue.Queue[str | None] = queue.Queue()
     output_lock = threading.Lock()
@@ -233,7 +259,11 @@ def main() -> int:
         core = build_core()
         with core.store:
             _configure_logging(core.config.logging)
-            run_repl(core, replay=20)
+            run_repl(
+                core,
+                replay=20,
+                assistant_name=read_assistant_name(core.config.paths.memory_dir),
+            )
     except (ConfigError, ContextBuildError, CoreError, StoreError, OSError) as exc:
         print(f"启动失败：{exc}", file=sys.stderr)
         return 1

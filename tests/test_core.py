@@ -4,6 +4,7 @@ import ast
 import inspect
 import json
 import logging
+import re
 import threading
 from contextlib import ExitStack
 from dataclasses import replace
@@ -246,11 +247,15 @@ def test_replay_prints_recent_history_before_loop(make_core):
         input_fn=lambda _: next(iter(["/exit"])),
         output_fn=output.append,
         replay=20,
+        assistant_name="Aurora",
     )
 
-    assert output[0] == "—— 上次的对话 ——"
-    assert "#1" in output[1] and "#4" in output[1]
-    assert output[2] == "—— 继续 ——"
+    # Bannerless, id-less, timestamp-less: only the conversation itself.
+    assert output[0] == "你：message 0"
+    assert output[1] == "Aurora：message 1"
+    assert output[2] == "你：message 2"
+    assert output[3] == "Aurora：message 3"
+    assert all("——" not in line and "#" not in line for line in output)
     assert core.client.calls == core.pager._client.calls == 0
     assert core.raw_log.path.read_bytes() == before
 
@@ -276,6 +281,59 @@ def test_replay_defaults_off_and_empty_history_silent(make_core):
         replay=20,
     )
     assert output2 == []
+
+
+def test_format_replay_is_bannerless_and_named():
+    first_text = "  原样保留\n" + "字" * 320 + "  "
+    messages = [
+        RawMessage(1, _clock(), "user", first_text, ()),
+        RawMessage(2, _clock(), "assistant", "  第一条 ||| 第二条 |||  |||", ()),
+        RawMessage(3, _clock(), "user", "下一句", ()),
+        RawMessage(4, _clock(), "assistant", "第三条|||||第四条", ()),
+    ]
+    lines = cli_chat.format_replay(messages, "Aurora")
+    assert isinstance(lines, list) and all(isinstance(line, str) for line in lines)
+    assert all(not re.search(r"#\d+|\d{4}-\d{2}-\d{2}|——", line) for line in lines)
+    assert lines == [
+        f"你：{first_text}", "Aurora：第一条", "第二条", "你：下一句", "Aurora：第三条", "第四条",
+    ]
+    assert cli_chat.format_replay([], "Aurora") == []
+
+
+def test_read_assistant_name_parses_and_falls_back(tmp_path):
+    soul = tmp_path / "SOUL.md"
+    assert cli_chat.read_assistant_name(tmp_path) == "TA"
+    soul.write_text("<name>  Aurora  </name>", encoding="utf-8")
+    assert cli_chat.read_assistant_name(tmp_path) == "Aurora"
+    soul.write_text("<name>\nAurora\nNova\n</name><name>Other</name>", encoding="utf-8")
+    assert cli_chat.read_assistant_name(tmp_path) == "Aurora\nNova"
+    for contents in ("没有名字标签", "<name></name>", "<name> \n </name>"):
+        soul.write_text(contents, encoding="utf-8")
+        assert cli_chat.read_assistant_name(tmp_path) == "TA"
+    soul.write_bytes(b"\xff")
+    assert cli_chat.read_assistant_name(tmp_path) == "TA"
+
+
+def test_replay_output_has_no_timestamps_or_banners(make_core):
+    core = make_core()
+    core.raw_log.append("user", "前一句")
+    core.raw_log.append("assistant", "回复|||补一句")
+    before = core.raw_log.path.read_bytes()
+    out = []
+
+    def exit_after_replay(_):
+        assert out == ["你：前一句", "Aurora：回复", "补一句"]
+        return "/exit"
+
+    cli_chat.run_repl(
+        core, input_fn=exit_after_replay, output_fn=out.append, replay=20, assistant_name="Aurora",
+    )
+
+    assert all(not re.search(r"——|#|\d{4}-\d{2}-\d{2}", line) for line in out)
+    assert out[0].startswith("你：")
+    assert any(line.startswith("Aurora：") for line in out)
+    assert core.client.calls == core.purify_client.calls == 0
+    assert core.raw_log.path.read_bytes() == before
 
 
 def test_format_history_empty_and_truncation():
