@@ -7,7 +7,7 @@ from app.config import Config
 from app.context_builder import BuiltContext, ContextBuildError, ContextBuilder
 from app.llm import ChatClient
 from app.memory_pager import EvictResult, MemoryPager, PagerError, estimate_tokens
-from app.rawlog import RawLog, RawLogError
+from app.rawlog import RawLog, RawLogError, RawMessage
 from app.retrieval import Hit, RetrievalError, Retriever
 from app.store import Store, StoreError
 
@@ -100,6 +100,16 @@ class CompanionCore:
             return self.retriever.search(query_text)
         except (RetrievalError, StoreError) as exc:
             raise CoreError(str(exc)) from exc
+
+    def history(self, limit: int = 20) -> list[RawMessage]:
+        """Return the most recent raw messages, oldest first, for local browsing."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise CoreError("limit must be a positive integer")
+        try:
+            messages = self.raw_log.read_all()
+        except RawLogError as exc:
+            raise CoreError(str(exc)) from exc
+        return messages[-limit:]
 
     def prompt_preview(self) -> dict:
         """Inspect the last completed turn's prompt, or preview an empty input."""

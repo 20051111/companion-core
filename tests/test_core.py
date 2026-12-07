@@ -17,7 +17,7 @@ from app.core import CompanionCore, CoreError, configure, handle_turn, split_bub
 from app.embedder import FakeEmbedder
 from app.llm import FakeClient, GeminiClient, OpenAICompatClient
 from app.memory_pager import MemoryPager, estimate_tokens
-from app.rawlog import RawLog
+from app.rawlog import RawLog, RawMessage
 from app.retrieval import Retriever
 from app.store import Store
 
@@ -182,6 +182,51 @@ def test_slash_commands_never_call_model(make_core):
     for tag in ("soul", "user_profile", "recalled_memories", "turn_context"):
         assert f"<{tag}>" in output[3]
     assert core.raw_log.read_all() == []
+
+
+def test_history_returns_recent_messages_oldest_first(make_core):
+    core = make_core()
+    for index, role in enumerate(("user", "assistant") * 3):
+        core.raw_log.append(role, f"message {index}")
+    assert [message.msg_id for message in core.history()] == [1, 2, 3, 4, 5, 6]
+    assert [message.msg_id for message in core.history(2)] == [5, 6]
+
+
+def test_history_limit_validation(make_core):
+    core = make_core()
+    for limit in (0, -1, True, "3"):
+        with pytest.raises(CoreError, match="limit must be a positive integer"):
+            core.history(limit)
+
+
+def test_history_slash_command_is_read_only_and_zero_llm(make_core, monkeypatch):
+    core = make_core(full_window=True)
+
+    def blocked_evict():
+        pytest.fail("History must not invoke the pager")
+
+    monkeypatch.setattr(core.pager, "evict", blocked_evict)
+    before = core.raw_log.path.read_bytes()
+    lines = iter(["/history", "/history 2", "/history abc", "/exit"])
+    output = []
+    cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append)
+    assert core.client.calls == core.pager._client.calls == 0
+    assert core.raw_log.path.read_bytes() == before
+    assert len(output) == 3
+    assert "#1 你" in output[0] and "#4 TA" in output[0]
+    assert "#3 你" in output[1] and "#4 TA" in output[1]
+    assert "#1 你" not in output[1] and "#2 TA" not in output[1]
+    assert output[2].startswith("用法：")
+
+
+def test_format_history_empty_and_truncation():
+    assert cli_chat.format_history([], "Asia/Shanghai") == "（还没有对话记录）"
+    message = RawMessage(1, _clock(), "user", "字\n" + "字" * 398, ("photo.png",))
+    header, text = cli_chat.format_history([message], "Asia/Shanghai").splitlines()
+    assert "[媒体 1 个]" in header
+    assert text.strip().startswith("字 ⏎ 字")
+    assert text.strip().endswith("…")
+    assert len(text.strip()) == 301
 
 
 def test_stats_output_fields(make_core):
