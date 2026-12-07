@@ -1,0 +1,183 @@
+# Companion-Core 实施计划（PLAN.md）
+
+> 本文件由 **L1 架构总师** 维护。**L2 运行期间本文件只读**（L2 勾选里程碑时除外，需与 L1 错开）；L3 永不修改本文件。
+> 规约来源：`ARCHITECTURE.md`（技术栈/公式/Schema/XML 规范）+ `./AGENTS.md`（路径、命令、目录红线、测试隔离、5 条架构红线）。
+> 纪律来源：`~/.pi/agent/AGENTS.md` + `three-layer-pipeline-lessons` skill。
+
+---
+
+## 0. 当前阶段：v0.1 伪无限上下文底座
+
+### 0.1 范围（做）
+终端 CLI 跑通：`handle_turn` + `35k/15k` 换页 + GLM-5.4 提纯 + `bge-m3` 三层漏斗检索 + XML 缓存锁死拼装 + 4 个本地调试斜杠命令。
+
+### 0.2 范围（不做，留给后续版本）
+| 版本 | 内容 |
+| :--- | :--- |
+| v0.2 | MiniMax-M4 红线拦截、50 轮蒸馏、`memory/` 独立 Git 自动提交、Auto-Fallback |
+| v0.3 | QQ 网关、防抖合并、`\|\|\|` 拆条延迟队列、全模态直传、Paid Tier |
+| v0.4 | `heartbeat.py` 主动唤醒 |
+| v0.5 | Headless Docker + MCP 工具沙箱 |
+
+**v0.1 明确排除**：不写 `async_worker.py`、不写 `heartbeat.py`、不写 `adapters/`、**不自动修改 `USER.md`**（v0.1 只读它拼进 `system_instruction`）、不做多模态二进制直传（`media` 参数保留签名，v0.1 仅落盘路径并原样忽略）。
+
+### 0.3 v0.1 模块增补（对 `ARCHITECTURE.md` §3 目录的补充）
+`ARCHITECTURE.md` §3 未列出但 v0.1 必需的新模块，职责如下（**L2 拆单时以此为准，不得再自创模块名**）：
+
+| 文件 | 职责 |
+| :--- | :--- |
+| `app/config.py` | 加载 `config.yaml` → 冻结 dataclass；相对路径一律相对 `<repo_root>` 解析；缺字段/类型错必须显式抛错，禁止静默默认值兜底 API Key |
+| `app/llm.py` | 统一聊天客户端协议 `ChatClient` + 三个实现：`GeminiClient`（google-genai）、`OpenAICompatClient`（GLM-5.4 / MiniMax-M4）、`FakeClient`（测试）。**所有实现必须在调用参数中显式关闭 Thinking** |
+| `app/embedder.py` | `Embedder` 协议 + `FastEmbedEmbedder`（bge-m3，CPU）+ `FakeEmbedder`（确定性 hash 向量，固定维度，L2 归一化） |
+| `app/store.py` | `data/episodic.db` 的 Schema 初始化、`memories` CRUD、`system_state` 游标读写、全表向量余弦检索 |
+| `app/rawlog.py` | `memory/raw_logs.jsonl` 只增追加（自增 `msg_id`）、活跃窗口读取（`msg_id > active_cursor_id`） |
+| `pytest.ini` | 注册 `integration` marker + `testpaths = tests` |
+| `config.example.yaml` | 唯一允许入库的配置模板（真实 `config.yaml` 被 `.gitignore` 忽略） |
+| `.gitignore` | 按 `./AGENTS.md` §2.1 清单 |
+
+> `ARCHITECTURE.md` §3 待 L1 在 v0.1 收尾时同步补入上述条目（本次不改，避免与 L2 施工冲突）。
+
+---
+
+## 1. L1 定型架构决策（v0.1 不可再议，L2/L3 不得自行改）
+
+| # | 决策 | 理由 |
+| :--- | :--- | :--- |
+| D1 | **Token 估算口径** = 本地 `tiktoken` `cl100k_base` 离线估算，仅用于 35k/15k 阈值触发与断点定位；`config.yaml` 可切 `token_estimator`。**禁止**为估算发起网络 `count_tokens` | 同步主链路必须零额外 LLM/网络调用（`ARCHITECTURE.md` §5） |
+| D2 | **依赖注入**：所有外部依赖（聊天客户端、embedder、时钟、随机源）一律通过构造函数注入，禁止模块级全局单例；时钟用 `Callable[[], int]` 注入以便测试时间衰减 | 测试隔离铁律（`./AGENTS.md` §3）与可复现断言 |
+| D3 | **模型名不硬编码**：`main_chat` / `fast_worker_a` / `fast_worker_b` 的模型标识一律从 `config.yaml` 读取。**禁止在任何代码或任务单里编造/猜测模型 ID**；真实可用性由 S6 integration 阶段实测确认 | 全局铁律「禁止虚构模型名」 |
+| D4 | **提纯输出契约**：GLM-5.4 必须返回 JSON 数组，元素 `{"fact": "[YYYY-MM-DD] 第三人称原子事实", "category": "fact\|principle\|lesson", "importance": 1..5}`；解析失败**重试 1 次**，仍失败则整体放弃本次换页（见 S4 回滚不变量） | 防半成品入库污染向量库 |
+| D5 | **向量存储与检索**：`embedding` 以 `float32` 原始字节 BLOB 存入 SQLite；检索时全表载入 + numpy 余弦（v0.1 记忆量级 ≤10⁴，无需 ANN 索引） | 零重型依赖；`<repo_root>/AGENTS.md` 明确 embedding 为 L2 归一化向量 |
+| D6 | **切块失败回滚**：提纯/入库任一步失败 → 不推进 `active_cursor_id`、不写入 `memories`、不留半条记录（单事务） | 保证「活跃窗口 + 向量库」始终一致 |
+| D7 | **v0.1 不触碰 `memory/` Git**：`memory_pager` 只写 `data/episodic.db`；`raw_logs.jsonl` 只增追加；`USER.md` / `SOUL.md` 由用户手写，v0.1 只读 | `USER.md` 自动维护属 v0.2 |
+| D8 | **`handle_turn` 返回值** = `list[str]`，按 `\|\|\|` 拆分后的气泡列表；v0.1 的 `cli_chat.py` 逐条打印（v0.3 再加延迟队列） | 契约与 `ARCHITECTURE.md` §1 一致 |
+
+---
+
+## 2. Stage 拆解与验收断言
+
+> 通用规则：
+> - 每 Stage 一个 `.task.<RunTag>.tmp`，**L3 单并发串行**，相邻任务间隔 `sleep 5`。
+> - 每 Stage 验证命令统一为 `<verify_cmd>`：
+>   `cd "C:/Users/Danil/Desktop/合集/LLM/伴侣" && .venv/Scripts/python.exe -m pytest -q -m "not integration" && .venv/Scripts/python.exe -m py_compile app/*.py`
+> - 单测一律 `tmp_path` 隔离，**严禁读写根目录 `memory/` 与 `data/episodic.db`**。
+> - 断言必须包含**独立于实现的不变量**（守恒/单调/边界/幂等），不得只写「等于某数」。
+> - 遇任务单与规约矛盾、公式与断言互相推不出、需触碰白名单外文件 → **立即停手上报**，不得自行改任务单或改规约。
+
+### Stage 0 — 骨架、配置与隔离基线
+- **白名单**：`app/__init__.py`、`app/config.py`、`config.example.yaml`、`pytest.ini`、`.gitignore`、`tests/__init__.py`、`tests/test_config.py`
+- **验收断言**
+  1. `config.example.yaml` 解析后得到的 dataclass 字段集合 == 需求字段集合（逐字段断言，缺一即失败），且包含 `window.hard_limit_tokens=35000`、`window.evict_target_tokens=15000`、`retrieval.sim_threshold=0.55`、`retrieval.top_k_recent=3`、`retrieval.top_k_far=2`、`pager.boundary_buffer_turns=5`、`pager.dedup_threshold=0.88`。
+  2. 缺失必填字段（如 `api_keys.gemini`）→ 抛 `ConfigError`，**不得**回落到空串或环境变量硬编码兜底。
+  3. 类型错误（如 `window.hard_limit_tokens: "35k"`）→ 抛 `ConfigError`。
+  4. 所有相对路径（`memory/`、`data/episodic.db`）解析结果 == `<repo_root>/<相对路径>`，且与 cwd 无关（在 `tmp_path` 下 `chdir` 后结果不变）。
+  5. `.gitignore` 文本包含 `./AGENTS.md` §2.1 全部 8 个忽略项。
+  6. `pytest -q -m "not integration"` 在**零网络**下通过（用 `socket` 阻断断言：任一测试触发真实连接即失败）。
+- **停手上报条件**：`config.yaml` 字段命名与 `ARCHITECTURE.md` 描述冲突。
+
+### Stage 1 — 原始日志与 SQLite 存储
+- **白名单**：`app/rawlog.py`、`app/store.py`、`tests/test_rawlog.py`、`tests/test_store.py`
+- **验收断言**
+  1. **Schema 一致性**：对 `tmp_path` 新建库执行 `PRAGMA table_info(memories)`，列名与类型逐项等于 `ARCHITECTURE.md` §4.3（`id TEXT PK`、`fact_text TEXT NOT NULL`、`embedding BLOB NOT NULL`、`category TEXT DEFAULT 'fact'`、`importance INTEGER DEFAULT 3`、`created_at INTEGER NOT NULL`、`last_accessed INTEGER NOT NULL`、`access_count INTEGER DEFAULT 0`）；`system_state` 仅有 `key`/`value` 两列且 `key` 为 PK。
+  2. **只增不改不变量**：追加 N 条后重读，前 N 行的**原始字节**与追加前完全一致（逐行 `bytes` 相等）。
+  3. `msg_id` 严格连续自增（1..N），并发/重复追加后仍无空洞、无重复（幂等性：同一进程重复打开文件后下一个 id 仍为 N+1）。
+  4. **禁 Base64**：写入内容含 `data:` URI 或 `base64,` 前缀时必须抛错拒绝（不是静默截断）；`media_refs` 元素必须是本地路径字符串。
+  5. `category` 写入非枚举值 → 抛错；`importance` 越界（0 或 6）→ 抛错。
+  6. `embedding` 读回向量与写入向量的 L2 范数差 ≤ 1e-6、维度一致、`float32` 往返无精度漂移（`np.allclose(rtol=1e-6)`）。
+  7. 游标读写：`set_active_cursor(k)` 后 `active_window()` 返回的集合恰好是 `msg_id > k`（边界：k=最大 id → 空集；k=0 → 全集）。
+- **停手上报条件**：Schema 与 §4.3 有任何出入（例如需要新增列）。
+
+### Stage 2 — Embedding 与三层漏斗检索
+- **白名单**：`app/embedder.py`、`app/retrieval.py`、`tests/test_embedder.py`、`tests/test_retrieval.py`
+- **验收断言**
+  1. `FakeEmbedder`：同文本两次编码**逐位相同**；不同文本向量 L2 范数 == 1（±1e-6）；输出维度 == 声明维度。
+  2. **噪音门边界**：清洗后长度 4 → 触发检索；长度 5 → 不检索、返回空列表（严格按 `<= 4` 判定）；纯标点/空白 → 视为长度 0 → 不检索。
+  3. **硬门槛边界**：构造相似度 0.54 的候选 → 不召回；0.56 → 召回（用受控向量直接构造，阈值来自 config 而非硬编码）。
+  4. **近期通道公式复算**：对固定输入，用独立脚本按 `ARCHITECTURE.md` §5.1 公式算出期望 Score，与实现输出逐条比对，绝对误差 ≤ 1e-6；并断言 `Δt` 增大 → Score **单调不增**（`access_count` 固定时）。
+  5. **抗衰减不变量**：`access_count` 更高的同相似度记忆，在相同 `Δt` 下 Score 更高。
+  6. **远期通道关闭时间衰减**：同一条记忆改变 `created_at`（Δt 相差 365 天）→ 远期通道排序与分数**完全不变**。
+  7. **名额上限**：近期 ≤3、远期 ≤2，合计 ≤5；候选不足时不补位、不重复。
+  8. **回溯锚点**：命中时阈值放宽到 0.45、上限扩到 8（构造 0.46 候选断言被召回；未命中时该候选不被召回）。
+  9. **决策锚点**：命中时**额外**执行一次 `category IN ('principle','lesson')` 查询，且该查询结果与常规双通道结果**按 id 去重**后合并（不变量：无重复 id）。
+  10. 检索全流程**零网络、零 LLM 调用**（注入的 FakeClient 调用计数 == 0）。
+- **停手上报条件**：§5.1 公式与上述断言互相推不出；锚点短句需增删（属规约变更）。
+
+### Stage 3 — XML 语义边界与缓存锁死拼装
+- **白名单**：`app/context_builder.py`、`tests/test_context_builder.py`
+- **验收断言**
+  1. **头部字节锁死不变量**：连续两轮（不同时间戳、不同召回结果）调用，`system_instruction` 字符串**逐字节相等**；且不含 `recalled_memories` / `turn_context` / 任何 ISO 时间戳正则 `\d{4}-\d{2}-\d{2}T\d{2}:\d{2}`。
+  2. `system_instruction` 中 `<soul>` 与 `<user_profile>` 标签各出现且仅出现一次、正确闭合，内容分别等于 `SOUL.md` / `USER.md` 全文。
+  3. **挂载位置不变量**：`<recalled_memories>` 与 `<turn_context>` 出现在**最后一条 user 消息之前且紧贴**（两者与该 user 文本之间无其他 history 消息）。
+  4. **History 边界**：`msg_id <= active_cursor_id` 的消息**一条也不出现**；`msg_id > cursor` 的**全部出现且顺序不变**（边界：cursor=0 全量；cursor=最大 id → history 为空）。
+  5. 无召回时 `<recalled_memories>` 内容为空标签或省略，但**头部仍逐字节不变**（不得因召回为空而改写头部）。
+  6. 所有 XML 标签闭合（用 `xml.etree` 解析整体包裹后不抛异常；标签名集合 ⊆ {soul, user_profile, recalled_memories, turn_context}）。
+  7. 拼装过程零网络、零 LLM 调用。
+- **停手上报条件**：为满足缓存锁死必须改动 `system_instruction` 组成（触碰 `AGENTS.md` §4.4 红线）。
+
+### Stage 4 — 35k/15k 换页与提纯入库
+- **白名单**：`app/memory_pager.py`、`tests/test_memory_pager.py`
+- **验收断言**
+  1. **硬对齐不变量（最高优先级）**：任意输入下，切出集合必须是「完整 `(User, Assistant)` 轮次」的前缀——断言：切出消息数为偶数、且每对 `(user, assistant)` 的 `msg_id` 在原序列中相邻、且 user/assistant 角色严格交替。
+  2. **软对齐公式复算**：`BoundaryScore` 用独立脚本按 §6.1 公式复算，逐候选误差 ≤ 1e-6；断言 `Δt=0 且相邻向量相同` 时 Score == 0（边界值），`Δt ≥ 30min` 时时间项 == 1.0（饱和上限）。
+  3. **缓冲带边界**：最优断点必须落在「最接近 15k 位置 ±5 轮」之内；构造一个缓冲带外的高分候选，断言**不被选中**。
+  4. **触发与目标**：活跃窗口 token < 35k → 不触发（幂等：连续调用两次，第二次无副作用、无新记录、游标不变）；≥35k → 触发，切出量落在 `[15k - 单轮最大 token, 15k + 单轮最大 token]` 容差内（容差来源：硬对齐禁止拆轮，最小切出粒度为 1 轮）。
+  5. **提纯契约**：注入返回合法 JSON 的 FakeClient → 每条入库 `fact_text` 匹配 `^\[\d{4}-\d{2}-\d{2}\] `；`category ∈ {fact, principle, lesson}`；`importance ∈ [1,5]`。
+  6. **解析失败重试**：FakeClient 第一次返回非法 JSON、第二次合法 → 恰好调用 2 次且入库成功；两次都非法 → **零入库、游标不变、库内记录数不变**。
+  7. **去重边界**：与已有记录相似度 0.881 → 覆盖更新（记录条数不变、`fact_text` 更新、`last_accessed` 刷新）；0.879 → 插入新记录（条数 +1）。
+  8. **游标推进一致性**：换页成功后 `active_cursor_id` == 断点处最后一条被切出消息的 `msg_id`；此后 `active_window()` 的 token 数回落到约 20k 量级（断言 < 35k 且 > 15k）。
+  9. **事务原子性**：入库中途注入异常（FakeStore 抛错）→ `memories` 条数、游标、`raw_logs.jsonl` 三者**全部回到操作前状态**。
+  10. 换页过程除 GLM-5.4 提纯外零其他 LLM 调用；`USER.md` / `SOUL.md` 文件在换页前后**字节不变**。
+- **停手上报条件**：§6.1 断点算法无法同时满足「硬对齐」与「±5 轮缓冲带」；提纯 JSON 契约需变更。
+
+### Stage 5 — `handle_turn` 与终端外壳
+- **白名单**：`app/core.py`、`app/cli_chat.py`、`tests/test_core.py`
+- **验收断言**
+  1. **签名契约**：`inspect.signature(handle_turn)` 参数为 `(text: str, media: list | None = None)`，返回 `list[str]`；`media=None` 与 `media=[]` 行为一致。
+  2. **`|||` 拆条**：FakeClient 返回 `"a|||b|||c"` → 返回 `["a","b","c"]`；返回无分隔符文本 → 长度为 1 的列表；空段被丢弃（`"a|||||b"` → `["a","b"]`）。
+  3. **日志双写**：一次 `handle_turn` 后 `raw_logs.jsonl` 恰好新增 2 行，角色依次为 `user` / `assistant`，`msg_id` 连续，`user` 行 `text` 等于入参原文（**不得**把 `<recalled_memories>` 等拼装内容写进日志）。
+  4. **主链路零额外 LLM 调用**：一次 `handle_turn` 中 FakeClient 调用次数 == 1（换页未触发时）；注入的 FakeEmbedder 只做本地编码。
+  5. **换页挂载点**：注入「窗口已满」状态时，`handle_turn` 在**本轮回复落盘之后**触发换页，且换页失败不影响本轮返回值（返回值与日志双写仍完整）。
+  6. **CLI 斜杠命令不发模型**：`/stats`、`/evict`、`/search <kw>`、`/prompt` 四个命令执行后 FakeClient 调用计数**增量为 0**（`/prompt` 打印结构含头部与尾部标签名）。
+  7. `/stats` 输出包含：活跃窗口 token 数、`active_cursor_id`、`memories` 条数三项。
+  8. CLI 对空输入、Ctrl-C、EOF 正常退出且不产生半条日志行（末行 JSON 可解析）。
+- **停手上报条件**：`handle_turn` 契约需变更（触碰 `AGENTS.md` §4.1 红线）。
+
+### Stage 6 — 端到端实测（`@pytest.mark.integration`，默认跳过）
+- **性质**：**非 L3 施工任务**，由 L2 在 S0~S5 全绿后向 L1 汇报，由用户与 L1 决定是否执行（涉及真实 API Key、真实模型下载、真实 `memory/` 写入）。
+- **前置**：`config.yaml` 就位（真实 Key）、`memory/SOUL.md` 与 `memory/USER.md` 由用户手写。
+- **验收口径（人工 + 日志）**
+  1. `config.yaml` 临时设 `1500 / 600`，用 `.venv/Scripts/python.exe app/cli_chat.py` 连续对话 8~12 轮，`/stats` 显示换页已触发、游标已推进。
+  2. `/evict` 单步触发一次，`/search <关键词>` 能召回刚归档的原子事实，相似度分数与预期相符。
+  3. `/prompt` 打印的 `system_instruction` 头部与前一轮**逐字节相同**，动态内容全部位于尾部。
+  4. 实测记录：各模型真实可用 model id、Prompt Cache 命中率、`tiktoken` 估算与 Gemini 真实 token 的偏差百分比（**记录进本 PLAN 的「实测回填」小节，不作为 v0.1 阻断项**）。
+  5. `memory/` 与 `data/` 未被任何单测触碰（`git status` / 文件 mtime 核对）。
+
+---
+
+## 3. 里程碑勾选（L2 收尾时勾选）
+
+- [ ] S0 骨架、配置与隔离基线
+- [ ] S1 原始日志与 SQLite 存储
+- [ ] S2 Embedding 与三层漏斗检索
+- [ ] S3 XML 语义边界与缓存锁死拼装
+- [ ] S4 35k/15k 换页与提纯入库
+- [ ] S5 `handle_turn` 与终端外壳
+- [ ] S6 端到端实测（integration，非 L3）
+
+---
+
+## 4. 返工记录 / 第三层实现优于任务单 / 实测回填
+
+（空，由 L2 追加）
+
+---
+
+## 5. 已知风险与开放问题
+
+| # | 风险 | 处置 |
+| :--- | :--- | :--- |
+| R1 | `ARCHITECTURE.md` 提到的模型（Gemini 4 Hydrogen / GLM-5.4 / MiniMax-M4）真实可用 model id 未实测 | D3：代码不硬编码；S6 实测后回填 §4 |
+| R2 | `tiktoken` 估算 ≠ Gemini 真实 token，35k 阈值可能偏早/偏晚 | D1 允许 config 切换；S6 记录偏差率，必要时加 `token_safety_factor`（新增字段需 L1 批准） |
+| R3 | bge-m3 权重约 2GB，首次运行需下载；单测禁止加载 | 测试一律 `FakeEmbedder`；真实模型仅 S6 |
+| R4 | 主仓库尚未 `git init`，`memory/` 独立仓库未建 | 派发 L2 前由 L1 与用户确认是否初始化（`memory/` 独立仓库属 v0.2 才必需） |
+| R5 | 根目录 `AGENTS.md` 的 `<verify_cmd>` 含 `py_compile app/*.py`，Stage 0 之前 `app/` 为空会报错 | S0 必须创建 `app/__init__.py`（已在白名单） |
