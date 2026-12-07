@@ -139,6 +139,50 @@ def test_configure_logging_silences_http_clients(tmp_path, example_yaml_path):
             logging.getLogger(name).setLevel(logging.NOTSET)
 
 
+def test_configure_logging_silences_httpx_family(tmp_path, example_yaml_path):
+    cfg = load_config(example_yaml_path, repo_root=tmp_path)
+    noisy_loggers = ("httpx", "httpx2", "httpcore", "openai", "urllib3")
+    try:
+        for name in noisy_loggers:
+            logging.getLogger(name).setLevel(logging.NOTSET)
+        cli_chat._configure_logging(cfg.logging)
+        for name in noisy_loggers:
+            assert logging.getLogger(name).level == logging.WARNING
+        assert logging.getLogger("app.core").level == logging.NOTSET
+    finally:
+        for name in noisy_loggers:
+            logging.getLogger(name).setLevel(logging.NOTSET)
+
+
+def test_emit_with_prompt_redraws_only_when_interactive(capsys):
+    collector = []
+    cli_chat.emit_with_prompt(collector.append, "hello", interactive=False, awaiting_input=True)
+    assert collector == ["hello"]
+    assert capsys.readouterr().out == ""
+
+    collector.clear()
+    cli_chat.emit_with_prompt(collector.append, "hello", interactive=True, awaiting_input=False)
+    assert collector == ["hello"]
+    assert capsys.readouterr().out == ""
+
+    collector.clear()
+    cli_chat.emit_with_prompt(collector.append, "hello", interactive=True, awaiting_input=True)
+    assert collector == ["hello"]
+    output = capsys.readouterr().out
+    assert output.startswith("\r\033[2K") and output.endswith("你：")
+
+
+def test_set_interactive_toggles_flag():
+    try:
+        assert cli_chat._interactive is False
+        cli_chat.set_interactive(True)
+        assert cli_chat._interactive is True
+        cli_chat.set_interactive(False)
+        assert cli_chat._interactive is False
+    finally:
+        cli_chat.set_interactive(False)
+
+
 def test_d9_log_discipline_across_app(repo_root):
     forbidden = {"loguru", "structlog", "logbook"}
     for path in (repo_root / "app").rglob("*.py"):
