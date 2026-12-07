@@ -1,0 +1,133 @@
+"""Local episodic memory retrieval with noise gating and anchor routing."""
+
+from __future__ import annotations
+
+import logging
+import math
+import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+
+import numpy as np
+
+from app.config import RetrievalCfg
+from app.embedder import Embedder
+from app.store import Memory, Store
+
+logger = logging.getLogger(__name__)
+
+
+class RetrievalError(Exception):
+    """Raised when retrieval cannot be completed."""
+
+
+@dataclass(frozen=True, slots=True)
+class Hit:
+    memory: Memory
+    score: float
+    cosine: float
+    channel: str
+
+
+def clean_text(text: str) -> str:
+    return re.sub(r"[\W_]+", "", text, flags=re.UNICODE)
+
+
+def cosine(a: np.ndarray, b: np.ndarray) -> float:
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    denominator = np.linalg.norm(a) * np.linalg.norm(b)
+    return float(np.dot(a, b) / denominator) if denominator else 0.0
+
+
+class Retriever:
+    def __init__(
+        self,
+        *,
+        store: Store,
+        embedder: Embedder,
+        retrieval_cfg: RetrievalCfg,
+        clock: Callable[[], int],
+        anchor_phrases: tuple[Sequence[str], Sequence[str]] | None = None,
+    ):
+        self._store = store
+        self._embedder = embedder
+        self._cfg = retrieval_cfg
+        self._clock = clock
+        if anchor_phrases is None:
+            anchors = retrieval_cfg.anchor_phrases
+            anchor_phrases = (anchors.recall, anchors.decision)
+        recall_texts, decision_texts = anchor_phrases
+        self._recall_vecs = embedder.embed(recall_texts)
+        self._decision_vecs = embedder.embed(decision_texts)
+
+    def recent_score(self, *, cosine: float, dt_days: float, importance: int, access_count: int) -> float:
+        cfg = self._cfg
+        decay_days = cfg.recency_half_life_days * (1 + cfg.access_count_boost * access_count)
+        return (
+            cfg.weight_sim * cosine
+            + cfg.weight_recency * math.exp(-dt_days / decay_days)
+            + cfg.weight_importance * (importance / 5)
+        )
+
+    def search(self, query_text: str) -> list[Hit]:
+        cfg = self._cfg
+        if len(clean_text(query_text)) <= cfg.noise_gate_max_len:
+            return []
+
+        now = self._clock()
+        user_vec = self._embedder.embed([query_text])[0]
+        candidates = [(m, cosine(user_vec, m.embedding)) for m in self._store.all_memories()]
+        recall_hit = any(cosine(user_vec, v) >= cfg.anchor_threshold for v in self._recall_vecs)
+        decision_hit = any(cosine(user_vec, v) >= cfg.anchor_threshold for v in self._decision_vecs)
+
+        if recall_hit:
+            threshold = cfg.recall_anchor_sim_threshold
+            cap_recent = cap_far = cfg.recall_anchor_top_k
+        else:
+            threshold = cfg.sim_threshold
+            cap_recent, cap_far = cfg.top_k_recent, cfg.top_k_far
+
+        pool = [(memory, sim) for memory, sim in candidates if sim >= threshold]
+        recent = [
+            Hit(
+                memory,
+                self.recent_score(
+                    cosine=sim,
+                    dt_days=(now - memory.last_accessed) / 86400.0,
+                    importance=memory.importance,
+                    access_count=memory.access_count,
+                ),
+                sim,
+                "recent",
+            )
+            for memory, sim in pool
+        ]
+        recent.sort(key=lambda hit: hit.score, reverse=True)
+        # Break cosine ties by ID rather than the store's creation-time order.
+        far_pool = sorted(pool, key=lambda pair: (-pair[1], pair[0].id))[:cap_far]
+        far = [Hit(memory, sim, sim, "far") for memory, sim in far_pool]
+
+        decision = []
+        if decision_hit:
+            non_fact_categories = tuple(c for c in self._store.categories if c != "fact")
+            decision_pool = [
+                (memory, sim) for memory, sim in candidates
+                if sim >= cfg.sim_threshold and memory.category in non_fact_categories
+            ]
+            decision_pool.sort(key=lambda pair: pair[1], reverse=True)
+            decision = [
+                Hit(memory, sim, sim, "decision")
+                for memory, sim in decision_pool[:cfg.top_k_recent]
+            ]
+
+        unique: dict[str, Hit] = {}
+        for hit in recent[:cap_recent] + far + decision:
+            unique.setdefault(hit.memory.id, hit)
+        hits = sorted(unique.values(), key=lambda hit: hit.score, reverse=True)
+        if recall_hit:
+            hits = hits[:cfg.recall_anchor_top_k]
+        if hits:
+            self._store.mark_accessed([hit.memory.id for hit in hits], accessed_at=now)
+        logger.debug("Retrieved %d memories (recall=%s, decision=%s)", len(hits), recall_hit, decision_hit)
+        return hits
