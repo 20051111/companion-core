@@ -31,6 +31,7 @@ PURIFY_INSTRUCTION = (
     "category（fact、principle 或 lesson）和 importance（1 到 5 的整数）三个字段。"
     "没有值得保留的记忆时输出 []。"
 )
+_interactive = False
 
 
 def _now() -> int:
@@ -161,6 +162,33 @@ def format_replay(messages: list[RawMessage], assistant_name: str) -> list[str]:
     return lines
 
 
+PROMPT = "你："
+_CLEAR_LINE = "\r\033[2K"
+
+
+def emit_with_prompt(
+    output_fn: Callable[[str], None],
+    message: str,
+    *,
+    interactive: bool,
+    awaiting_input: bool,
+) -> None:
+    """Print one line; when the user is mid-typing in a real terminal, redraw the prompt."""
+    if interactive and awaiting_input:
+        sys.stdout.write(_CLEAR_LINE)
+        sys.stdout.flush()
+    output_fn(message)
+    if interactive and awaiting_input:
+        sys.stdout.write(PROMPT)
+        sys.stdout.flush()
+
+
+def set_interactive(flag: bool) -> None:
+    """Enable terminal line redraw; main() turns it on only for a real TTY."""
+    global _interactive
+    _interactive = bool(flag)
+
+
 def run_repl(
     core: CompanionCore,
     input_fn: Callable[[str], str] = input,
@@ -175,10 +203,13 @@ def run_repl(
 
     pending: queue.Queue[str | None] = queue.Queue()
     output_lock = threading.Lock()
+    awaiting_input = threading.Event()
 
     def emit(message: str) -> None:
         with output_lock:
-            output_fn(message)
+            emit_with_prompt(
+                output_fn, message, interactive=_interactive, awaiting_input=awaiting_input.is_set()
+            )
 
     def consume() -> None:
         while True:
@@ -222,7 +253,11 @@ def run_repl(
     try:
         while not stopping:
             try:
-                text = input_fn("你：")
+                awaiting_input.set()
+                try:
+                    text = input_fn(PROMPT)
+                finally:
+                    awaiting_input.clear()
                 parts = text.split(maxsplit=1)
                 if parts:
                     stopping = parts[0] in {"/exit", "/quit"}
@@ -250,8 +285,12 @@ def _configure_logging(cfg: LoggingCfg) -> None:
         handlers.append(logging.FileHandler(log_path, encoding="utf-8"))
     logging.basicConfig(level=cfg.level, format=cfg.format, handlers=handlers)
     # Third-party HTTP clients log every request URL at INFO; keep the chat terminal clean.
-    for noisy in ("httpx", "httpcore", "openai", "urllib3"):
-        logging.getLogger(noisy).setLevel(logging.WARNING)
+    noisy_prefixes = ("httpx", "httpcore", "openai", "urllib3")
+    for name in list(logging.root.manager.loggerDict):
+        if name.startswith(noisy_prefixes):
+            logging.getLogger(name).setLevel(logging.WARNING)
+    for prefix in noisy_prefixes:
+        logging.getLogger(prefix).setLevel(logging.WARNING)
 
 
 def main() -> int:
@@ -259,6 +298,7 @@ def main() -> int:
         core = build_core()
         with core.store:
             _configure_logging(core.config.logging)
+            set_interactive(sys.stdout.isatty())
             run_repl(
                 core,
                 replay=20,
