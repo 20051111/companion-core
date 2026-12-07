@@ -194,7 +194,7 @@
 - [x] S1.5 LLM 客户端协议与 Fake 注入
 - [x] S2 Embedding 与三层漏斗检索
 - [x] S3 XML 语义边界与缓存锁死拼装
-- [ ] S4 35k/15k 换页与提纯入库
+- [x] S4 35k/15k 换页与提纯入库
 - [ ] S5 `handle_turn` 与终端外壳
 - [ ] S6 端到端实测（integration，非 L3）
 
@@ -210,6 +210,7 @@
 | S2 | 任务单口径澄清 | 回溯锚点命中时：有效门槛**替换**为 `recall_anchor_sim_threshold`，候选走同一双通道排序，仅名额扩至 `recall_anchor_top_k`，不做二次补位 |
 | S3 | **依赖补齐（L2 自行批准）** | `requirements.txt` 新增 `tzdata>=2024.1`：D11 要求 `<turn_context>` 按 `config.timezone` 本地时区展示，stdlib `zoneinfo` 在 Windows 上无此包会抛 `ZoneInfoNotFoundError`（已实测）。纯数据包、零网络、零副作用，不属架构变更 |
 | S3 | 返工 1 轮（任务单口径） | 模板 `<soul>\n{…}\n</soul>` 两侧换行与「`.text == 原文`」断言冲突；裁决：模板字节保持，断言改为 `.text == "\n" + 原文 + "\n"`（不用 strip），另加模板字节全等断言 |
+| S4 | 返工 1 轮（算法加约束 + 任务单 2 处事实错） | ① 软对齐缓冲带内先过滤「切出后剩余 < hard_limit」的候选再评分，带内无达标候选时退化为切出量最大者（防换页后立即重触发）；② 任务单 `cfg.window.__dict__` 在 `slots=True` 下不存在，改显式传参；③ 去重覆盖 SQL 同时刷新 `last_accessed`（PLAN 断言 8 要求，S1 `update_fact` 未覆盖） |
 
 （以下由 L2 追加）
 

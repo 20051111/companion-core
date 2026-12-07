@@ -1,0 +1,333 @@
+"""Stage 4 acceptance tests for active-window paging."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pytest
+
+from app.config import load_config
+from app.embedder import FakeEmbedder
+from app.llm import FakeClient
+from app.memory_pager import (
+    Boundary,
+    MemoryPager,
+    PagerError,
+    TokenEstimator,
+    boundary_score,
+    estimate_tokens,
+)
+from app.rawlog import RawLog, RawMessage
+from app.store import Store
+
+
+PURIFY_INSTR = "test purify instruction"
+
+
+def _config(example_yaml_path, tmp_path, *, hard=400, target=150):
+    cfg = load_config(example_yaml_path, repo_root=tmp_path)
+    return replace(cfg, window=replace(
+        cfg.window, hard_limit_tokens=hard, evict_target_tokens=target,
+    ))
+
+
+def _pager(tmp_path, example_yaml_path, *, responses, hard=400, target=150, vectors=None, clock=None):
+    cfg = _config(example_yaml_path, tmp_path, hard=hard, target=target)
+    now = [1765121400] if clock is None else clock
+    raw = RawLog(tmp_path / "raw_logs.jsonl", clock=lambda: now[0])
+    store = Store(tmp_path / "episodic.db", categories=cfg.pager.categories, clock=lambda: now[0])
+    embedder = FakeEmbedder(dim=8, vectors=vectors)
+    client = FakeClient(responses)
+    pager = MemoryPager(
+        raw_log=raw, store=store, embedder=embedder, client=client,
+        config=cfg, clock=lambda: now[0], purify_instruction=PURIFY_INSTR,
+    )
+    return cfg, now, raw, store, embedder, client, pager
+
+
+def _append_turns(raw, now, turns, *, step=60, text_size=80):
+    for index in range(turns):
+        now[0] += step
+        raw.append("user", f"user-{index} " + "x" * text_size)
+        now[0] += step
+        raw.append("assistant", f"assistant-{index} " + "y" * text_size)
+
+
+def _valid_facts(count=1):
+    return json.dumps([
+        {"fact": f"[2020-01-01] user fact {index}", "category": "fact", "importance": 3}
+        for index in range(count)
+    ])
+
+
+def test_hard_alignment_prefix_of_complete_turns(tmp_path, example_yaml_path):
+    cfg, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[_valid_facts()], hard=100, target=50,
+        vectors={"user-0 " + "x" * 80: np.array([1, 0, 0, 0, 0, 0, 0, 0]),
+                 "assistant-0 " + "y" * 80: np.array([1, 0, 0, 0, 0, 0, 0, 0])},
+    )
+    _append_turns(raw, now, 10, text_size=80)
+    result = pager.evict()
+    assert not result.skipped
+    assert result.evicted_count % 2 == 0
+    original = raw.active_window(0)
+    chunk = original[: result.cut.cut_index]
+    assert all((chunk[i].role, chunk[i + 1].role) == ("user", "assistant") for i in range(0, len(chunk), 2))
+    assert all(chunk[i + 1].msg_id == chunk[i].msg_id + 1 for i in range(0, len(chunk), 2))
+    assert raw.active_window(result.cut.cut_msg_id)[0].role == "user"
+    store.close()
+
+
+@pytest.mark.parametrize("dt, cos", [(0, 1), (10, 0.2), (1800, 0), (3600, 0.75), (100, -0.5)])
+def test_boundary_score_formula_independent_recompute(dt, cos):
+    cap = 1800
+    expected = 0.5 * min(dt / cap, 1.0) + 0.5 * (1 - cos)
+    assert abs(boundary_score(dt, cos, gap_cap_seconds=cap) - expected) <= 1e-6
+    assert boundary_score(0, 1, gap_cap_seconds=cap) == 0.0
+    assert boundary_score(cap, cos, gap_cap_seconds=cap) == 0.5 + 0.5 * (1 - cos)
+    assert boundary_score(10 * cap, cos, gap_cap_seconds=cap) == boundary_score(cap, cos, gap_cap_seconds=cap)
+
+
+def test_soft_alignment_within_buffer_band(tmp_path, example_yaml_path):
+    cfg, _, _, store, embedder, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[_valid_facts()], hard=100, target=100,
+        vectors={"same": np.ones(8, dtype=np.float32), "other": np.r_[1.0, np.zeros(7)]},
+    )
+    messages = []
+    timestamp = 1000
+    for turn in range(30):
+        messages.extend([
+            RawMessage(2 * turn + 1, timestamp, "user", "same", ()),
+            RawMessage(2 * turn + 2, timestamp + 1, "assistant", "same", ()),
+        ])
+        timestamp += 60
+    # Make a very distant perfect boundary outside the ±5-turn band.
+    messages[2 * 20 + 1] = RawMessage(2 * 20 + 2, timestamp + 3600, "assistant", "other", ())
+    messages[2 * 20 + 2] = RawMessage(2 * 20 + 3, timestamp + 7200, "user", "same", ())
+    result = pager.find_boundary(messages)
+    assert result is not None
+    selected_turn = result.cut_index // 2
+    target_turn = min(range(1, 30), key=lambda turn: abs(turn * 2 * 1 - cfg.window.evict_target_tokens))
+    assert abs(selected_turn - target_turn) <= cfg.pager.boundary_buffer_turns
+    assert selected_turn != 21
+    store.close()
+
+
+def test_trigger_threshold_and_idempotence(tmp_path, example_yaml_path):
+    cfg, now, raw, store, _, client, pager = _pager(
+        tmp_path, example_yaml_path, responses=[_valid_facts()], hard=400, target=150,
+    )
+    _append_turns(raw, now, 1, text_size=10)
+    before = (store.count(), store.get_active_cursor())
+    assert not pager.should_evict()
+    assert pager.evict().reason == "below_threshold"
+    assert pager.evict().reason == "below_threshold"
+    assert (store.count(), store.get_active_cursor()) == before
+    for _ in range(20):
+        _append_turns(raw, now, 1, text_size=80)
+        if pager.should_evict():
+            break
+    result = pager.evict()
+    assert result.evicted_count > 0
+    assert client.calls == 1
+    assert pager.evict().reason == "below_threshold"
+    store.close()
+
+
+def test_purify_contract_shape(tmp_path, example_yaml_path):
+    cfg, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path,
+        responses=[json.dumps([
+            {"fact": "[2020-01-01] old date", "category": "fact", "importance": 1},
+            {"fact": "principle fact", "category": "principle", "importance": 5},
+            {"fact": "lesson fact", "category": "lesson", "importance": 3},
+        ])],
+        hard=50, target=20,
+        vectors={
+            "[2025-12-07] old date": np.array([1, 0, 0, 0, 0, 0, 0, 0], dtype=np.float32),
+            "[2025-12-07] principle fact": np.array([0, 1, 0, 0, 0, 0, 0, 0], dtype=np.float32),
+            "[2025-12-07] lesson fact": np.array([0, 0, 1, 0, 0, 0, 0, 0], dtype=np.float32),
+        },
+    )
+    _append_turns(raw, now, 4, text_size=100)
+    result = pager.evict()
+    assert not result.skipped
+    memories = store.all_memories()
+    assert len(memories) == 3
+    assert all(re.match(r"^\[\d{4}-\d{2}-\d{2}\] ", memory.fact_text) for memory in memories)
+    assert all(memory.category in cfg.pager.categories and 1 <= memory.importance <= 5 for memory in memories)
+    assert all("2020-01-01" not in memory.fact_text for memory in memories)
+    store.close()
+
+
+def test_d11_cross_midnight_date_stamp(tmp_path, example_yaml_path):
+    _, _, _, store, _, _, pager = _pager(tmp_path, example_yaml_path, responses=[_valid_facts()])
+    a = 1765121400
+    b = 1765125000
+    assert pager._stamp_date("fact", a) == f"[{datetime.fromtimestamp(a, ZoneInfo('Asia/Shanghai')):%Y-%m-%d}] fact"
+    assert pager._stamp_date("fact", b) == f"[{datetime.fromtimestamp(b, ZoneInfo('Asia/Shanghai')):%Y-%m-%d}] fact"
+    assert pager._stamp_date("fact", a) != pager._stamp_date("fact", b)
+    store.close()
+
+
+def test_purify_retry_once_then_give_up(tmp_path, example_yaml_path):
+    _, now, raw, store, _, client, pager = _pager(
+        tmp_path, example_yaml_path, responses=["not json", _valid_facts()], hard=50, target=20,
+    )
+    _append_turns(raw, now, 4, text_size=100)
+    assert not pager.evict().skipped
+    assert client.calls == 2
+    store.close()
+
+    _, now, raw, store, _, client, pager = _pager(
+        tmp_path / "failed", example_yaml_path, responses=["bad", "bad"], hard=50, target=20,
+    )
+    _append_turns(raw, now, 4, text_size=100)
+    assert pager.evict().reason == "purify_failed"
+    assert client.calls == 2
+    assert store.count() == 0
+    assert store.get_active_cursor() == 0
+    store.close()
+
+
+def test_dedup_threshold_boundary(tmp_path, example_yaml_path):
+    base = np.array([1.0, 0, 0, 0, 0, 0, 0, 0], dtype=np.float32)
+    def mix(value):
+        return np.array([value, np.sqrt(1 - value * value), 0, 0, 0, 0, 0, 0], dtype=np.float32)
+    cfg, now, raw, store, embedder, _, pager = _pager(
+        tmp_path, example_yaml_path,
+        responses=[json.dumps([{"fact": "covered", "category": "fact", "importance": 3}]),
+                   json.dumps([{"fact": "inserted", "category": "fact", "importance": 3}])],
+        hard=50, target=20, vectors={"covered": mix(0.881), "inserted": mix(0.879),
+                                      "base": base},
+    )
+    existing = store.insert("old", base, created_at=123)
+    store.mark_accessed([existing], accessed_at=456)
+    before = store.get(existing)
+    _append_turns(raw, now, 4, text_size=100)
+    # First fact is encoded as its stamped text, so map the actual stamped forms.
+    date = pager._stamp_date("covered", raw.active_window(0)[-2].ts)
+    embedder._vectors[date] = mix(0.881)
+    result = pager.evict()
+    assert existing in result.updated_ids
+    assert store.count() == 1
+    updated = store.get(existing)
+    assert updated.created_at == before.created_at == 123
+    assert updated.access_count == before.access_count == 1
+    assert updated.last_accessed == now[0] > before.last_accessed
+    assert updated.fact_text == date
+    store.close()
+
+
+def test_cursor_advances_to_cut(tmp_path, example_yaml_path):
+    cfg, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[_valid_facts()], hard=400, target=150,
+    )
+    for index in range(20):
+        # Make the cut after turn two score highest, but leave exactly 400 tokens.
+        now[0] += cfg.pager.boundary_gap_cap_seconds if index == 4 else 60
+        raw.append("user" if index % 2 == 0 else "assistant", " x" * 25)
+    assert pager.window_tokens() == 500
+
+    result = pager.evict()
+    assert store.get_active_cursor() == result.cut.cut_msg_id
+    assert result.cut.cut_msg_id == raw.active_window(0)[result.cut.cut_index - 1].msg_id
+    assert result.cut.cut_index == 6
+    assert pager.window_tokens() < 400
+    store.close()
+
+
+def test_oversized_window_falls_back_to_earliest_in_band(tmp_path, example_yaml_path, caplog):
+    cfg, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[_valid_facts()], hard=400, target=150,
+    )
+    for index in range(34):
+        now[0] += 60
+        raw.append("user" if index % 2 == 0 else "assistant", " x" * 25)
+    before = pager.window_tokens()
+    assert before == cfg.window.hard_limit_tokens + 3 * cfg.window.evict_target_tokens
+
+    result = pager.evict()
+    assert not result.skipped
+    # The target is turn three. The largest prefix in the band ends five turns later.
+    expected_turn = 3 + cfg.pager.boundary_buffer_turns
+    assert result.cut.cut_index == 2 * expected_turn
+    assert pager.window_tokens() == before - 50 * expected_turn < before
+    assert caplog.messages.count("buffer band exhausted, cutting at earliest feasible hard boundary") == 1
+    store.close()
+
+
+def test_transaction_atomicity_on_failure(tmp_path, example_yaml_path, monkeypatch):
+    _, now, raw, store, embedder, _, pager = _pager(
+        tmp_path, example_yaml_path,
+        responses=[json.dumps([
+            {"fact": "one", "category": "fact", "importance": 3},
+            {"fact": "two", "category": "fact", "importance": 3},
+        ])],
+        hard=50, target=20,
+    )
+    _append_turns(raw, now, 4, text_size=100)
+    before = Path(raw.path).read_bytes()
+    original = embedder.embed
+    calls = [0]
+    def failing(texts):
+        if texts and texts[0].startswith("["):
+            calls[0] += 1
+            if calls[0] == 2:
+                raise RuntimeError("injected")
+        return original(texts)
+    monkeypatch.setattr(embedder, "embed", failing)
+    with pytest.raises(PagerError):
+        pager.evict()
+    assert store.count() == 0
+    assert store.get_active_cursor() == 0
+    assert Path(raw.path).read_bytes() == before
+    store.close()
+
+
+def test_no_extra_llm_and_profile_files_untouched(tmp_path, example_yaml_path):
+    _, now, raw, store, _, client, pager = _pager(
+        tmp_path, example_yaml_path, responses=[_valid_facts()], hard=50, target=20,
+    )
+    _append_turns(raw, now, 4, text_size=100)
+    soul = tmp_path / "memory" / "SOUL.md"
+    user = tmp_path / "memory" / "USER.md"
+    soul.parent.mkdir()
+    soul.write_bytes(b"soul")
+    user.write_bytes(b"user")
+    before = (soul.read_bytes(), user.read_bytes())
+    pager.evict()
+    assert client.calls == 1
+    assert (soul.read_bytes(), user.read_bytes()) == before
+    store.close()
+
+
+def test_estimate_tokens_d13(tmp_path, example_yaml_path):
+    cfg = _config(example_yaml_path, tmp_path)
+    assert estimate_tokens("hello world", token_estimator="tiktoken", tiktoken_encoding="cl100k_base") > 0
+    with pytest.raises(PagerError):
+        estimate_tokens("x", token_estimator="network", tiktoken_encoding="cl100k_base")
+    estimator = TokenEstimator(
+        token_estimator=cfg.window.token_estimator,
+        tiktoken_encoding=cfg.window.tiktoken_encoding,
+    )
+    assert estimator("x") == estimate_tokens(
+        "x", token_estimator=cfg.window.token_estimator, tiktoken_encoding=cfg.window.tiktoken_encoding,
+    )
+    for name in ("context_builder.py", "core.py", "cli_chat.py"):
+        source_path = Path("app") / name
+        if source_path.exists():
+            assert "def estimate_tokens" not in source_path.read_text(encoding="utf-8")
+    assert hasattr(__import__("app.memory_pager", fromlist=["estimate_tokens"]), "estimate_tokens")
+
+
+def test_no_print_no_third_party_logging():
+    source = Path("app/memory_pager.py").read_text(encoding="utf-8")
+    assert "print(" not in source
+    assert all(name not in source for name in ("loguru", "structlog", "logbook"))
