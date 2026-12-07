@@ -32,7 +32,7 @@
 | `app/store.py` | `data/episodic.db` 的 Schema 初始化、`memories` CRUD、`system_state` 游标读写、全表向量余弦检索 |
 | `app/rawlog.py` | `memory/raw_logs.jsonl` 只增追加（自增 `msg_id`）、活跃窗口读取（`msg_id > active_cursor_id`） |
 | `pytest.ini` | 注册 `integration` marker + `testpaths = tests` |
-| `config.example.yaml` | 唯一允许入库的配置模板（真实 `config.yaml` 被 `.gitignore` 忽略） |
+| `config.example.yaml` | 唯一允许入库的配置模板（真实 `config.yaml` 被 `.gitignore` 忽略）。**已由 L1 落地**，字段结构为 S0 的实现契约，**不在任何 Stage 白名单内**，L2/L3 不得改动；需增删字段 → 停手上报 |
 
 > `.gitignore` 已由 L1 在建仓时落地（提交 `c71cdc3`），**不在任何 Stage 白名单内**，L2/L3 不得改动。
 
@@ -52,6 +52,10 @@
 | D6 | **切块失败回滚**：提纯/入库任一步失败 → 不推进 `active_cursor_id`、不写入 `memories`、不留半条记录（单事务） | 保证「活跃窗口 + 向量库」始终一致 |
 | D7 | **v0.1 不触碰 `memory/` Git**：`memory_pager` 只写 `data/episodic.db`；`raw_logs.jsonl` 只增追加；`USER.md` / `SOUL.md` 由用户手写，v0.1 只读 | `USER.md` 自动维护属 v0.2 |
 | D8 | **`handle_turn` 返回值** = `list[str]`，按 `\|\|\|` 拆分后的气泡列表；v0.1 的 `cli_chat.py` 逐条打印（v0.3 再加延迟队列） | 契约与 `ARCHITECTURE.md` §1 一致 |
+| D9 | **日志统一 stdlib `logging`**：模块内一律 `logging.getLogger(__name__)`；级别/格式/落盘路径全读 `config.logging`；**禁止**引入 loguru / structlog 等第三方日志库；**禁止**用 `print` 做日志（`cli_chat.py` 面向用户的交互输出除外） | 零重型依赖；避免各 Stage 各写一套 |
+| D10 | **`media` 口径（v0.1）**：`media` 形参 = **已落盘本地文件的路径列表**（`list[str]`，相对 `<repo_root>` 或绝对路径）；`core` 只把路径原样写入 `media_refs`，**不读取文件内容、不上传、不解析、不做模态识别**；`None` 与 `[]` 语义等价。真实二进制直传属 v0.3 | 防止 S5 的 L3 自行猜测语义；守住「日志禁存 Base64」红线 |
+| D11 | **时区口径**：`ts` 字段恒为秒级 Unix UTC 时间戳（与时区无关）；而 `fact_text` 的 `[YYYY-MM-DD]` 日期戳与 `<turn_context>` 里的当前时间展示，一律按 `config.timezone`（IANA 名）**本地时区**生成 | 避免跨零点归档日期漂移一天 |
+| D12 | **assistant 日志行内容** = **模型原始返回**（含 `\|\|\|` 分隔符，未拆条、未 strip）；`handle_turn` 的 `\|\|\|` 拆条只作用于返回值，**不回写日志** | 保障「只增不改 + 可完整回放」；v0.3 拆条队列不污染流水账 |
 
 ---
 
@@ -66,15 +70,18 @@
 > - 遇任务单与规约矛盾、公式与断言互相推不出、需触碰白名单外文件 → **立即停手上报**，不得自行改任务单或改规约。
 
 ### Stage 0 — 骨架、配置与隔离基线
-- **白名单**：`app/__init__.py`、`app/config.py`、`config.example.yaml`、`pytest.ini`、`tests/__init__.py`、`tests/test_config.py`
+- **白名单**：`app/__init__.py`、`app/config.py`、`pytest.ini`、`tests/__init__.py`、`tests/conftest.py`、`tests/test_config.py`
+- **前置已由 L1 落地（不在白名单、不得改动）**：`config.example.yaml`、`.gitignore`
 - **验收断言**
-  1. `config.example.yaml` 解析后得到的 dataclass 字段集合 == 需求字段集合（逐字段断言，缺一即失败），且包含 `window.hard_limit_tokens=35000`、`window.evict_target_tokens=15000`、`retrieval.sim_threshold=0.55`、`retrieval.top_k_recent=3`、`retrieval.top_k_far=2`、`pager.boundary_buffer_turns=5`、`pager.dedup_threshold=0.88`。
-  2. 缺失必填字段（如 `api_keys.gemini`）→ 抛 `ConfigError`，**不得**回落到空串或环境变量硬编码兜底。
-  3. 类型错误（如 `window.hard_limit_tokens: "35k"`）→ 抛 `ConfigError`。
-  4. 所有相对路径（`memory/`、`data/episodic.db`）解析结果 == `<repo_root>/<相对路径>`，且与 cwd 无关（在 `tmp_path` 下 `chdir` 后结果不变）。
-  5. `pytest -q -m "not integration"` 在**零网络**下通过（用 `socket` 阻断断言：任一测试触发真实连接即失败）。
-  6. 仓库洁净度：`git status --short` 无 `config.yaml` / `memory/` / `data/` / `.venv/` 条目（只读核验，不修改 `.gitignore`）。
-- **停手上报条件**：`config.yaml` 字段命名与 `ARCHITECTURE.md` 描述冲突。
+  1. **字段契约**：`config.example.yaml` 的 39 个叶子字段（顶层 9 组：`paths` / `api_keys` / `endpoints` / `models` / `window` / `retrieval` / `pager` / `logging` / `timezone`）与 `app/config.py` 冻结 dataclass 的字段集合**逐项双向相等**（模板多字段或少字段均失败）。注意：`config.py` 只能反映结构，**不得**复制模板里的阈值字面量作为代码默认值。
+  2. **关键阈值断言**：`window.hard_limit_tokens=35000`、`window.evict_target_tokens=15000`、`window.token_estimator="tiktoken"`、`retrieval.noise_gate_max_len=4`、`retrieval.sim_threshold=0.55`、`retrieval.top_k_recent=3`、`retrieval.top_k_far=2`、`retrieval.anchor_threshold=0.62`、`retrieval.recall_anchor_sim_threshold=0.45`、`retrieval.recall_anchor_top_k=8`、`pager.boundary_buffer_turns=5`、`pager.boundary_gap_cap_seconds=1800`、`pager.dedup_threshold=0.88`、`pager.purify_max_retries=1`。
+  3. **权重守恒不变量**：`retrieval.weight_sim + weight_recency + weight_importance == 1.0`（±1e-9）。
+  4. 缺失必填字段（如 `api_keys.gemini`）→ 抛 `ConfigError`，**不得**回落到空串或环境变量硬编码兜底。
+  5. 类型错误（如 `window.hard_limit_tokens: "35k"`）→ 抛 `ConfigError`；`retrieval.sim_threshold: 1.5`（越界）→ 抛 `ConfigError`。
+  6. 所有相对路径（`memory/`、`data/episodic.db`）解析结果 == `<repo_root>/<相对路径>`，且与 cwd 无关（在 `tmp_path` 下 `chdir` 后结果不变）。
+  7. **零网络阻断**：`tests/conftest.py` 提供 autouse fixture，monkeypatch `socket.socket.connect` / `socket.socket.connect_ex` / `socket.create_connection` / `socket.getaddrinfo` 抛 `RuntimeError("network disabled in unit tests")`；并有一个哨兵测试自证该阻断生效（尝试 `socket.create_connection` 必须抛错）。`<verify_cmd>` 全绿即证明零真实网络。
+  8. 仓库洁净度：`git status --short` 无 `config.yaml` / `memory/` / `data/` / `.venv/` 条目（只读核验，不修改 `.gitignore`）。
+- **停手上报条件**：需要增删 `config.example.yaml` 字段（属 L1 契约变更）；字段命名与 `ARCHITECTURE.md` 描述冲突。
 
 ### Stage 1 — 原始日志与 SQLite 存储
 - **白名单**：`app/rawlog.py`、`app/store.py`、`tests/test_rawlog.py`、`tests/test_store.py`
@@ -83,9 +90,10 @@
   2. **只增不改不变量**：追加 N 条后重读，前 N 行的**原始字节**与追加前完全一致（逐行 `bytes` 相等）。
   3. `msg_id` 严格连续自增（1..N），并发/重复追加后仍无空洞、无重复（幂等性：同一进程重复打开文件后下一个 id 仍为 N+1）。
   4. **禁 Base64**：写入内容含 `data:` URI 或 `base64,` 前缀时必须抛错拒绝（不是静默截断）；`media_refs` 元素必须是本地路径字符串。
-  5. `category` 写入非枚举值 → 抛错；`importance` 越界（0 或 6）→ 抛错。
-  6. `embedding` 读回向量与写入向量的 L2 范数差 ≤ 1e-6、维度一致、`float32` 往返无精度漂移（`np.allclose(rtol=1e-6)`）。
-  7. 游标读写：`set_active_cursor(k)` 后 `active_window()` 返回的集合恰好是 `msg_id > k`（边界：k=最大 id → 空集；k=0 → 全集）。
+  5. **D10 不读文件**：写入 `media_refs` 时**不得打开/读取被引用的文件**（monkeypatch `builtins.open` / `io.open` 为哨兵，断言调用计数 == 0），路径原样落盘。
+  6. `category` 写入非枚举值 → 抛错；`importance` 越界（0 或 6）→ 抛错。
+  7. `embedding` 读回向量与写入向量的 L2 范数差 ≤ 1e-6、维度一致、`float32` 往返无精度漂移（`np.allclose(rtol=1e-6)`）。
+  8. 游标读写：`set_active_cursor(k)` 后 `active_window()` 返回的集合恰好是 `msg_id > k`（边界：k=最大 id → 空集；k=0 → 全集）。
 - **停手上报条件**：Schema 与 §4.3 有任何出入（例如需要新增列）。
 
 ### Stage 2 — Embedding 与三层漏斗检索
@@ -123,11 +131,12 @@
   3. **缓冲带边界**：最优断点必须落在「最接近 15k 位置 ±5 轮」之内；构造一个缓冲带外的高分候选，断言**不被选中**。
   4. **触发与目标**：活跃窗口 token < 35k → 不触发（幂等：连续调用两次，第二次无副作用、无新记录、游标不变）；≥35k → 触发，切出量落在 `[15k - 单轮最大 token, 15k + 单轮最大 token]` 容差内（容差来源：硬对齐禁止拆轮，最小切出粒度为 1 轮）。
   5. **提纯契约**：注入返回合法 JSON 的 FakeClient → 每条入库 `fact_text` 匹配 `^\[\d{4}-\d{2}-\d{2}\] `；`category ∈ {fact, principle, lesson}`；`importance ∈ [1,5]`。
-  6. **解析失败重试**：FakeClient 第一次返回非法 JSON、第二次合法 → 恰好调用 2 次且入库成功；两次都非法 → **零入库、游标不变、库内记录数不变**。
-  7. **去重边界**：与已有记录相似度 0.881 → 覆盖更新（记录条数不变、`fact_text` 更新、`last_accessed` 刷新）；0.879 → 插入新记录（条数 +1）。
-  8. **游标推进一致性**：换页成功后 `active_cursor_id` == 断点处最后一条被切出消息的 `msg_id`；此后 `active_window()` 的 token 数回落到约 20k 量级（断言 < 35k 且 > 15k）。
-  9. **事务原子性**：入库中途注入异常（FakeStore 抛错）→ `memories` 条数、游标、`raw_logs.jsonl` 三者**全部回到操作前状态**。
-  10. 换页过程除 GLM-5.4 提纯外零其他 LLM 调用；`USER.md` / `SOUL.md` 文件在换页前后**字节不变**。
+  6. **D11 跨日边界**：注入两个时刻——`config.timezone` 本地 23:30 与次日 00:30——断言生成的日期戳**跨日**（且分别等于本地日期，而非 UTC 日期）。
+  7. **解析失败重试**：FakeClient 第一次返回非法 JSON、第二次合法 → 恰好调用 2 次且入库成功；两次都非法 → **零入库、游标不变、库内记录数不变**。
+  8. **去重边界**：与已有记录相似度 0.881 → 覆盖更新（记录条数不变、`fact_text` 更新、`last_accessed` 刷新）；0.879 → 插入新记录（条数 +1）。
+  9. **游标推进一致性**：换页成功后 `active_cursor_id` == 断点处最后一条被切出消息的 `msg_id`；此后 `active_window()` 的 token 数回落到约 20k 量级（断言 < 35k 且 > 15k）。
+  10. **事务原子性**：入库中途注入异常（FakeStore 抛错）→ `memories` 条数、游标、`raw_logs.jsonl` 三者**全部回到操作前状态**。
+  11. 换页过程除 GLM-5.4 提纯外零其他 LLM 调用；`USER.md` / `SOUL.md` 文件在换页前后**字节不变**。
 - **停手上报条件**：§6.1 断点算法无法同时满足「硬对齐」与「±5 轮缓冲带」；提纯 JSON 契约需变更。
 
 ### Stage 5 — `handle_turn` 与终端外壳
@@ -135,12 +144,14 @@
 - **验收断言**
   1. **签名契约**：`inspect.signature(handle_turn)` 参数为 `(text: str, media: list | None = None)`，返回 `list[str]`；`media=None` 与 `media=[]` 行为一致。
   2. **`|||` 拆条**：FakeClient 返回 `"a|||b|||c"` → 返回 `["a","b","c"]`；返回无分隔符文本 → 长度为 1 的列表；空段被丢弃（`"a|||||b"` → `["a","b"]`）。
-  3. **日志双写**：一次 `handle_turn` 后 `raw_logs.jsonl` 恰好新增 2 行，角色依次为 `user` / `assistant`，`msg_id` 连续，`user` 行 `text` 等于入参原文（**不得**把 `<recalled_memories>` 等拼装内容写进日志）。
-  4. **主链路零额外 LLM 调用**：一次 `handle_turn` 中 FakeClient 调用次数 == 1（换页未触发时）；注入的 FakeEmbedder 只做本地编码。
-  5. **换页挂载点**：注入「窗口已满」状态时，`handle_turn` 在**本轮回复落盘之后**触发换页，且换页失败不影响本轮返回值（返回值与日志双写仍完整）。
-  6. **CLI 斜杠命令不发模型**：`/stats`、`/evict`、`/search <kw>`、`/prompt` 四个命令执行后 FakeClient 调用计数**增量为 0**（`/prompt` 打印结构含头部与尾部标签名）。
-  7. `/stats` 输出包含：活跃窗口 token 数、`active_cursor_id`、`memories` 条数三项。
-  8. CLI 对空输入、Ctrl-C、EOF 正常退出且不产生半条日志行（末行 JSON 可解析）。
+  3. **日志双写**：一次 `handle_turn` 后 `raw_logs.jsonl` 恰好新增 2 行，角色依次为 `user` / `assistant`，`msg_id` 连续，`user` 行 `text` 等于入参原文（**不得**把 `<recalled_memories>` 等拼装内容写进日志）；**D12**：`assistant` 行 `text` == 模型原始返回（含 `\|\|\|`，未拆条、未 strip），而返回值已拆条。
+  4. **D10 media 落盘**：传入 `media=["memory/media/a.png"]` → `user` 行 `media_refs == ["memory/media/a.png"]`（原样，不读文件）；`media=None` 与 `media=[]` → `media_refs == []`。
+  5. **主链路零额外 LLM 调用**：一次 `handle_turn` 中 FakeClient 调用次数 == 1（换页未触发时）；注入的 FakeEmbedder 只做本地编码。
+  6. **D9 日志纪律**：`app/` 下除 `cli_chat.py` 外不得出现 `print(`（`grep` 级断言）；不得 import 第三方日志库（loguru / structlog / logbook）。
+  7. **换页挂载点**：注入「窗口已满」状态时，`handle_turn` 在**本轮回复落盘之后**触发换页，且换页失败不影响本轮返回值（返回值与日志双写仍完整）。
+  8. **CLI 斜杠命令不发模型**：`/stats`、`/evict`、`/search <kw>`、`/prompt` 四个命令执行后 FakeClient 调用计数**增量为 0**（`/prompt` 打印结构含头部与尾部标签名）。
+  9. `/stats` 输出包含：活跃窗口 token 数、`active_cursor_id`、`memories` 条数三项。
+  10. CLI 对空输入、Ctrl-C、EOF 正常退出且不产生半条日志行（末行 JSON 可解析）。
 - **停手上报条件**：`handle_turn` 契约需变更（触碰 `AGENTS.md` §4.1 红线）。
 
 ### Stage 6 — 端到端实测（`@pytest.mark.integration`，默认跳过）
