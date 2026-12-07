@@ -1,0 +1,85 @@
+# Companion-Core 配置模板
+# =====================================================================
+# 用法：复制本文件为 config.yaml，填入真实值。
+# config.yaml 已被 .gitignore 忽略，严禁提交入库；本模板是唯一允许入库的配置。
+#
+# 纪律：
+#   * 模型标识一律在此配置，代码中严禁硬编码模型名（PLAN.md 决策 D3）。
+#   * 留空字段 = 尚未实测/尚未提供；S6 端到端阶段实测后回填，并在 PLAN.md §4 记录。
+#   * 相对路径一律相对 <repo_root> 解析，与进程 cwd 无关（PLAN.md S0 断言 4）。
+# =====================================================================
+
+# ---------- 路径 ----------
+paths:
+  memory_dir: memory            # SOUL.md / USER.md / raw_logs.jsonl 所在目录
+  db_path: data/episodic.db     # SQLite 单文件库
+
+# ---------- 密钥（严禁入库，仅 config.yaml 持有） ----------
+api_keys:
+  gemini: ""                    # Google AI Studio 官方 API Key
+  glm: ""                       # GLM-5.4（Fast Worker A）
+  minimax: ""                   # MiniMax-M4（Fast Worker B / 灾备）
+
+# ---------- 服务端点 ----------
+# 留空表示使用 SDK 默认值；GLM / MiniMax 走 OpenAI 兼容 HTTP 端点，
+# base_url 需填服务商官方地址（S6 实测确认后回填，禁止凭猜测填写）。
+endpoints:
+  gemini: ""                    # google-genai 默认端点，留空即可
+  glm: ""                       # 例：<GLM 官方 OpenAI 兼容 base_url>
+  minimax: ""                   # 例：<MiniMax 官方 OpenAI 兼容 base_url>
+
+# ---------- 模型路由 ----------
+models:
+  main_chat: ""                 # 主对话（Gemini 4 Hydrogen）真实 model id —— S6 实测回填
+  fast_worker_a: ""             # 重文本代谢（GLM-5.4）真实 model id —— S6 实测回填
+  fast_worker_b: ""             # 高频嗅探/灾备（MiniMax-M4）真实 model id —— S6 实测回填
+  embedding: BAAI/bge-m3        # 本地 CPU，向量维度由 embedder 运行时探测
+
+# ---------- 活跃窗口与换页阈值（生产值） ----------
+# 调试期可整体调低（例：1500 / 600），便于 5~8 轮实测换页与召回。
+window:
+  hard_limit_tokens: 35000      # 活跃窗口累计 token 达到此值触发切块
+  evict_target_tokens: 15000    # 目标切出量（保留约 20k 热对话）
+  token_estimator: tiktoken     # D1：本地离线估算，禁止为估算发起网络 count_tokens
+  tiktoken_encoding: cl100k_base
+
+# ---------- 三层漏斗检索 ----------
+retrieval:
+  noise_gate_max_len: 4         # 清洗后长度 <= 此值直接跳过检索
+  sim_threshold: 0.55           # 双通道硬门槛（宁缺毋滥）
+  top_k_recent: 3               # 近期通道名额
+  top_k_far: 2                  # 远期拼图通道名额
+  anchor_threshold: 0.62        # 内存锚点意图路由触发阈值
+  recall_anchor_sim_threshold: 0.45   # 回溯锚点命中后放宽的相似度门槛
+  recall_anchor_top_k: 8        # 回溯锚点命中后的召回上限
+  recency_half_life_days: 30    # 时间衰减基准（公式中的 30 days）
+  access_count_boost: 0.2       # 公式中的 0.2
+  weight_sim: 0.65              # 近期通道权重：余弦相似度
+  weight_recency: 0.20          # 近期通道权重：时间新鲜度
+  weight_importance: 0.15       # 近期通道权重：重要度
+  anchor_phrases:
+    recall:                     # 回溯锚点特征短句（启动时预编码常驻内存）
+      - 上次那事怎么样了
+      - 记得我之前提过吗
+      - 之前说的那个
+    decision:                   # 决策/纠结锚点特征短句
+      - 拿不准怎么选
+      - 很纠结要不要做
+      - 不知道该选哪个
+
+# ---------- 换页器 ----------
+pager:
+  boundary_buffer_turns: 5      # 软对齐 ±5 轮缓冲带
+  boundary_gap_cap_seconds: 1800  # BoundaryScore 中 Δt 的饱和上限（30 分钟）
+  dedup_threshold: 0.88         # 高于此值执行状态覆盖更新，否则插入新记录
+  purify_max_retries: 1         # 提纯 JSON 解析失败重试次数（D4）
+  categories: [fact, principle, lesson]
+
+# ---------- 日志（D9：全项目 stdlib logging，禁止第三方日志库） ----------
+logging:
+  level: INFO                   # DEBUG | INFO | WARNING | ERROR
+  format: "%(asctime)s %(levelname)s %(name)s %(message)s"
+  file: ""                      # 留空 = 仅输出到 stderr
+
+# ---------- 时区（D11：仅影响 [YYYY-MM-DD] 日期戳与当前时间展示） ----------
+timezone: Asia/Shanghai
