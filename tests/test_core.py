@@ -4,6 +4,7 @@ import ast
 import inspect
 import json
 import logging
+import threading
 from contextlib import ExitStack
 from dataclasses import replace
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ from app.config import load_config
 from app.context_builder import ContextBuilder
 from app.core import CompanionCore, CoreError, configure, handle_turn, split_bubbles
 from app.embedder import FakeEmbedder
-from app.llm import FakeClient, GeminiClient, OpenAICompatClient
+from app.llm import FakeClient, GeminiClient, LLMError, OpenAICompatClient
 from app.memory_pager import MemoryPager, estimate_tokens
 from app.rawlog import RawLog, RawMessage
 from app.retrieval import Retriever
@@ -286,6 +287,100 @@ def test_repl_handles_empty_ctrl_c_eof(make_core):
     cli_chat.run_repl(core, input_fn=interrupt, output_fn=output.append)
     assert _read_jsonl(core.raw_log) == before
     assert core.client.calls == 1
+
+
+class _BlockingFirstChat(FakeClient):
+    def __init__(self, replies):
+        super().__init__(replies)
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.thread = None
+
+    def chat(self, *, system_instruction, history, user_text):
+        reply = super().chat(system_instruction=system_instruction, history=history, user_text=user_text)
+        if self.calls == 1:
+            self.thread = threading.current_thread()
+            self.started.set()
+            if not self.release.wait(timeout=5):
+                raise LLMError("timed out waiting to release the first chat")
+        return reply
+
+
+def test_appended_messages_are_processed_in_order(make_core):
+    core = make_core()
+    client = core.client = _BlockingFirstChat(("回复一", "回复二", "回复三"))
+    messages = ["第一条", "第二条", "第三条"]
+    received = []
+    output = []
+
+    def read(_):
+        if len(received) == 1:
+            assert client.started.wait(timeout=5), "first chat did not start"
+        if len(received) == len(messages):
+            try:
+                assert client.calls == 1
+            finally:
+                client.release.set()
+            raise StopIteration
+        text = messages[len(received)]
+        received.append(text)
+        return text
+
+    cli_chat.run_repl(core, input_fn=read, output_fn=output.append)
+
+    assert received == ["第一条", "第二条", "第三条"]
+    assert [user_text.rsplit("\n", 1)[-1] for _, _, user_text in client.call_log] == messages
+    assert output == ["回复一", "回复二", "回复三"]
+    log = core.raw_log.read_all()
+    assert [m.role for m in log] == ["user", "assistant"] * 3
+    assert [m.msg_id for m in log] == [1, 2, 3, 4, 5, 6]
+
+
+def test_exit_waits_for_in_flight_turn(make_core):
+    core = make_core()
+    client = core.client = _BlockingFirstChat(("回复",))
+    lines = iter(["第一条", "/exit"])
+    exit_read = threading.Event()
+    returned = threading.Event()
+    output = []
+
+    def read(_):
+        text = next(lines)
+        if text == "/exit":
+            if client.started.wait(timeout=5):
+                exit_read.set()
+        return text
+
+    def run():
+        cli_chat.run_repl(core, input_fn=read, output_fn=output.append)
+        returned.set()
+
+    repl = threading.Thread(target=run, daemon=True)
+    repl.start()
+    try:
+        assert exit_read.wait(timeout=5), "/exit was not read during the first chat"
+        assert not returned.wait(timeout=0.1), "REPL returned with a chat still in flight"
+    finally:
+        client.release.set()
+        repl.join(timeout=5)
+
+    assert not repl.is_alive() and returned.is_set()
+    assert client.thread is not None and not client.thread.is_alive()
+    assert client.calls == 1
+    assert output == ["回复"]
+    assert [(m.role, m.text) for m in core.raw_log.read_all()] == [("user", "第一条"), ("assistant", "回复")]
+
+
+def test_worker_survives_single_turn_error(make_core):
+    core = make_core(replies=("ok",))  # The second chat raises LLMError when FakeClient runs out of replies.
+    lines = iter(["a", "b", "/exit"])
+    output = []
+
+    cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append)
+
+    assert core.client.calls == 2
+    assert output == ["ok", "错误：fake responses exhausted"]
+    assert [(m.role, m.text) for m in core.raw_log.read_all()] == [("user", "a"), ("assistant", "ok"), ("user", "b")]
 
 
 def test_module_level_handle_turn_requires_configure(make_core):

@@ -2,7 +2,9 @@
 
 import json
 import logging
+import queue
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -136,48 +138,73 @@ def run_repl(
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,
 ) -> None:
-    try:
+    pending: queue.Queue[str | None] = queue.Queue()
+    output_lock = threading.Lock()
+
+    def emit(message: str) -> None:
+        with output_lock:
+            output_fn(message)
+
+    def consume() -> None:
         while True:
-            try:
-                text = input_fn("你：")
-            except (EOFError, StopIteration):
+            text = pending.get()
+            if text is None:
                 return
             stripped = text.strip()
-            if not stripped:
-                continue
 
             try:
                 if not stripped.startswith("/"):
                     for bubble in core.handle_turn(text):
-                        output_fn(bubble)
+                        emit(bubble)
                     continue
 
                 command, *arguments = stripped.split(maxsplit=1)
-                if command in {"/exit", "/quit"}:
-                    return
                 if command == "/stats":
-                    output_fn(format_stats(core.stats()))
+                    emit(format_stats(core.stats()))
                 elif command == "/evict":
-                    output_fn(format_evict(core.evict()))
+                    emit(format_evict(core.evict()))
                 elif command == "/search":
-                    output_fn(format_search(core.search(arguments[0])) if arguments else "用法：/search <关键词>")
+                    emit(format_search(core.search(arguments[0])) if arguments else "用法：/search <关键词>")
                 elif command == "/prompt":
-                    output_fn(format_prompt(core.prompt_preview()))
+                    emit(format_prompt(core.prompt_preview()))
                 elif command == "/history":
                     argument = stripped[len("/history"):].strip()
                     limit = 20
                     if argument:
                         if not argument.isdigit() or int(argument) < 1:
-                            output_fn("用法：/history [正整数]，默认 20")
+                            emit("用法：/history [正整数]，默认 20")
                             continue
                         limit = min(int(argument), 500)
-                    output_fn(format_history(core.history(limit), core.config.timezone))
+                    emit(format_history(core.history(limit), core.config.timezone))
                 else:
-                    output_fn(f"未知命令：{command}")
+                    emit(f"未知命令：{command}")
             except (CoreError, LLMError) as exc:
-                output_fn(f"错误：{exc}")
-    except KeyboardInterrupt:
-        return
+                emit(f"错误：{exc}")
+
+    worker = threading.Thread(target=consume, name="companion-repl-worker")
+    worker.start()
+    stopping = False
+    try:
+        while not stopping:
+            try:
+                text = input_fn("你：")
+                parts = text.split(maxsplit=1)
+                if parts:
+                    stopping = parts[0] in {"/exit", "/quit"}
+                    if not stopping:
+                        pending.put(text)
+            except (EOFError, StopIteration, KeyboardInterrupt):
+                stopping = True
+    finally:
+        # FIFO puts the shutdown sentinel after every accepted turn and command.
+        pending.put(None)
+        while True:
+            try:
+                worker.join()
+                break
+            except KeyboardInterrupt:
+                # Keep waiting so the caller cannot close the store mid-turn.
+                continue
 
 
 def _configure_logging(cfg: LoggingCfg) -> None:
