@@ -2,6 +2,7 @@
 
 import ast
 import inspect
+import io
 import json
 import logging
 import re
@@ -130,6 +131,9 @@ def test_configure_logging_silences_http_clients(tmp_path, example_yaml_path):
     cfg = load_config(example_yaml_path, repo_root=tmp_path)
     noisy_loggers = ("httpx", "httpcore", "openai", "urllib3")
     try:
+        # The level fallback only applies to loggers that already exist.
+        for name in noisy_loggers:
+            logging.getLogger(name).setLevel(logging.NOTSET)
         cli_chat._configure_logging(cfg.logging)
         for name in noisy_loggers:
             assert logging.getLogger(name).level == logging.WARNING
@@ -152,6 +156,69 @@ def test_configure_logging_silences_httpx_family(tmp_path, example_yaml_path):
     finally:
         for name in noisy_loggers:
             logging.getLogger(name).setLevel(logging.NOTSET)
+
+
+def test_noisy_http_records_are_dropped_even_for_late_loggers():
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.addFilter(cli_chat._DropNoisyHTTP())
+    handler.setLevel(logging.INFO)
+    root = logging.getLogger()
+    root.addHandler(handler)
+    loggers = []
+    try:
+        for name, message in (
+            ("httpx2.late", "HTTP Request: POST https://x"),
+            ("httpx", "noise"),
+            ("httpcore.connection", "noise"),
+            ("openai._base_client", "noise"),
+            ("urllib3.connectionpool", "noise"),
+        ):
+            logger = logging.getLogger(name)
+            loggers.append(logger)
+            logger.setLevel(logging.INFO)
+            logger.info(message)
+            assert stream.getvalue() == ""
+
+        logger = logging.getLogger("app.core")
+        loggers.append(logger)
+        logger.setLevel(logging.INFO)
+        logger.info("mine")
+        assert "mine" in stream.getvalue()
+    finally:
+        root.removeHandler(handler)
+        handler.close()
+        for logger in loggers:
+            logger.setLevel(logging.NOTSET)
+
+
+def test_configure_logging_attaches_filter_to_handlers(tmp_path, example_yaml_path):
+    cfg = load_config(example_yaml_path, repo_root=tmp_path)
+    assert cfg.logging.file == ""
+    root = logging.getLogger()
+    original_handlers = root.handlers[:]
+    original_level = root.level
+    noisy_levels = {
+        logger: logger.level
+        for name, logger in root.manager.loggerDict.items()
+        if name.startswith(cli_chat.NOISY_LOG_PREFIXES) and isinstance(logger, logging.Logger)
+    }
+    root.handlers.clear()  # basicConfig does nothing while pytest's handlers are attached.
+    try:
+        cli_chat._configure_logging(cfg.logging)
+        assert len(root.handlers) == 1
+        assert all(
+            any(isinstance(f, cli_chat._DropNoisyHTTP) for f in handler.filters)
+            for handler in root.handlers
+        )
+        assert logging.getLogger("app.core").level == logging.NOTSET
+    finally:
+        for handler in root.handlers:
+            handler.close()
+        root.handlers[:] = original_handlers
+        root.setLevel(original_level)
+        for logger, level in noisy_levels.items():
+            logger.setLevel(level)
 
 
 def test_emit_with_prompt_redraws_only_when_interactive(capsys):

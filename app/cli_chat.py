@@ -32,6 +32,14 @@ PURIFY_INSTRUCTION = (
     "没有值得保留的记忆时输出 []。"
 )
 _interactive = False
+NOISY_LOG_PREFIXES = ("httpx", "httpcore", "openai", "urllib3")
+
+
+class _DropNoisyHTTP(logging.Filter):
+    """Drop third-party HTTP client records, whenever their logger is created."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not record.name.startswith(NOISY_LOG_PREFIXES)
 
 
 def _now() -> int:
@@ -283,14 +291,13 @@ def _configure_logging(cfg: LoggingCfg) -> None:
         log_path = Path(cfg.file)
         log_path.parent.mkdir(parents=True, exist_ok=True)
         handlers.append(logging.FileHandler(log_path, encoding="utf-8"))
+    for handler in handlers:
+        handler.addFilter(_DropNoisyHTTP())
     logging.basicConfig(level=cfg.level, format=cfg.format, handlers=handlers)
-    # Third-party HTTP clients log every request URL at INFO; keep the chat terminal clean.
-    noisy_prefixes = ("httpx", "httpcore", "openai", "urllib3")
+    # Also mute noisy loggers that already exist.
     for name in list(logging.root.manager.loggerDict):
-        if name.startswith(noisy_prefixes):
+        if name.startswith(NOISY_LOG_PREFIXES):
             logging.getLogger(name).setLevel(logging.WARNING)
-    for prefix in noisy_prefixes:
-        logging.getLogger(prefix).setLevel(logging.WARNING)
 
 
 def main() -> int:
