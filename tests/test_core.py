@@ -519,6 +519,94 @@ class _BlockingFirstChat(FakeClient):
         return reply
 
 
+def _sync_repl_enqueue(monkeypatch, ready=None):
+    # Make the worker state at the next prompt check independent of scheduling.
+    queue_type = cli_chat.queue.Queue
+    idle_again = threading.Event()
+
+    class SynchronizedQueue(queue_type):
+        _has_dequeued = False
+
+        def get(self):
+            if self._has_dequeued:
+                idle_again.set()
+            text = super().get()
+            self._has_dequeued = True
+            return text
+
+        def put(self, text):
+            super().put(text)
+            if text is not None:
+                event = idle_again if ready is None else ready
+                assert event.wait(timeout=5), "worker did not reach the expected state"
+
+    monkeypatch.setattr(cli_chat, "queue", SimpleNamespace(Queue=SynchronizedQueue))
+
+
+def test_empty_input_does_not_reprint_prompt(make_core, monkeypatch):
+    core = make_core()
+    _sync_repl_enqueue(monkeypatch)
+    prompts = []
+    seq = iter(["", "", "hi", "/exit"])
+
+    def fake_input(prompt):
+        prompts.append(prompt)
+        return next(seq)
+
+    cli_chat.run_repl(core, input_fn=fake_input, output_fn=lambda _: None)
+    assert prompts == ["你：", "", "", "你："]
+
+
+def test_prompt_suppressed_while_worker_is_busy(make_core, monkeypatch):
+    core = make_core()
+    client = core.client = _BlockingFirstChat(("回复",))
+    _sync_repl_enqueue(monkeypatch, client.started)
+    prompts = []
+    seq = iter(["第一条", "/exit"])
+
+    def fake_input(prompt):
+        prompts.append(prompt)
+        if len(prompts) == 2:
+            client.release.set()
+        return next(seq)
+
+    cli_chat.run_repl(core, input_fn=fake_input, output_fn=lambda _: None)
+    assert prompts == ["你：", ""]
+    assert client.calls == 1
+
+
+def test_no_prompt_redraw_when_prompt_is_suppressed(make_core, monkeypatch):
+    core = make_core()
+    client = core.client = _BlockingFirstChat(("回复",))
+    _sync_repl_enqueue(monkeypatch, client.started)
+    captured = io.StringIO()
+    prompts = []
+    seq = iter(["第一条", "/exit"])
+    emitted = threading.Event()
+
+    def fake_input(prompt):
+        prompts.append(prompt)
+        if len(prompts) == 2:
+            client.release.set()
+            assert emitted.wait(timeout=5), "worker did not emit while input was pending"
+        return next(seq)
+
+    def output(message):
+        print(message)
+        emitted.set()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli_chat.sys, "stdout", captured)
+        cli_chat.set_interactive(True)
+        try:
+            cli_chat.run_repl(core, input_fn=fake_input, output_fn=output)
+        finally:
+            cli_chat.set_interactive(False)
+
+    assert prompts == ["你：", ""]
+    assert captured.getvalue() == "回复\n"
+
+
 def test_appended_messages_are_processed_in_order(make_core):
     core = make_core()
     client = core.client = _BlockingFirstChat(("回复一", "回复二", "回复三"))
