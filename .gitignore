@@ -24,3 +24,10 @@ venv/
 
 # --- 三层流水线临时任务单（用完即删，不入库） ---
 .task*.tmp
+
+# --- 三层流水线运行期产物（全局铁律 §4.1：严禁入库，防止 L2 的 git add -N . 把空壳文件提交） ---
+.agent-*.jsonl
+.agent-*.log
+.agent-foreman.log
+.stage*
+.tmp/
