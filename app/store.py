@@ -1,0 +1,231 @@
+"""SQLite-backed storage for episodic memories and system state."""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+
+
+class StoreError(Exception):
+    """Raised when a store operation cannot be completed."""
+
+
+@dataclass(frozen=True, slots=True)
+class Memory:
+    id: str
+    fact_text: str
+    embedding: np.ndarray
+    category: str
+    importance: int
+    created_at: int
+    last_accessed: int
+    access_count: int
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS system_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memories (
+    id TEXT PRIMARY KEY,
+    fact_text TEXT NOT NULL,
+    embedding BLOB NOT NULL,
+    category TEXT DEFAULT 'fact',
+    importance INTEGER DEFAULT 3,
+    created_at INTEGER NOT NULL,
+    last_accessed INTEGER NOT NULL,
+    access_count INTEGER DEFAULT 0
+);
+"""
+
+
+class Store:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        categories: Sequence[str],
+        clock: Callable[[], int] | None = None,
+    ):
+        try:
+            category_tuple = tuple(categories)
+        except TypeError as exc:
+            raise StoreError("categories must be a non-empty sequence") from exc
+        if isinstance(categories, str) or any(
+            not isinstance(category, str) or not category for category in category_tuple
+        ):
+            raise StoreError("categories must contain non-empty strings")
+        if not category_tuple or len(set(category_tuple)) != len(category_tuple):
+            raise StoreError("categories must be non-empty and unique")
+        self.categories = category_tuple
+        self._clock = clock if clock is not None else lambda: int(time.time())
+        self.path = Path(path)
+        self._conn: sqlite3.Connection | None = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(self.path)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.executescript(_SCHEMA)
+            self._conn.commit()
+        except (OSError, sqlite3.Error) as exc:
+            self.close()
+            raise StoreError(f"cannot initialize store: {exc}") from exc
+
+    @property
+    def closed(self) -> bool:
+        return self._conn is None
+
+    def _require_open(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise StoreError("store is closed")
+        return self._conn
+
+    @staticmethod
+    def _vector(value: np.ndarray) -> np.ndarray:
+        try:
+            vector = np.asarray(value, dtype=np.float32)
+        except (TypeError, ValueError) as exc:
+            raise StoreError("embedding must be a non-empty one-dimensional array") from exc
+        if vector.ndim != 1 or vector.size == 0:
+            raise StoreError("embedding must be a non-empty one-dimensional array")
+        return vector
+
+    def _row_to_memory(self, row: sqlite3.Row) -> Memory:
+        return Memory(
+            id=row["id"], fact_text=row["fact_text"],
+            embedding=np.frombuffer(row["embedding"], dtype=np.float32).copy(),
+            category=row["category"], importance=row["importance"],
+            created_at=row["created_at"], last_accessed=row["last_accessed"],
+            access_count=row["access_count"],
+        )
+
+    def insert(
+        self,
+        fact_text: str,
+        embedding: np.ndarray,
+        *,
+        category: str = "fact",
+        importance: int = 3,
+        memory_id: str | None = None,
+        created_at: int | None = None,
+    ) -> str:
+        if category not in self.categories:
+            raise StoreError(f"invalid category: {category!r}")
+        if isinstance(importance, bool) or not isinstance(importance, int) or not 1 <= importance <= 5:
+            raise StoreError("importance must be an integer from 1 to 5")
+        if not isinstance(fact_text, str):
+            raise StoreError("fact_text must be a string")
+        vector = self._vector(embedding)
+        timestamp = self._clock() if created_at is None else created_at
+        if isinstance(timestamp, bool) or not isinstance(timestamp, int):
+            raise StoreError("created_at must be an integer")
+        identifier = memory_id if memory_id is not None else uuid.uuid4().hex
+        conn = self._require_open()
+        try:
+            conn.execute(
+                "INSERT INTO memories (id, fact_text, embedding, category, importance, created_at, last_accessed, access_count) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+                (identifier, fact_text, vector.tobytes(), category, importance, timestamp, timestamp),
+            )
+            conn.commit()
+        except sqlite3.Error as exc:
+            conn.rollback()
+            raise StoreError(f"cannot insert memory: {exc}") from exc
+        return identifier
+
+    def get(self, memory_id: str) -> Memory | None:
+        row = self._require_open().execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+        return None if row is None else self._row_to_memory(row)
+
+    def all_memories(self) -> list[Memory]:
+        rows = self._require_open().execute("SELECT * FROM memories ORDER BY created_at ASC, id ASC").fetchall()
+        return [self._row_to_memory(row) for row in rows]
+
+    def count(self) -> int:
+        row = self._require_open().execute("SELECT COUNT(*) FROM memories").fetchone()
+        return int(row[0])
+
+    def update_fact(self, memory_id: str, fact_text: str, embedding: np.ndarray | None = None) -> None:
+        conn = self._require_open()
+        if not isinstance(fact_text, str):
+            raise StoreError("fact_text must be a string")
+        params: tuple[object, ...]
+        if embedding is None:
+            query = "UPDATE memories SET fact_text = ? WHERE id = ?"
+            params = (fact_text, memory_id)
+        else:
+            vector = self._vector(embedding)
+            query = "UPDATE memories SET fact_text = ?, embedding = ? WHERE id = ?"
+            params = (fact_text, vector.tobytes(), memory_id)
+        try:
+            with conn:
+                if conn.execute(query, params).rowcount != 1:
+                    raise StoreError(f"memory not found: {memory_id}")
+        except sqlite3.Error as exc:
+            raise StoreError(f"cannot update memory: {exc}") from exc
+
+    def mark_accessed(self, memory_ids: Sequence[str], *, accessed_at: int | None = None) -> None:
+        conn = self._require_open()
+        timestamp = self._clock() if accessed_at is None else accessed_at
+        if isinstance(timestamp, bool) or not isinstance(timestamp, int):
+            raise StoreError("accessed_at must be an integer")
+        try:
+            with conn:
+                for memory_id in memory_ids:
+                    cursor = conn.execute(
+                        "UPDATE memories SET last_accessed = ?, access_count = access_count + 1 WHERE id = ?",
+                        (timestamp, memory_id),
+                    )
+                    if cursor.rowcount != 1:
+                        raise StoreError(f"memory not found: {memory_id}")
+        except sqlite3.Error as exc:
+            raise StoreError(f"cannot mark memories accessed: {exc}") from exc
+
+    def delete(self, memory_id: str) -> None:
+        conn = self._require_open()
+        try:
+            conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+            conn.commit()
+        except sqlite3.Error as exc:
+            conn.rollback()
+            raise StoreError(f"cannot delete memory: {exc}") from exc
+
+    def set_active_cursor(self, k: int) -> None:
+        if isinstance(k, bool) or not isinstance(k, int) or k < 0:
+            raise StoreError("active cursor must be a non-negative integer")
+        conn = self._require_open()
+        try:
+            conn.execute("INSERT OR REPLACE INTO system_state (key, value) VALUES ('active_cursor_id', ?)", (str(k),))
+            conn.commit()
+        except sqlite3.Error as exc:
+            conn.rollback()
+            raise StoreError(f"cannot set active cursor: {exc}") from exc
+
+    def get_active_cursor(self) -> int:
+        row = self._require_open().execute("SELECT value FROM system_state WHERE key = 'active_cursor_id'").fetchone()
+        if row is None:
+            return 0
+        try:
+            return int(row[0])
+        except (TypeError, ValueError) as exc:
+            raise StoreError("stored active cursor is invalid") from exc
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    def __enter__(self) -> "Store":
+        self._require_open()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
