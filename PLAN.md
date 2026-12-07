@@ -213,6 +213,7 @@
 - [x] S2.5 主对话协议可切（D15/D16，S5 后插入）
 - [x] S5.5 `/history` 历史浏览命令（S5 后插入）
 - [x] S5.18 消息合并（动态防抖 + 乐观执行/抢占）—— **已完成**（S5.18a `7d197c6` + S5.18b `a39517a`），设计见 §6
+- [x] S5.19 输入行接管（msvcrt）修复打字中途回复顶空行/吞名称
 - [ ] S6 端到端实测（integration，非 L3）
 
 ---
@@ -240,6 +241,19 @@
 
 1. **零窗口 legacy 模式下 `ContextBuilder` 仍读整个活跃日志**，因此排队的后续消息会提前进入 history。真实运行 `base_window=2.0` 不受影响（合批后一次性 `prepare`）；本轮按 PLAN §6.3「ContextBuilder 行为不变」不处理，需改 `core.py` / `context_builder.py` 时由 L1 另开 Stage。
 2. **四阶段下 `commit()` 不更新 `_last_prompt`**，`/prompt` 预览会退回空输入（`handle_turn` 旧路径仍正常）。属 S5.18a 遗留，`core.py` 本阶段不在白名单，未修。
+
+**S5.19 输入行接管（`L1-20261207-233500-S5.19`）—— L2 返工/裁决记录**：
+
+- **可行性**：L2 施工前用 `WriteConsoleInputW` 合成 UTF-16 `INPUT_RECORD`（即 Windows Terminal 下 conhost 把 IME 上屏字符投给子进程的路径）实测 `msvcrt.getwch()`：BMP 中文每字 1 次返回、代理对拆成两个 UTF-16 单元、`ENABLE_VIRTUAL_TERMINAL_INPUT` 开关无影响、2000 键突发 0 丢失、方向键以 `\x00`/`\xe0` 前缀到达且不吞后续字符、FOCUS_EVENT 被 `kbhit()` 跳过。**结论：候选框由 IME/WT 自绘、不走子进程 stdin，方案 B 可行**。
+- **实现**（仅 `app/cli_chat.py` + 新建 `tests/test_cli_input.py`，`tests/test_core.py` 零改动）：`_RawLineEditor` 持有行缓冲；`on_reply`/`on_error`/斜杠命令输出改为**单次 `write_fn` 原子块** = `_clear_input_line(屏幕上实际显示的前缀 + 缓冲)`（按终端列宽与 `east_asian_width` 估算视觉行数，先清光标行再逐行上移清）+ 块文本 + 重画；用户提交由 `on_user_message` 回调（在 `submit()` 内同步触发）写「清行 + `名字：内容\n`」整块，**主线程回车不再单独写换行**，从根上消灭空行；提示符可见性只在三处改变（新一轮等待输入 / 提交时置 False / 任何输出块写出时置 True——因 `on_reply` 先于 `_finish_batch`，不能按 `is_busy()` 判定）；`_should_take_over` 四条件（`_interactive` ∧ `stdin.isatty()` ∧ `msvcrt` 可导入 ∧ `input_fn is input`）任一不满足即回退到现有 `input()` 路径，旧注入调用零修改可用。
+- **L3 停手 5 次，判断全部正确，问题都在任务单**（教训：拆单时把「回退路径的 `input()` 语义」与「接管路径的自绘语义」混写）：① 「先写 `\n` 再清上一行」光标已下移清不到 → 改为提交块自己换行；② 「忙碌不画提示符」与「回复块尾要有 `你：`」冲突 → 输出块无条件重画；③ 块边界 `\n` 规则套到多行回复上 → 只断言无 `\n\n`；④ 接管条件漏了「注入了自定义 `input_fn`」；⑤ CLEAR 顺序写反、折行宽度把未显示的提示符算进去、`你：` 是 4 列不是 3 列。另：第 3 轮 L3 读了 L1/L2 规程后**误把自己当 L1** 去接管流水线（零改动退出），任务单 v4 起在顶部加「层级自判」段并禁止 L3 读 `~/.pi/agent/rules/`。
+- **验收**：**289 passed / 0 failed（241 旧 + 48 新），`py_compile` 退出码 0，连续 2 轮**。新增用例覆盖：多行回复单次原子写、已输入缓冲在回复后原样保留与续写提交、无多余空行（提交/回复两种时序）、前缀完整、提交竞态、非 TTY / 无 `msvcrt` / 自定义 `input_fn` 三种回退、Backspace 删码点（含 emoji）、Ctrl-C/Ctrl-Z/Ctrl-D/`/exit` 排空在途轮次、方向键与 Tab/ESC 忽略、轮询不忙等、空回车不刷提示符、斜杠命令先 `barrier`、控制台模式恢复、折行输入整块清干净（2/4 行、中文、提示符可见对照）。
+
+**S5.19 已知限制**：
+
+1. 接管模式**未实现历史 recalls / 光标左右移动**（方向键被忽略），本阶段按任务单只做「行缓冲 + 原子重画」。
+2. 视觉行数是按 `east_asian_width` 的**估算**，与 Windows Terminal 对个别字符（emoji 宽度、连字）的实际渲染可能差 1 列；极端情况下折行清行可能残留 1 行，不影响正确性（下一次输出会再清）。
+3. **真实 IME 下的最终手感需用户实测**：L2 只能合成 `INPUT_RECORD` 验证字符通道，无法代替真人在 WT + 微软拼音下的候选框行为。
 
 ---
 
