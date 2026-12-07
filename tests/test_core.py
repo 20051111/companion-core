@@ -234,6 +234,50 @@ def test_history_slash_command_is_read_only_and_zero_llm(make_core, monkeypatch)
     assert output[2].startswith("用法：")
 
 
+def test_replay_prints_recent_history_before_loop(make_core):
+    core = make_core()
+    for index, role in enumerate(("user", "assistant", "user", "assistant")):
+        core.raw_log.append(role, f"message {index}")
+    before = core.raw_log.path.read_bytes()
+    output = []
+
+    cli_chat.run_repl(
+        core,
+        input_fn=lambda _: next(iter(["/exit"])),
+        output_fn=output.append,
+        replay=20,
+    )
+
+    assert output[0] == "—— 上次的对话 ——"
+    assert "#1" in output[1] and "#4" in output[1]
+    assert output[2] == "—— 继续 ——"
+    assert core.client.calls == core.pager._client.calls == 0
+    assert core.raw_log.path.read_bytes() == before
+
+
+def test_replay_defaults_off_and_empty_history_silent(make_core):
+    core = make_core()
+    for index, role in enumerate(("user", "assistant")):
+        core.raw_log.append(role, f"message {index}")
+    output = []
+    cli_chat.run_repl(
+        core,
+        input_fn=lambda _: next(iter(["/exit"])),
+        output_fn=output.append,
+    )
+    assert "—— 上次的对话 ——" not in output
+
+    empty_core = make_core("empty")
+    output2 = []
+    cli_chat.run_repl(
+        empty_core,
+        input_fn=lambda _: next(iter(["/exit"])),
+        output_fn=output2.append,
+        replay=20,
+    )
+    assert output2 == []
+
+
 def test_format_history_empty_and_truncation():
     assert cli_chat.format_history([], "Asia/Shanghai") == "（还没有对话记录）"
     message = RawMessage(1, _clock(), "user", "字\n" + "字" * 398, ("photo.png",))

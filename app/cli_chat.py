@@ -137,7 +137,16 @@ def run_repl(
     core: CompanionCore,
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,
+    *,
+    replay: int | None = None,
 ) -> None:
+    if replay is not None:
+        messages = core.history(replay)
+        if messages:
+            output_fn("—— 上次的对话 ——")
+            output_fn(format_history(messages, core.config.timezone))
+            output_fn("—— 继续 ——")
+
     pending: queue.Queue[str | None] = queue.Queue()
     output_lock = threading.Lock()
 
@@ -224,7 +233,7 @@ def main() -> int:
         core = build_core()
         with core.store:
             _configure_logging(core.config.logging)
-            run_repl(core)
+            run_repl(core, replay=20)
     except (ConfigError, ContextBuildError, CoreError, StoreError, OSError) as exc:
         print(f"启动失败：{exc}", file=sys.stderr)
         return 1
