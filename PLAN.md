@@ -58,6 +58,8 @@
 | D12 | **assistant 日志行内容** = **模型原始返回**（含 `\|\|\|` 分隔符，未拆条、未 strip）；`handle_turn` 的 `\|\|\|` 拆条只作用于返回值，**不回写日志** | 保障「只增不改 + 可完整回放」；v0.3 拆条队列不污染流水账 |
 | D13 | **`estimate_tokens()` 唯一归属 = `app/memory_pager.py`**：模块级函数 `estimate_tokens(text: str) -> int`，编码名读 `config.window.token_estimator` / `config.window.tiktoken_encoding`（D1：本地离线，禁止网络 `count_tokens`）。S4 触发判定与 S5 `/stats` 一律 `from app.memory_pager import estimate_tokens` 复用；**`context_builder.py` / `core.py` / `cli_chat.py` 禁止自行实现 token 估算** | 防止 35k 口径在两处各写一份导致阈值漂移；S3 拼装本身不需要 token 数 |
 | D14 | **统一聊天调用签名**：`ChatClient.chat(*, system_instruction: str, history: list[dict], user_text: str) -> str`；主对话与 GLM 提纯共用同一入口（提纯时 `history=[]`、`system_instruction` = 提纯指令）。`history` 元素为 `{"role": "user" 或 "assistant", "text": str}`，v0.1 忽略 `media_refs` | S4 / S5 都要调 LLM，签名不定死则 L3 各自发明、必致返工 |
+| D15 | **主对话协议可切**（S2.5 落地）：`models.main_chat_protocol ∈ {"google", "openai"}`。`google` = 原生 `google-genai`（默认，全模态直读）；`openai` = 任意 OpenAI 兼容 `/chat/completions`（此时 `endpoints.gemini` 必填，空则 `ConfigError`）。**字段名沿用 `api_keys.gemini` / `endpoints.gemini` / `models.main_chat`**，将其视为「主对话槽位」而非厂商绑定，v0.2 再统一重命名（改字段名会动 S0 的 39 叶子契约，不在 v0.1 做） | 用户需要接其他 API 做对比测试；保持最小改动面 |
+| D16 | **关 Thinking 参数可关**（S2.5 落地）：`models.disable_thinking_kwargs: bool = true`。`OpenAICompatClient` 在 `true` 时照传 `reasoning_effort="none"` + `extra_body={"thinking": {"type": "disabled"}}`；`false` 时两者都不传（供拒绝未知字段的严格服务商）。`GeminiClient` 不受此开关影响（`thinking_budget=0` 是 SDK 原生字段） | 不同 OpenAI 兼容实现对未知字段客忍度不一，不改代码就能绕过 |
 
 ---
 
@@ -175,6 +177,18 @@
   10. CLI 对空输入、Ctrl-C、EOF 正常退出且不产生半条日志行（末行 JSON 可解析）。
 - **停手上报条件**：`handle_turn` 契约需变更（触碰 `AGENTS.md` §4.1 红线）。
 
+### Stage 2.5 — 主对话协议可切（D15 / D16）
+- **性质**：用户在 S5 完成后提出的架构变更，插入在 S6 之前
+- **白名单**：`config.example.yaml`、`app/config.py`、`app/llm.py`、`app/cli_chat.py`、`tests/test_config.py`、`tests/test_llm.py`、`tests/test_core.py`
+- **验收断言**
+  1. `config.example.yaml` 叶子从 39 → **41**（新增 `models.main_chat_protocol: google`、`models.disable_thinking_kwargs: true`）；`tests/test_config.py` 的 39 口径同步改为 41，`test_all_template_values` 补两项断言。
+  2. `app/config.py`：`ModelsCfg` 新增 `main_chat_protocol: str`（`∈ {"google", "openai"}`，其它 → `ConfigError`）与 `disable_thinking_kwargs: bool`（必须是 `bool`，字符串 `"true"` → `ConfigError`）；**交叉校验**：`main_chat_protocol == "openai"` 且 `endpoints.gemini == ""` → `ConfigError`。
+  3. `app/llm.py`：`OpenAICompatClient.__init__` 新增 `disable_thinking_kwargs: bool = True`；`False` 时 `create()` 调用**不含** `reasoning_effort` 与 `extra_body`（用假 SDK 捕获 kwargs 断言键不存在）；`True` 时行为与 S1.5 断言 2 一致。
+  4. `app/cli_chat.py` `build_core`：`main_chat_protocol == "google"` → `GeminiClient`；`== "openai"` → `OpenAICompatClient(api_key=api_keys.gemini, model=main_chat, base_url=endpoints.gemini, provider="gemini", disable_thinking_kwargs=cfg.models.disable_thinking_kwargs)`；提纯客户端同样传 `disable_thinking_kwargs`。
+  5. `tests/test_core.py` 新增：protocol=openai 时 `isinstance(core.client, OpenAICompatClient)`；protocol=google 时 `isinstance(core.client, GeminiClient)`。
+  6. `config.yaml`（用户本地）同步加两个字段并加中文注释说明开关用法。
+- **停手上报条件**：需要改 `api_keys.gemini` 等字段名（D15 明确 v0.1 不做）。
+
 ### Stage 6 — 端到端实测（`@pytest.mark.integration`，默认跳过）
 - **性质**：**非 L3 施工任务**，由 L2 在 S0~S5 全绿后向 L1 汇报，由用户与 L1 决定是否执行（涉及真实 API Key、真实模型下载、真实 `memory/` 写入）。
 - **前置**：`config.yaml` 就位（真实 Key）、`memory/SOUL.md` 与 `memory/USER.md` 由用户手写。
@@ -196,6 +210,7 @@
 - [x] S3 XML 语义边界与缓存锁死拼装
 - [x] S4 35k/15k 换页与提纯入库
 - [x] S5 `handle_turn` 与终端外壳
+- [ ] S2.5 主对话协议可切（D15/D16，S5 后插入）
 - [ ] S6 端到端实测（integration，非 L3）
 
 ---
