@@ -262,6 +262,22 @@ def test_thresholds_come_from_config(repo_root):
     assert constants.isdisjoint({0.65, 0.2, 0.15, 0.55, 0.62, 0.45, 30})
 
 
+def test_search_read_only_when_mark_accessed_false(store, add, make_retriever):
+    memory_id = add(unit(0))
+    retriever, _ = make_retriever(store, query_vec=unit(0))
+    before = store.get(memory_id)
+
+    read_only_hits = retriever.search(QUERY, mark_accessed=False)
+    after = store.get(memory_id)
+    assert [hit.memory.id for hit in read_only_hits] == [memory_id]
+    assert (after.access_count, after.last_accessed) == (before.access_count, before.last_accessed)
+
+    write_hits = retriever.search(QUERY, mark_accessed=True)
+    assert [(hit.memory.id, hit.cosine, hit.channel) for hit in read_only_hits] == [
+        (hit.memory.id, hit.cosine, hit.channel) for hit in write_hits
+    ]
+
+
 def test_mark_accessed_called_on_hits(store, add, make_retriever, monkeypatch):
     first = add(unit(0), ac=3)
     second = add(mix(0.8), ac=1)

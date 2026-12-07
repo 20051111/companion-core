@@ -70,7 +70,7 @@ class Retriever:
             + cfg.weight_importance * (importance / 5)
         )
 
-    def search(self, query_text: str) -> list[Hit]:
+    def search(self, query_text: str, *, mark_accessed: bool = True) -> list[Hit]:
         cfg = self._cfg
         if len(clean_text(query_text)) <= cfg.noise_gate_max_len:
             return []
@@ -127,7 +127,7 @@ class Retriever:
         hits = sorted(unique.values(), key=lambda hit: hit.score, reverse=True)
         if recall_hit:
             hits = hits[:cfg.recall_anchor_top_k]
-        if hits:
+        if hits and mark_accessed:
             self._store.mark_accessed([hit.memory.id for hit in hits], accessed_at=now)
         logger.debug("Retrieved %d memories (recall=%s, decision=%s)", len(hits), recall_hit, decision_hit)
         return hits

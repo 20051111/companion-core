@@ -2,10 +2,13 @@
 
 import logging
 import re
+import threading
+import time
+from collections.abc import Callable
 
 from app.config import Config
 from app.context_builder import BuiltContext, ContextBuildError, ContextBuilder
-from app.llm import ChatClient
+from app.llm import ChatClient, LLMError
 from app.memory_pager import EvictResult, MemoryPager, PagerError, estimate_tokens
 from app.rawlog import RawLog, RawLogError, RawMessage
 from app.retrieval import Hit, RetrievalError, Retriever
@@ -36,6 +39,7 @@ class CompanionCore:
         client: ChatClient,
         pager: MemoryPager,
         purify_client: ChatClient | None = None,
+        clock: Callable[[], int] | None = None,
     ) -> None:
         self.config = config
         self.raw_log = raw_log
@@ -45,6 +49,7 @@ class CompanionCore:
         self.client = client
         self.pager = pager
         self.purify_client = purify_client
+        self._now = clock if clock is not None else (lambda: int(time.time()))
         self._last_prompt: BuiltContext | None = None
 
     def handle_turn(self, text: str, media: list | None = None) -> list[str]:
@@ -67,6 +72,46 @@ class CompanionCore:
             # Paging is best-effort: the reply and both raw messages are already saved.
             logger.exception("Memory paging failed after reply")
         return split_bubbles(reply)
+
+    def ingest_user(self, text: str, media: list | None = None) -> RawMessage:
+        """立即追加一行用户日志，不可取消。"""
+        return self.raw_log.append("user", text, media_refs=media)
+
+    def prepare(
+        self, joined_query: str, *, mark_accessed: bool = False, cancel: threading.Event | None = None,
+    ) -> BuiltContext | None:
+        """为一批消息拼装提示词，取消已置位时返回 None。"""
+        if cancel is not None and cancel.is_set():
+            return None
+        try:
+            ctx = self.context_builder.build(joined_query, mark_accessed=mark_accessed)
+        except (ContextBuildError, RetrievalError, StoreError) as exc:
+            raise CoreError(str(exc)) from exc
+        if cancel is not None and cancel.is_set():
+            return None
+        return ctx
+
+    def generate(self, ctx: BuiltContext, *, cancel: threading.Event | None = None) -> str:
+        """仅在发起模型调用前检查取消，已发起的请求由调用方决定是否丢弃结果。"""
+        if cancel is not None and cancel.is_set():
+            raise CoreError("turn cancelled")
+        try:
+            return self.client.chat(
+                system_instruction=ctx.system_instruction,
+                history=ctx.history,
+                user_text=ctx.user_text,
+            )
+        except LLMError as exc:
+            raise CoreError(str(exc)) from exc
+
+    def commit(self, ctx: BuiltContext | None, reply: str) -> None:
+        """写入原始助手回复并同步补记延后的访问统计，不检查取消。"""
+        self.raw_log.append("assistant", reply)
+        if ctx is not None and ctx.recalled_ids:
+            try:
+                self.store.mark_accessed(list(ctx.recalled_ids), accessed_at=self._now())
+            except StoreError:
+                logger.warning("deferred mark_accessed failed", exc_info=True)
 
     def stats(self) -> dict[str, int]:
         window = self.config.window

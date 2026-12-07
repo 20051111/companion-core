@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import threading
+import time
 from contextlib import ExitStack
 from dataclasses import replace
 from types import SimpleNamespace
@@ -43,7 +44,7 @@ def _read_jsonl(raw_log):
 @pytest.fixture
 def make_core(tmp_path, example_yaml_path):
     with ExitStack() as stack:
-        def build(name="core", *, replies=("ok|||fine",), purify_replies=("[]",), full_window=False):
+        def build(name="core", *, replies=("ok|||fine",), purify_replies=("[]",), full_window=False, **core_kwargs):
             root = tmp_path / name
             profiles = root / "profiles"
             _write_profiles(profiles)
@@ -69,6 +70,7 @@ def make_core(tmp_path, example_yaml_path):
             return CompanionCore(
                 config=cfg, raw_log=raw_log, store=store, retriever=retriever,
                 context_builder=context_builder, client=client, pager=pager, purify_client=purify_client,
+                **core_kwargs,
             )
 
         yield build
@@ -81,6 +83,99 @@ def test_handle_turn_signature_contract(make_core):
     assert inspect.signature(core.handle_turn) == signature
     assert core.handle_turn("hi", media=None) == core.handle_turn("hi", media=[]) == ["ok"]
     assert [line["media_refs"] for line in _read_jsonl(core.raw_log)] == [[], [], [], []]
+
+
+def test_four_phase_methods_match_handle_turn_side_effects(make_core):
+    baseline = make_core("baseline")
+    phased = make_core("phased", clock=_clock)
+    query = "offline query & context"
+    refs = ["fixture.png"]
+    vector = FakeEmbedder(8).embed([query])[0]
+    for core in (baseline, phased):
+        core.raw_log.append("user", "earlier question")
+        core.raw_log.append("assistant", "earlier answer")
+        core.store.insert("fixture memory", vector)
+
+    assert baseline.handle_turn(query, media=refs) == ["ok", "fine"]
+    phased.ingest_user(query, media=refs)
+    ctx = phased.prepare(query)
+    assert ctx is not None and ctx.recalled_ids
+    phased.commit(ctx, phased.generate(ctx))
+
+    baseline_logs = _read_jsonl(baseline.raw_log)
+    phased_logs = _read_jsonl(phased.raw_log)
+    assert len(baseline_logs) == len(phased_logs) == 4
+    assert baseline_logs == phased_logs
+    assert len(baseline.client.call_log) == len(phased.client.call_log) == 1
+    assert baseline.client.call_log == phased.client.call_log
+
+
+def test_prepare_is_read_only_and_commit_defers_mark_accessed(make_core):
+    query = "query"
+    vector = FakeEmbedder(8).embed([query])[0]
+    deferred = make_core("deferred", clock=_clock)
+    immediate = make_core("immediate")
+    deferred_id = deferred.store.insert("fixture memory", vector)
+    immediate_id = immediate.store.insert("fixture memory", vector)
+    assert deferred.store.get(deferred_id).access_count == 0
+    assert immediate.store.get(immediate_id).access_count == 0
+
+    ctx = deferred.prepare(query)
+    assert ctx is not None and ctx.recalled_ids == (deferred_id,)
+    assert deferred.store.get(deferred_id).access_count == 0
+    deferred.commit(ctx, "reply")
+    assert deferred.store.get(deferred_id).access_count == 1
+
+    ctx = immediate.prepare(query, mark_accessed=True)
+    assert ctx is not None and ctx.recalled_ids == (immediate_id,)
+    assert immediate.store.get(immediate_id).access_count == 1
+
+
+def test_prepare_returns_none_when_cancelled(make_core):
+    core = make_core()
+    cancel = threading.Event()
+    cancel.set()
+    assert core.prepare("x", cancel=cancel) is None
+    assert core.client.calls == 0
+    assert core.raw_log.read_all() == []
+
+
+def test_generate_checks_cancel_before_llm_call(make_core):
+    core = make_core()
+    ctx = core.prepare("x")
+    assert ctx is not None
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(CoreError, match="turn cancelled"):
+        core.generate(ctx, cancel=cancel)
+    assert core.client.calls == 0
+
+
+def test_commit_writes_assistant_log_and_defers_mark_accessed(make_core):
+    core = make_core(clock=lambda: 42)
+    query = "offline query"
+    memory_id = core.store.insert("fixture memory", FakeEmbedder(8).embed([query])[0])
+    ctx = core.prepare(query)
+    assert ctx is not None and ctx.recalled_ids == (memory_id,)
+    assert core.store.get(memory_id).access_count == 0
+
+    core.commit(ctx, "raw|||reply")
+    [message] = core.raw_log.read_all()
+    assert (message.role, message.text) == ("assistant", "raw|||reply")
+    memory = core.store.get(memory_id)
+    assert memory.access_count == 1
+    assert memory.last_accessed == 42
+
+    core.commit(None, "x")
+    assert core.raw_log.read_all()[-1].text == "x"
+    assert core.store.get(memory_id).access_count == 1
+
+
+def test_clock_default_is_wall_time(make_core):
+    now = make_core()._now()
+    assert isinstance(now, int)
+    assert abs(now - time.time()) < 5
+    assert make_core("injected", clock=lambda: 42)._now() == 42
 
 
 def test_split_bubbles_rules():
