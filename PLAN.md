@@ -27,7 +27,7 @@
 | 文件 | 职责 |
 | :--- | :--- |
 | `app/config.py` | 加载 `config.yaml` → 冻结 dataclass；相对路径一律相对 `<repo_root>` 解析；缺字段/类型错必须显式抛错，禁止静默默认值兜底 API Key |
-| `app/llm.py` | 统一聊天客户端协议 `ChatClient` + 三个实现：`GeminiClient`（google-genai）、`OpenAICompatClient`（GLM-5.4 / MiniMax-M4）、`FakeClient`（测试）。**所有实现必须在调用参数中显式关闭 Thinking** |
+| `app/llm.py` | 统一聊天客户端协议 `ChatClient` + 三个实现：`GeminiClient`（google-genai）、`OpenAICompatClient`（GLM-5.4 / MiniMax-M4）、`FakeClient`（测试）。**所有实现必须在调用参数中显式关闭 Thinking**。**由 Stage 1.5 落地**（S2 / S4 / S5 的 `FakeClient` 注入全部依赖本 Stage） |
 | `app/embedder.py` | `Embedder` 协议 + `FastEmbedEmbedder`（bge-m3，CPU）+ `FakeEmbedder`（确定性 hash 向量，固定维度，L2 归一化） |
 | `app/store.py` | `data/episodic.db` 的 Schema 初始化、`memories` CRUD、`system_state` 游标读写、全表向量余弦检索 |
 | `app/rawlog.py` | `memory/raw_logs.jsonl` 只增追加（自增 `msg_id`）、活跃窗口读取（`msg_id > active_cursor_id`） |
@@ -56,6 +56,8 @@
 | D10 | **`media` 口径（v0.1）**：`media` 形参 = **已落盘本地文件的路径列表**（`list[str]`，相对 `<repo_root>` 或绝对路径）；`core` 只把路径原样写入 `media_refs`，**不读取文件内容、不上传、不解析、不做模态识别**；`None` 与 `[]` 语义等价。真实二进制直传属 v0.3 | 防止 S5 的 L3 自行猜测语义；守住「日志禁存 Base64」红线 |
 | D11 | **时区口径**：`ts` 字段恒为秒级 Unix UTC 时间戳（与时区无关）；而 `fact_text` 的 `[YYYY-MM-DD]` 日期戳与 `<turn_context>` 里的当前时间展示，一律按 `config.timezone`（IANA 名）**本地时区**生成 | 避免跨零点归档日期漂移一天 |
 | D12 | **assistant 日志行内容** = **模型原始返回**（含 `\|\|\|` 分隔符，未拆条、未 strip）；`handle_turn` 的 `\|\|\|` 拆条只作用于返回值，**不回写日志** | 保障「只增不改 + 可完整回放」；v0.3 拆条队列不污染流水账 |
+| D13 | **`estimate_tokens()` 唯一归属 = `app/memory_pager.py`**：模块级函数 `estimate_tokens(text: str) -> int`，编码名读 `config.window.token_estimator` / `config.window.tiktoken_encoding`（D1：本地离线，禁止网络 `count_tokens`）。S4 触发判定与 S5 `/stats` 一律 `from app.memory_pager import estimate_tokens` 复用；**`context_builder.py` / `core.py` / `cli_chat.py` 禁止自行实现 token 估算** | 防止 35k 口径在两处各写一份导致阈值漂移；S3 拼装本身不需要 token 数 |
+| D14 | **统一聊天调用签名**：`ChatClient.chat(*, system_instruction: str, history: list[dict], user_text: str) -> str`；主对话与 GLM 提纯共用同一入口（提纯时 `history=[]`、`system_instruction` = 提纯指令）。`history` 元素为 `{"role": "user" 或 "assistant", "text": str}`，v0.1 忽略 `media_refs` | S4 / S5 都要调 LLM，签名不定死则 L3 各自发明、必致返工 |
 
 ---
 
@@ -68,15 +70,17 @@
 > - 单测一律 `tmp_path` 隔离，**严禁读写根目录 `memory/` 与 `data/episodic.db`**。
 > - 断言必须包含**独立于实现的不变量**（守恒/单调/边界/幂等），不得只写「等于某数」。
 > - 遇任务单与规约矛盾、公式与断言互相推不出、需触碰白名单外文件 → **立即停手上报**，不得自行改任务单或改规约。
+> - **Stage 依赖顺序（不可跳序）**：S0 → S1 → **S1.5** → S2 → S3 → S4 → S5 → S6。RunTag 中 Stage 记为 `S1.5`，对应流水线文件名为 `.stage1_5_run.sh` / `.stage1_5_prompt.txt` / `.stage1_5_run.log`。
+> - **L1 规约修订提交的判定**：L1 在拉起 L2 之前对 `PLAN.md` / `AGENTS.md` / `.gitignore` / `requirements.txt` 的修订提交属**本线提交**；全局铁律 §4.1 单仓库锁自检第 4 项（10 分钟内有提交）命中时，须核验 `git log -1` 的作者与内容确认为本线 L1 规约修订后方可放行，并在汇报中显式标注「本线 L1 提交，非并行冲突」。
 
 ### Stage 0 — 骨架、配置与隔离基线
 - **白名单**：`app/__init__.py`、`app/config.py`、`pytest.ini`、`tests/__init__.py`、`tests/conftest.py`、`tests/test_config.py`
 - **前置已由 L1 落地（不在白名单、不得改动）**：`config.example.yaml`、`.gitignore`
 - **验收断言**
-  1. **字段契约**：`config.example.yaml` 的 39 个叶子字段（顶层 9 组：`paths` / `api_keys` / `endpoints` / `models` / `window` / `retrieval` / `pager` / `logging` / `timezone`）与 `app/config.py` 冻结 dataclass 的字段集合**逐项双向相等**（模板多字段或少字段均失败）。注意：`config.py` 只能反映结构，**不得**复制模板里的阈值字面量作为代码默认值。
-  2. **关键阈值断言**：`window.hard_limit_tokens=35000`、`window.evict_target_tokens=15000`、`window.token_estimator="tiktoken"`、`retrieval.noise_gate_max_len=4`、`retrieval.sim_threshold=0.55`、`retrieval.top_k_recent=3`、`retrieval.top_k_far=2`、`retrieval.anchor_threshold=0.62`、`retrieval.recall_anchor_sim_threshold=0.45`、`retrieval.recall_anchor_top_k=8`、`pager.boundary_buffer_turns=5`、`pager.boundary_gap_cap_seconds=1800`、`pager.dedup_threshold=0.88`、`pager.purify_max_retries=1`。
+  1. **字段契约（39 个叶子，口径钉死）**：`config.example.yaml` 的叶子字段**恰好 39 个** = 37 个标量 + `retrieval.anchor_phrases` 下的 **2 个列表字段** `recall` / `decision`（在 `app/config.py` 中建模为嵌套冻结 dataclass `AnchorPhrases(recall: tuple[str, ...], decision: tuple[str, ...])`；**6 条锚点短句是元组元素，不计入叶子**）。顶层 9 组：`paths` / `api_keys` / `endpoints` / `models` / `window` / `retrieval` / `pager` / `logging` / `timezone`。模板叶子集合与 `app/config.py` 冻结 dataclass 的字段集合**逐项双向相等**（模板多字段或少字段均失败）。注意：`config.py` 只能反映结构，**不得**复制模板里的阈值字面量作为代码默认值。
+  2. **关键阈值断言（全量，无遗漏）**：`paths.memory_dir="memory"`、`paths.db_path="data/episodic.db"`、`api_keys.gemini`/`glm`/`minimax` 均为空串、`endpoints.gemini`/`glm`/`minimax` 均为空串、`models.main_chat`/`fast_worker_a`/`fast_worker_b` 均为空串、`models.embedding="BAAI/bge-m3"`、`window.hard_limit_tokens=35000`、`window.evict_target_tokens=15000`、`window.token_estimator="tiktoken"`、`window.tiktoken_encoding="cl100k_base"`、`retrieval.noise_gate_max_len=4`、`retrieval.sim_threshold=0.55`、`retrieval.top_k_recent=3`、`retrieval.top_k_far=2`、`retrieval.anchor_threshold=0.62`、`retrieval.recall_anchor_sim_threshold=0.45`、`retrieval.recall_anchor_top_k=8`、`retrieval.recency_half_life_days=30`、`retrieval.access_count_boost=0.2`、`retrieval.weight_sim=0.65`、`retrieval.weight_recency=0.20`、`retrieval.weight_importance=0.15`、`retrieval.anchor_phrases.recall == ("上次那事怎么样了", "记得我之前提过吗", "之前说的那个")`、`retrieval.anchor_phrases.decision == ("拿不准怎么选", "很纠结要不要做", "不知道该选哪个")`、`pager.boundary_buffer_turns=5`、`pager.boundary_gap_cap_seconds=1800`、`pager.dedup_threshold=0.88`、`pager.purify_max_retries=1`、`pager.categories == ("fact", "principle", "lesson")`、`logging.level="INFO"`、`logging.format="%(asctime)s %(levelname)s %(name)s %(message)s"`、`logging.file=""`、`timezone="Asia/Shanghai"`。
   3. **权重守恒不变量**：`retrieval.weight_sim + weight_recency + weight_importance == 1.0`（±1e-9）。
-  4. 缺失必填字段（如 `api_keys.gemini`）→ 抛 `ConfigError`，**不得**回落到空串或环境变量硬编码兜底。
+  4. 缺失必填字段（键不存在，如 `api_keys.gemini` 整个键缺失）→ 抛 `ConfigError`，**不得**回落到空串或环境变量硬编码兜底。**空串口径**：模板中 `api_keys.*` / `endpoints.*` / `models.main_chat|fast_worker_a|fast_worker_b` 的空串 = 「尚未提供」，S0 阶段允许加载（仅做结构校验）；但用空串 key 构造任何真实聊天客户端必须抛 `ConfigError`（见 S1.5 断言 4）。
   5. 类型错误（如 `window.hard_limit_tokens: "35k"`）→ 抛 `ConfigError`；`retrieval.sim_threshold: 1.5`（越界）→ 抛 `ConfigError`。
   6. 所有相对路径（`memory/`、`data/episodic.db`）解析结果 == `<repo_root>/<相对路径>`，且与 cwd 无关（在 `tmp_path` 下 `chdir` 后结果不变）。
   7. **零网络阻断**：`tests/conftest.py` 提供 autouse fixture，monkeypatch `socket.socket.connect` / `socket.socket.connect_ex` / `socket.create_connection` / `socket.getaddrinfo` 抛 `RuntimeError("network disabled in unit tests")`；并有一个哨兵测试自证该阻断生效（尝试 `socket.create_connection` 必须抛错）。`<verify_cmd>` 全绿即证明零真实网络。
@@ -96,8 +100,21 @@
   8. 游标读写：`set_active_cursor(k)` 后 `active_window()` 返回的集合恰好是 `msg_id > k`（边界：k=最大 id → 空集；k=0 → 全集）。
 - **停手上报条件**：Schema 与 §4.3 有任何出入（例如需要新增列）。
 
+### Stage 1.5 — LLM 客户端协议与 Fake 注入
+- **白名单**：`app/llm.py`、`tests/test_llm.py`
+- **前置**：S0、S1 完成（`app/llm.py` 只依赖 `app/config.py`）。**S2 / S4 / S5 的 `FakeClient` 注入全部依赖本 Stage，不得跳过。**
+- **验收断言**
+  1. **协议形状（D14）**：`app/llm.py` 暴露 `ChatClient` 协议，方法签名恒为 `chat(*, system_instruction: str, history: list[dict], user_text: str) -> str`（`history` 元素为 `{"role": "user" 或 "assistant", "text": str}`，v0.1 忽略 `media_refs`）；`GeminiClient` / `OpenAICompatClient` / `FakeClient` 三者均满足该签名（用 `inspect.signature` 断言参数名、顺序与 keyword-only 形态，不依赖具体继承关系）。
+  2. **显式关闭 Thinking（`AGENTS.md` §4.3 红线）**：用 monkeypatch 假 SDK / 假 HTTP 捕获 `GeminiClient` 与 `OpenAICompatClient` 实际发出的调用参数，断言其中**存在且为关闭值**的 thinking 字段（字段名由实现选定，如 `thinking_config.thinking_budget == 0` / `reasoning_effort == "none"` / `thinking: disabled`，但必须显式出现）；参数中缺失该字段或为开启值 → 测试失败。
+  3. **`FakeClient` 语义**：构造时注入预设响应序列；`calls` 计数随每次 `chat()` 精确 +1；同一预设响应重复调用返回**逐字节相同**的字符串；预设响应耗尽后再调用必须抛错，**不得**返回空串或 `None`。
+  4. **零网络与无 key 拒绝**：`FakeClient` 全路径不触碰 socket（conftest 网络阻断不触发）；`GeminiClient` / `OpenAICompatClient` 在对应 `api_keys.*` 为空串时**构造即抛 `ConfigError`**，不得静默用空 key 发请求。
+  5. **D3 模型名不硬编码**：三个客户端的模型标识全部来自 `config.models.main_chat` / `fast_worker_a` / `fast_worker_b`；`grep` 级断言 `app/llm.py` 内不出现任何具体模型名字面量（`FakeClient` 除外）。
+  6. **D9 日志纪律**：`app/llm.py` 内不得出现 `print(`；不得 import loguru / structlog / logbook。
+- **停手上报条件**：需要变更 `chat()` 统一签名（属 D14 契约变更）；所选 SDK 的 thinking 关闭无法在调用参数层表达（需改用其它机制）。
+
 ### Stage 2 — Embedding 与三层漏斗检索
 - **白名单**：`app/embedder.py`、`app/retrieval.py`、`tests/test_embedder.py`、`tests/test_retrieval.py`
+- **前置**：S0、S1、**S1.5** 完成（`FakeClient` 来自 `app/llm.py`）
 - **验收断言**
   1. `FakeEmbedder`：同文本两次编码**逐位相同**；不同文本向量 L2 范数 == 1（±1e-6）；输出维度 == 声明维度。
   2. **噪音门边界**：清洗后长度 4 → 触发检索；长度 5 → 不检索、返回空列表（严格按 `<= 4` 判定）；纯标点/空白 → 视为长度 0 → 不检索。
@@ -125,6 +142,8 @@
 
 ### Stage 4 — 35k/15k 换页与提纯入库
 - **白名单**：`app/memory_pager.py`、`tests/test_memory_pager.py`
+- **前置**：S0、S1、S1.5、S2 完成（提纯调用 `app/llm.py` 的 `ChatClient`；去重与断点评分用 `app/embedder.py`）
+- **D13 归属**：`estimate_tokens(text: str) -> int` **唯一定义在 `app/memory_pager.py`**（模块级函数，编码名读 `config.window.token_estimator` / `tiktoken_encoding`）；本 Stage 触发判定与 S5 `/stats` 一律 import 复用，其他模块禁止重复实现。
 - **验收断言**
   1. **硬对齐不变量（最高优先级）**：任意输入下，切出集合必须是「完整 `(User, Assistant)` 轮次」的前缀——断言：切出消息数为偶数、且每对 `(user, assistant)` 的 `msg_id` 在原序列中相邻、且 user/assistant 角色严格交替。
   2. **软对齐公式复算**：`BoundaryScore` 用独立脚本按 §6.1 公式复算，逐候选误差 ≤ 1e-6；断言 `Δt=0 且相邻向量相同` 时 Score == 0（边界值），`Δt ≥ 30min` 时时间项 == 1.0（饱和上限）。
@@ -141,6 +160,8 @@
 
 ### Stage 5 — `handle_turn` 与终端外壳
 - **白名单**：`app/core.py`、`app/cli_chat.py`、`tests/test_core.py`
+- **前置**：S0、S1、S1.5、S2、S3、S4 全部完成
+- **D13 复用**：`/stats` 的活跃窗口 token 数必须 `from app.memory_pager import estimate_tokens`，**禁止**在 `core.py` / `cli_chat.py` 内另写一份。
 - **验收断言**
   1. **签名契约**：`inspect.signature(handle_turn)` 参数为 `(text: str, media: list | None = None)`，返回 `list[str]`；`media=None` 与 `media=[]` 行为一致。
   2. **`|||` 拆条**：FakeClient 返回 `"a|||b|||c"` → 返回 `["a","b","c"]`；返回无分隔符文本 → 长度为 1 的列表；空段被丢弃（`"a|||||b"` → `["a","b"]`）。
@@ -170,6 +191,7 @@
 
 - [ ] S0 骨架、配置与隔离基线
 - [ ] S1 原始日志与 SQLite 存储
+- [ ] S1.5 LLM 客户端协议与 Fake 注入
 - [ ] S2 Embedding 与三层漏斗检索
 - [ ] S3 XML 语义边界与缓存锁死拼装
 - [ ] S4 35k/15k 换页与提纯入库

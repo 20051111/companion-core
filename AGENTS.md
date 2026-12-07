@@ -24,7 +24,9 @@
 
 - **`<verify_cmd>`**：`.venv/Scripts/python.exe -m pytest -q -m "not integration" && .venv/Scripts/python.exe -m py_compile app/*.py`
 
-- **`<build_cmd>`**：`N/A`（纯 Python 本地后端，依赖变更时执行 `uv sync` 或 `.venv/Scripts/pip.exe install -r requirements.txt`）
+- **`<build_cmd>`**：`N/A`（纯 Python 本地后端）。依赖变更时执行（**本机 `.venv` 由 uv 0.13.13 创建，内部无 `pip`，严禁再写 `.venv/Scripts/pip.exe`**）：
+  `"C:/Users/Danil/AppData/Roaming/Python/Python314/Scripts/uv.exe" pip install -r requirements.txt --python "C:/Users/Danil/Desktop/合集/LLM/伴侣/.venv/Scripts/python.exe"`
+  （`uv.exe` 不在 PATH 上，必须用上述绝对路径；`uv pip list --python <venv python>` 可只读核验已装依赖）
 
 - **`<deploy_cmd>`**：`N/A`（本地终端启动：`.venv/Scripts/python.exe app/cli_chat.py`）
 
