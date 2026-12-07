@@ -2,7 +2,6 @@
 
 import json
 import logging
-import queue
 import re
 import sys
 import threading
@@ -20,8 +19,9 @@ from app.core import CompanionCore, CoreError, split_bubbles
 from app.embedder import Embedder, FastEmbedEmbedder
 from app.llm import GeminiClient, LLMError, OpenAICompatClient
 from app.memory_pager import EvictResult, MemoryPager
-from app.rawlog import RawLog, RawMessage
+from app.rawlog import RawLog, RawLogError, RawMessage
 from app.retrieval import Hit, Retriever
+from app.session import TurnCoordinator
 from app.store import Store, StoreError
 
 PURIFY_INSTRUCTION = (
@@ -239,6 +239,7 @@ def run_repl(
     replay: int | None = None,
     assistant_name: str = "TA",
     user_name: str = "你",
+    base_window: float = 2.0,
 ) -> None:
     if replay is not None:
         for line in format_replay(core.history(replay), assistant_name, user_name):
@@ -246,10 +247,8 @@ def run_repl(
 
     user_prompt = f"{user_name}："
     current_prompt = user_prompt
-    pending: queue.Queue[str | None] = queue.Queue()
     output_lock = threading.Lock()
     awaiting_input = threading.Event()
-    processing = threading.Event()
     prompt_visible = threading.Event()
 
     def emit(message: str) -> None:
@@ -262,21 +261,55 @@ def run_repl(
                 prompt=current_prompt,
             )
 
-    def consume() -> None:
+    def on_user_message(text: str) -> None:
+        # The visible input prompt already prefixes the terminal's own echo.
+        if not current_prompt:
+            with output_lock:
+                echo_user_line(output_fn, text, user_name=user_name, interactive=_interactive)
+
+    def on_reply(raw: str) -> None:
+        for bubble in split_bubbles(raw):
+            for line in with_speaker(assistant_name, bubble):
+                emit(line)
+
+    def on_error(message: str) -> None:
+        emit(f"错误：{message}")
+
+    coordinator = TurnCoordinator(
+        core, base_window=base_window, on_user_message=on_user_message, on_reply=on_reply, on_error=on_error,
+    )
+    just_empty = False
+    try:
         while True:
-            text = pending.get()
-            if text is None:
-                return
-            processing.set()
+            busy = coordinator.is_busy()
+            show_prompt = not busy and not just_empty
+            prompt = user_prompt if show_prompt else ""
+            current_prompt = prompt
+            if show_prompt:
+                prompt_visible.set()
+            else:
+                prompt_visible.clear()
+            awaiting_input.set()
             try:
-                stripped = text.strip()
+                text = input_fn(prompt)
+            finally:
+                awaiting_input.clear()
+                prompt_visible.clear()
+
+            stripped = text.strip()
+            just_empty = not stripped
+            if just_empty:
+                coordinator.flush()
+                continue
+            try:
                 if not stripped.startswith("/"):
-                    for bubble in core.handle_turn(text):
-                        for line in with_speaker(assistant_name, bubble):
-                            emit(line)
+                    coordinator.submit(text)
                     continue
 
                 command, *arguments = stripped.split(maxsplit=1)
+                if command in {"/exit", "/quit"}:
+                    return  # The finally block drains accepted turns before returning.
+                coordinator.barrier()
                 if command == "/stats":
                     emit(format_stats(core.stats()))
                 elif command == "/evict":
@@ -296,51 +329,14 @@ def run_repl(
                     emit(format_history(core.history(limit), core.config.timezone))
                 else:
                     emit(f"未知命令：{command}")
-            except (CoreError, LLMError) as exc:
+            except (CoreError, LLMError, RawLogError) as exc:
                 emit(f"错误：{exc}")
-            finally:
-                processing.clear()
-
-    worker = threading.Thread(target=consume, name="companion-repl-worker")
-    worker.start()
-    stopping = False
-    just_empty = False
-    try:
-        while not stopping:
-            try:
-                busy = processing.is_set() or not pending.empty()
-                show_prompt = not busy and not just_empty
-                prompt = user_prompt if show_prompt else ""
-                current_prompt = prompt
-                if show_prompt:
-                    prompt_visible.set()
-                else:
-                    prompt_visible.clear()
-                awaiting_input.set()
-                try:
-                    text = input_fn(prompt)
-                finally:
-                    awaiting_input.clear()
-                    prompt_visible.clear()
-                just_empty = not text.strip()
-                parts = text.split(maxsplit=1)
-                if parts:
-                    stopping = parts[0] in {"/exit", "/quit"}
-                    if not stopping:
-                        if not show_prompt and not parts[0].startswith("/"):
-                            with output_lock:
-                                echo_user_line(
-                                    output_fn, text, user_name=user_name, interactive=_interactive
-                                )
-                        pending.put(text)
-            except (EOFError, StopIteration, KeyboardInterrupt):
-                stopping = True
+    except (EOFError, StopIteration, KeyboardInterrupt):
+        return
     finally:
-        # FIFO puts the shutdown sentinel after every accepted turn and command.
-        pending.put(None)
         while True:
             try:
-                worker.join()
+                coordinator.close()
                 break
             except KeyboardInterrupt:
                 # Keep waiting so the caller cannot close the store mid-turn.
@@ -373,6 +369,7 @@ def main() -> int:
                 replay=20,
                 assistant_name=read_assistant_name(core.config.paths.memory_dir),
                 user_name=read_user_name(core.config.paths.memory_dir),
+                base_window=2.0,
             )
     except (ConfigError, ContextBuildError, CoreError, StoreError, OSError) as exc:
         print(f"启动失败：{exc}", file=sys.stderr)

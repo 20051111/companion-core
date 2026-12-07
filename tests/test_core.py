@@ -411,7 +411,7 @@ def test_slash_commands_never_call_model(make_core):
     core.store.insert("测试记忆", FakeEmbedder(8).embed([keyword])[0])
     lines = iter(["/stats", "/evict", f"/search {keyword}", "/prompt"])
     output = []
-    cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append)
+    cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append, base_window=0.0)
     assert core.client.calls == core.purify_client.calls == 0
     assert len(output) == 4
     assert "below_threshold" in output[1]
@@ -446,7 +446,7 @@ def test_history_slash_command_is_read_only_and_zero_llm(make_core, monkeypatch)
     before = core.raw_log.path.read_bytes()
     lines = iter(["/history", "/history 2", "/history abc", "/exit"])
     output = []
-    cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append)
+    cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append, base_window=0.0)
     assert core.client.calls == core.pager._client.calls == 0
     assert core.raw_log.path.read_bytes() == before
     assert len(output) == 3
@@ -470,6 +470,7 @@ def test_replay_prints_recent_history_before_loop(make_core):
         replay=20,
         assistant_name="Aurora",
         user_name="Danill",
+        base_window=0.0,
     )
 
     # Bannerless, id-less, timestamp-less: only the conversation itself.
@@ -488,6 +489,7 @@ def test_replay_defaults_off_and_empty_history_silent(make_core):
         core,
         input_fn=lambda _: next(iter(["/exit"])),
         output_fn=output.append,
+        base_window=0.0,
     )
     assert "—— 上次的对话 ——" not in output
 
@@ -498,6 +500,7 @@ def test_replay_defaults_off_and_empty_history_silent(make_core):
         input_fn=lambda _: next(iter(["/exit"])),
         output_fn=output2.append,
         replay=20,
+        base_window=0.0,
     )
     assert output2 == []
 
@@ -577,7 +580,7 @@ def test_replay_output_has_no_timestamps_or_banners(make_core):
 
     cli_chat.run_repl(
         core, input_fn=exit_after_replay, output_fn=out.append, replay=20,
-        assistant_name="Aurora", user_name="Danill",
+        assistant_name="Aurora", user_name="Danill", base_window=0.0,
     )
 
     assert all(not re.search(r"——|#|\d{4}-\d{2}-\d{2}", line) for line in out)
@@ -594,7 +597,7 @@ def test_live_multiline_bubble_keeps_name_on_every_line(make_core):
 
     cli_chat.run_repl(
         core, input_fn=lambda _: next(lines), output_fn=out.append,
-        assistant_name="Aurora", user_name="Danill",
+        assistant_name="Aurora", user_name="Danill", base_window=0.0,
     )
 
     assert "Aurora：上半句" in out and "Aurora：下半句" in out
@@ -608,7 +611,7 @@ def test_live_assistant_bubbles_carry_name(make_core):
 
     cli_chat.run_repl(
         core, input_fn=lambda _: next(lines), output_fn=out.append,
-        assistant_name="Aurora", user_name="Danill",
+        assistant_name="Aurora", user_name="Danill", base_window=0.0,
     )
 
     assert "Aurora：甲" in out and "Aurora：乙" in out
@@ -630,7 +633,7 @@ def test_user_line_echoed_only_when_prompt_is_suppressed(make_core):
 
         cli_chat.run_repl(
             make_core(name), input_fn=read, output_fn=out.append,
-            assistant_name="Aurora", user_name="Danill",
+            assistant_name="Aurora", user_name="Danill", base_window=0.0,
         )
 
         assert prompts[0] == "Danill："
@@ -650,7 +653,9 @@ def test_suppressed_prompt_echo_clears_previous_line(make_core, monkeypatch):
         patch.setattr(cli_chat.sys, "stdout", captured)
         cli_chat.set_interactive(True)
         try:
-            cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=out.append, user_name="Danill")
+            cli_chat.run_repl(
+                core, input_fn=lambda _: next(lines), output_fn=out.append, user_name="Danill", base_window=0.0,
+            )
         finally:
             cli_chat.set_interactive(False)
 
@@ -665,7 +670,7 @@ def test_slash_command_output_has_no_speaker_prefix(make_core):
 
     cli_chat.run_repl(
         core, input_fn=lambda _: next(lines), output_fn=out.append,
-        assistant_name="Aurora", user_name="Danill",
+        assistant_name="Aurora", user_name="Danill", base_window=0.0,
     )
 
     assert len(out) == 1 and out[0].startswith("window_tokens:")
@@ -697,7 +702,7 @@ def test_stats_output_fields(make_core):
     assert core.stats() == expected
     lines = iter(["/stats", "/quit"])
     output = []
-    cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append)
+    cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append, base_window=0.0)
     assert len(output) == 1
     for field, value in expected.items():
         assert f"{field}: {value}" in output[0]
@@ -714,7 +719,7 @@ def test_repl_handles_empty_ctrl_c_eof(make_core):
         except StopIteration as exc:
             raise EOFError from exc
 
-    cli_chat.run_repl(core, input_fn=read_then_eof, output_fn=output.append)
+    cli_chat.run_repl(core, input_fn=read_then_eof, output_fn=output.append, base_window=0.0)
     assert "TA：ok" in output and "TA：fine" in output
     before = _read_jsonl(core.raw_log)
     assert [m["text"] for m in before] == ["  一句完整对话  ", "ok|||fine"]
@@ -722,7 +727,7 @@ def test_repl_handles_empty_ctrl_c_eof(make_core):
     def interrupt(_):
         raise KeyboardInterrupt
 
-    cli_chat.run_repl(core, input_fn=interrupt, output_fn=output.append)
+    cli_chat.run_repl(core, input_fn=interrupt, output_fn=output.append, base_window=0.0)
     assert _read_jsonl(core.raw_log) == before
     assert core.client.calls == 1
 
@@ -744,58 +749,43 @@ class _BlockingFirstChat(FakeClient):
         return reply
 
 
-def _sync_repl_enqueue(monkeypatch, ready=None):
-    # Make the worker state at the next prompt check independent of scheduling.
-    queue_type = cli_chat.queue.Queue
-    idle_again = threading.Event()
-
-    class SynchronizedQueue(queue_type):
-        _has_dequeued = False
-
-        def get(self):
-            if self._has_dequeued:
-                idle_again.set()
-            text = super().get()
-            self._has_dequeued = True
-            return text
-
-        def put(self, text):
-            super().put(text)
-            if text is not None:
-                event = idle_again if ready is None else ready
-                assert event.wait(timeout=5), "worker did not reach the expected state"
-
-    monkeypatch.setattr(cli_chat, "queue", SimpleNamespace(Queue=SynchronizedQueue))
-
-
-def test_empty_input_does_not_reprint_prompt(make_core, monkeypatch):
+def test_empty_input_does_not_reprint_prompt(make_core):
     core = make_core()
-    _sync_repl_enqueue(monkeypatch)
+    client = core.client = _BlockingFirstChat(("回复",))
     prompts = []
-    seq = iter(["", "", "hi", "/exit"])
+    seq = iter(["", "", "hi", "/stats", "/exit"])
 
     def fake_input(prompt):
         prompts.append(prompt)
-        return next(seq)
+        text = next(seq)
+        if text == "/stats":
+            try:
+                assert client.started.wait(timeout=5), "chat did not start"
+            finally:
+                client.release.set()
+        return text
 
-    cli_chat.run_repl(core, input_fn=fake_input, output_fn=lambda _: None)
-    assert prompts == ["你：", "", "", "你："]
+    # /stats drains the turn so the final read observes an idle worker.
+    cli_chat.run_repl(core, input_fn=fake_input, output_fn=lambda _: None, base_window=0.0)
+    assert prompts == ["你：", "", "", "", "你："]
 
 
-def test_prompt_suppressed_while_worker_is_busy(make_core, monkeypatch):
+def test_prompt_suppressed_while_worker_is_busy(make_core):
     core = make_core()
     client = core.client = _BlockingFirstChat(("回复",))
-    _sync_repl_enqueue(monkeypatch, client.started)
     prompts = []
     seq = iter(["第一条", "/exit"])
 
     def fake_input(prompt):
         prompts.append(prompt)
         if len(prompts) == 2:
-            client.release.set()
+            try:
+                assert client.started.wait(timeout=5), "chat did not start"
+            finally:
+                client.release.set()
         return next(seq)
 
-    cli_chat.run_repl(core, input_fn=fake_input, output_fn=lambda _: None)
+    cli_chat.run_repl(core, input_fn=fake_input, output_fn=lambda _: None, base_window=0.0)
     assert prompts == ["你：", ""]
     assert client.calls == 1
 
@@ -803,7 +793,6 @@ def test_prompt_suppressed_while_worker_is_busy(make_core, monkeypatch):
 def test_no_prompt_redraw_when_prompt_is_suppressed(make_core, monkeypatch):
     core = make_core()
     client = core.client = _BlockingFirstChat(("回复",))
-    _sync_repl_enqueue(monkeypatch, client.started)
     captured = io.StringIO()
     prompts = []
     messages = []
@@ -813,7 +802,10 @@ def test_no_prompt_redraw_when_prompt_is_suppressed(make_core, monkeypatch):
     def fake_input(prompt):
         prompts.append(prompt)
         if len(prompts) == 2:
-            client.release.set()
+            try:
+                assert client.started.wait(timeout=5), "chat did not start"
+            finally:
+                client.release.set()
             assert emitted.wait(timeout=5), "worker did not emit while input was pending"
         return next(seq)
 
@@ -826,7 +818,7 @@ def test_no_prompt_redraw_when_prompt_is_suppressed(make_core, monkeypatch):
         patch.setattr(cli_chat.sys, "stdout", captured)
         cli_chat.set_interactive(True)
         try:
-            cli_chat.run_repl(core, input_fn=fake_input, output_fn=output)
+            cli_chat.run_repl(core, input_fn=fake_input, output_fn=output, base_window=0.0)
         finally:
             cli_chat.set_interactive(False)
 
@@ -835,32 +827,33 @@ def test_no_prompt_redraw_when_prompt_is_suppressed(make_core, monkeypatch):
     assert captured.getvalue() == ""  # No prompt text or terminal redraw sequence.
 
 
-def test_appended_messages_are_processed_in_order(make_core):
-    core = make_core()
-    client = core.client = _BlockingFirstChat(("回复一", "回复二", "回复三"))
+def test_sequential_submissions_keep_one_turn_each(make_core):
+    replies = ["回复1", "回复2", "回复3"]
+    core = make_core(replies=replies)
     messages = ["第一条", "第二条", "第三条"]
-    received = []
+    inputs = iter([*messages, "/exit"])
+    replied = threading.Event()
     output = []
+    sent = False
 
     def read(_):
-        if len(received) == 1:
-            assert client.started.wait(timeout=5), "first chat did not start"
-        if len(received) == len(messages):
-            try:
-                assert client.calls == 1
-            finally:
-                client.release.set()
-            raise StopIteration
-        text = messages[len(received)]
-        received.append(text)
-        return text
+        nonlocal sent
+        if sent:
+            assert replied.wait(timeout=5), "previous reply was not emitted"
+            replied.clear()
+        sent = True
+        return next(inputs)
 
-    cli_chat.run_repl(core, input_fn=read, output_fn=output.append)
+    def emit(message):
+        output.append(message)
+        if message.startswith("TA：回复"):
+            replied.set()
 
-    assert received == ["第一条", "第二条", "第三条"]
-    assert [user_text.rsplit("\n", 1)[-1] for _, _, user_text in client.call_log] == messages
-    for reply in ("回复一", "回复二", "回复三"):
-        assert f"TA：{reply}" in output
+    cli_chat.run_repl(core, input_fn=read, output_fn=emit, base_window=0.0)
+
+    assert core.client.calls == 3
+    assert [user_text.rsplit("\n", 1)[-1] for _, _, user_text in core.client.call_log] == messages
+    assert [line for line in output if line.startswith("TA：")] == [f"TA：{reply}" for reply in replies]
     log = core.raw_log.read_all()
     assert [m.role for m in log] == ["user", "assistant"] * 3
     assert [m.msg_id for m in log] == [1, 2, 3, 4, 5, 6]
@@ -882,7 +875,7 @@ def test_exit_waits_for_in_flight_turn(make_core):
         return text
 
     def run():
-        cli_chat.run_repl(core, input_fn=read, output_fn=output.append)
+        cli_chat.run_repl(core, input_fn=read, output_fn=output.append, base_window=0.0)
         returned.set()
 
     repl = threading.Thread(target=run, daemon=True)
@@ -905,8 +898,20 @@ def test_worker_survives_single_turn_error(make_core):
     core = make_core(replies=("ok",))  # The second chat raises LLMError when FakeClient runs out of replies.
     lines = iter(["a", "b", "/exit"])
     output = []
+    replied = threading.Event()
 
-    cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append)
+    def read(_):
+        text = next(lines)
+        if text == "b":
+            assert replied.wait(timeout=5), "first reply was not emitted"
+        return text
+
+    def emit(message):
+        output.append(message)
+        if message == "TA：ok":
+            replied.set()
+
+    cli_chat.run_repl(core, input_fn=read, output_fn=emit, base_window=0.0)
 
     assert core.client.calls == 2
     assert "TA：ok" in output
