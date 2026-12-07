@@ -212,7 +212,7 @@
 - [x] S5 `handle_turn` 与终端外壳
 - [x] S2.5 主对话协议可切（D15/D16，S5 后插入）
 - [x] S5.5 `/history` 历史浏览命令（S5 后插入）
-- [ ] S5.18 消息合并（动态防抖 + 乐观执行/抢占）—— **已推迟**，设计见 §6
+- [x] S5.18 消息合并（动态防抖 + 乐观执行/抢占）—— **已完成**（S5.18a `7d197c6` + S5.18b `a39517a`），设计见 §6
 - [ ] S6 端到端实测（integration，非 L3）
 
 ---
@@ -232,9 +232,14 @@
 | S5 | 任务单 5 处口径澄清 | ① `\|\|\|` 拆条：3+ 连续 `\|` 视为一个分隔符（`re.split(r"\|{3,}")`），否则 `"a\|\|\|\|\|b"` 会得到 `["a","\|\|b"]`；② `build_core` 增加 `embedder=` 注入点，装配测试不加载 FastEmbed（`Retriever.__init__` 会立即编码锚点）；③ 换页挂载测试需预置 2 轮完整对话才有 `assistant→user` 断点；④ `/prompt` 的「只读」= 不写 `raw_logs.jsonl`，检索命中刷新 `access_count` 是 S2 既定副作用；⑤ REPL 测试 `input_fn=lambda _: next(lines)`，`StopIteration` 与 `EOFError` 同处理 |
 | S5.5 | 用户增量需求 | 新增 `/history [n]`：从 `raw_logs.jsonl` 读最近 n 条（默认 20，上限 500）并以本地时间打印，**零 LLM、只读、不写文件**。解决终端窗口关闭后滚屏丢失、翻不到历史的问题 |
 | S5.6～S5.17 | 用户实测反馈的 6 个修复 | ① S5.6 静默 httpx 日志；② **S5.12 修 S5.11 的失效修复**——openai SDK 是首次 `chat()` 才延迟 import，`httpx2` logger 在配置日志时尚未创建，遍历 `loggerDict` 无效，改为在 handler 上挂 `logging.Filter`（按 `record.name` 前缀丢弃）；③ S5.11/S5.16 输出前清行 + 重画提示符，消除输出与输入行互相覆盖；④ S5.13 空回车与 worker 忙碌时不再刷 `你：`；⑤ S5.9/S5.10 启动回放改为无感问答流（无横幅/编号/时间戳），名字从 `SOUL.md` 的 `<name>` 读；⑥ S5.14/S5.15 实时输出加说话人名字 + 用户名从 `USER.md` 的 `<name>` 读；⑦ S5.17 按**物理行**加前缀（修气泡内换行导致续行没名字） |
-| **S5.18** | **推迟（用户决定）** | 消息合并功能（动态防抖 + 乐观执行/抢占）**未施工**。4 次 L3 停手均为**任务单规格冲突**（L3 判断全部正确）：① 即时落盘 vs 旧测试的交错日志断言；② `on_user_message` 回调线程归属；③ 零窗口语义（合批/抢占是否仍生效）；④ `google-genai` 迭代器 `close()` 不关底层流。**已验证事实**：openai（httpx2）的 `stream.close()` **确实**关闭底层响应流（MockTransport 实测 `closed=True`）；`google-genai 3.7.0` 的 `generate_content_stream()` 迭代器 `close()` **不**关闭底层响应流（`HttpOptions.httpx_client` 可注入，可做 recording transport 包装实现真中断）。用户决定：**不做真打断**，合并功能换窗口做。完整设计见 §6 |
+| **S5.18** | **已完成（S5.18a + S5.18b）** | **上一轮（推迟期）4 次 L3 停手史实**：均为**任务单规格冲突**（L3 判断全部正确）：① 即时落盘 vs 旧测试的交错日志断言；② `on_user_message` 回调线程归属；③ 零窗口语义（合批/抢占是否仍生效）；④ `google-genai` 迭代器 `close()` 不关底层流。**已验证事实**：openai（httpx2）的 `stream.close()` **确实**关闭底层响应流（MockTransport 实测 `closed=True`）；`google-genai 3.7.0` 的 `generate_content_stream()` 迭代器 `close()` **不**关闭底层响应流（`HttpOptions.httpx_client` 可注入，可做 recording transport 包装实现真中断）。用户决定：**不做真打断**，合并功能换窗口做。**本轮施工（`L1-20261207-223200-S5.18`）已完成**：S5.18a `7d197c6`（四阶段核心方法 + `retrieval.mark_accessed` 开关，零行为变更）→ S5.18b `a39517a`（`app/session.py` `TurnCoordinator` 动态防抖 + 单 worker 批处理 + 提交前抢占 + 独立日志锁；`app/cli_chat.py` 改走协调层；`tests/test_session.py` 新增 16 项离线测试；`tests/test_core.py` 队列辅助换事件同步 + 新增顺序提交每条独立成轮回归）。**本轮 3 次停手与 L2 裁决要点**：① `barrier` 超时 vs 完成保证 → 成立，裁决 `barrier()` 与 `close()` 一致用**无限等待**；② 零窗口 legacy 下 `ContextBuilder` history 含后续已落盘消息 → 成立，但 PLAN §6.3 要求「ContextBuilder 行为不变」且 `core.py`/`context_builder.py` 不在白名单，本轮**不处理**（见下方已知限制 1）；③ 四阶段下 `/prompt` 不更新 `_last_prompt` → 属 S5.18a 遗留，`core.py` 不在白名单，记入已知限制 2。**第 3 轮停手（`msg_id` 竞态）**：`RawLog.append` 为「读 max → 写 max+1」无同步，前端 `ingest_user` 与 worker `commit` 并发会产生重复 `msg_id`；L2 裁决**不改 `rawlog.py`（S1 契约）**，改在 `TurnCoordinator` 内新增**独立**日志锁 `_log_lock` 包住 `ingest_user`/`commit`，与状态锁 `_lock` **绝不嵌套**（不违反「持状态锁不得调 `core.*`」），`_log_lock` 内不调任何 `on_*` 回调。最终验收：**241 passed / 0 failed，`py_compile` 退出码 0（连续多轮）**；`handle_turn` / `app/llm.py` / `chat()` 签名一字未改，未新增 `/reset` `/stop` |
 
 （以下由 L2 追加）
+
+**S5.18 已知限制（本轮按裁决不处理，留待后续 Stage / v0.2）**：
+
+1. **零窗口 legacy 模式下 `ContextBuilder` 仍读整个活跃日志**，因此排队的后续消息会提前进入 history。真实运行 `base_window=2.0` 不受影响（合批后一次性 `prepare`）；本轮按 PLAN §6.3「ContextBuilder 行为不变」不处理，需改 `core.py` / `context_builder.py` 时由 L1 另开 Stage。
+2. **四阶段下 `commit()` 不更新 `_last_prompt`**，`/prompt` 预览会退回空输入（`handle_turn` 旧路径仍正常）。属 S5.18a 遗留，`core.py` 本阶段不在白名单，未修。
 
 ---
 
