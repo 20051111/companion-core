@@ -181,6 +181,7 @@ def format_replay(messages: list[RawMessage], assistant_name: str, user_name: st
 
 PROMPT = "你："
 _CLEAR_LINE = "\r\033[2K"
+_UP_CLEAR_LINE = "\033[1A\r\033[2K"
 
 
 def emit_with_prompt(
@@ -199,6 +200,20 @@ def emit_with_prompt(
     if interactive and awaiting_input:
         sys.stdout.write(prompt)
         sys.stdout.flush()
+
+
+def echo_user_line(
+    output_fn: Callable[[str], None],
+    text: str,
+    *,
+    user_name: str,
+    interactive: bool,
+) -> None:
+    """Replace the terminal's raw echo of a typed line with a named line."""
+    if interactive:
+        sys.stdout.write(_UP_CLEAR_LINE)
+        sys.stdout.flush()
+    output_fn(f"{user_name}：{text}")
 
 
 def set_interactive(flag: bool) -> None:
@@ -303,7 +318,10 @@ def run_repl(
                     stopping = parts[0] in {"/exit", "/quit"}
                     if not stopping:
                         if not show_prompt and not parts[0].startswith("/"):
-                            emit(f"{user_name}：{text}")
+                            with output_lock:
+                                echo_user_line(
+                                    output_fn, text, user_name=user_name, interactive=_interactive
+                                )
                         pending.put(text)
             except (EOFError, StopIteration, KeyboardInterrupt):
                 stopping = True
