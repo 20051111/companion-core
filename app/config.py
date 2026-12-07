@@ -1,0 +1,228 @@
+"""Load config.yaml into nested frozen dataclasses.
+
+Relative paths resolve against the repository root. Missing fields, invalid types,
+and out-of-range values raise ConfigError; no defaults or environment fallbacks
+are applied.
+"""
+
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, fields, is_dataclass
+from pathlib import Path
+
+import yaml
+
+
+class ConfigError(Exception):
+    """An invalid configuration, identified by its dotted field path."""
+
+
+@dataclass(frozen=True, slots=True)
+class PathsCfg:
+    memory_dir: str
+    db_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class ApiKeysCfg:
+    gemini: str
+    glm: str
+    minimax: str
+
+
+@dataclass(frozen=True, slots=True)
+class EndpointsCfg:
+    gemini: str
+    glm: str
+    minimax: str
+
+
+@dataclass(frozen=True, slots=True)
+class ModelsCfg:
+    main_chat: str
+    fast_worker_a: str
+    fast_worker_b: str
+    embedding: str
+
+
+@dataclass(frozen=True, slots=True)
+class WindowCfg:
+    hard_limit_tokens: int
+    evict_target_tokens: int
+    token_estimator: str
+    tiktoken_encoding: str
+
+
+@dataclass(frozen=True, slots=True)
+class AnchorPhrases:
+    recall: tuple[str, ...]
+    decision: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RetrievalCfg:
+    noise_gate_max_len: int
+    sim_threshold: float
+    top_k_recent: int
+    top_k_far: int
+    anchor_threshold: float
+    recall_anchor_sim_threshold: float
+    recall_anchor_top_k: int
+    recency_half_life_days: int
+    access_count_boost: float
+    weight_sim: float
+    weight_recency: float
+    weight_importance: float
+    anchor_phrases: AnchorPhrases
+
+
+@dataclass(frozen=True, slots=True)
+class PagerCfg:
+    boundary_buffer_turns: int
+    boundary_gap_cap_seconds: int
+    dedup_threshold: float
+    purify_max_retries: int
+    categories: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class LoggingCfg:
+    level: str
+    format: str
+    file: str
+
+
+@dataclass(frozen=True, slots=True)
+class Config:
+    paths: PathsCfg
+    api_keys: ApiKeysCfg
+    endpoints: EndpointsCfg
+    models: ModelsCfg
+    window: WindowCfg
+    retrieval: RetrievalCfg
+    pager: PagerCfg
+    logging: LoggingCfg
+    timezone: str
+
+
+def find_repo_root(start: Path | None = None) -> Path:
+    """Find the nearest ancestor containing both project marker files."""
+    try:
+        directory = Path(__file__).resolve().parent.parent if start is None else start.resolve()
+        for candidate in (directory, *directory.parents):
+            if (candidate / "ARCHITECTURE.md").is_file() and (candidate / "PLAN.md").is_file():
+                return candidate
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ConfigError(f"repo_root: {exc}") from exc
+    raise ConfigError(f"repo_root: no directory with ARCHITECTURE.md and PLAN.md above {directory}")
+
+
+def _field_path(prefix: str, name: str) -> str:
+    return f"{prefix}.{name}" if prefix else name
+
+
+def _walk_fields(schema: type, prefix: str = "") -> Iterator[tuple[str, type]]:
+    for field in fields(schema):
+        path = _field_path(prefix, field.name)
+        if is_dataclass(field.type):
+            yield from _walk_fields(field.type, path)
+        else:
+            yield path, field.type
+
+
+def iter_leaf_fields() -> Iterator[tuple[str, type]]:
+    """Yield each leaf's dotted path and annotation in declaration order."""
+    yield from _walk_fields(Config)
+
+
+def _read_group(schema: type, raw: object, prefix: str, root: Path):
+    if not isinstance(raw, Mapping):
+        raise ConfigError(f"{prefix or '<root>'}: expected a mapping")
+    schema_fields = fields(schema)
+    expected = {field.name for field in schema_fields}
+    for key in raw:
+        if key not in expected:
+            raise ConfigError(f"{_field_path(prefix, str(key))}: unknown field")
+    values = {}
+    for field in schema_fields:
+        path = _field_path(prefix, field.name)
+        if field.name not in raw:
+            raise ConfigError(f"{path}: required field missing")
+        value = raw[field.name]
+        if is_dataclass(field.type):
+            values[field.name] = _read_group(field.type, value, path, root)
+        else:
+            values[field.name] = _read_leaf(field.type, value, path, root)
+    return schema(**values)
+
+
+def _read_leaf(kind: type, value: object, path: str, root: Path):
+    if kind is str:
+        if not isinstance(value, str):
+            raise ConfigError(f"{path}: expected a string")
+        if path in {"models.embedding", "window.token_estimator", "window.tiktoken_encoding", "timezone"}:
+            if not value.strip():
+                raise ConfigError(f"{path}: expected a non-empty string")
+        if path == "logging.level":
+            value = value.upper()
+            if value not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+                raise ConfigError(f"{path}: expected DEBUG, INFO, WARNING, ERROR, or CRITICAL")
+        if path.startswith("paths.") or (path == "logging.file" and value):
+            try:
+                candidate = Path(value)
+                if not candidate.is_absolute():
+                    return str((root / candidate).resolve())
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise ConfigError(f"{path}: {exc}") from exc
+        return value
+
+    if kind is int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigError(f"{path}: expected an integer")
+        minimum = 1 if path.startswith("window.") or path == "retrieval.recency_half_life_days" else 0
+        if value < minimum:
+            raise ConfigError(f"{path}: must be at least {minimum}")
+        return value
+
+    if kind is float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ConfigError(f"{path}: expected a number")
+        if not 0.0 <= value <= 1.0:
+            raise ConfigError(f"{path}: must be in [0, 1]")
+        return float(value)
+
+    if kind == tuple[str, ...]:
+        if not isinstance(value, list) or not value:
+            raise ConfigError(f"{path}: expected a non-empty list")
+        for index, item in enumerate(value):
+            if not isinstance(item, str) or not item.strip():
+                raise ConfigError(f"{path}[{index}]: expected a non-empty string")
+        return tuple(value)
+
+    raise TypeError(f"{path}: unsupported schema type {kind}")
+
+
+def load_config(path: str | Path, *, repo_root: str | Path | None = None) -> Config:
+    """Read, normalize, and validate a YAML configuration without touching its targets."""
+    if repo_root is None:
+        root = find_repo_root()
+    else:
+        try:
+            root = Path(repo_root).resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ConfigError(f"repo_root: {exc}") from exc
+
+    try:
+        source = (root / path).resolve()
+        raw = yaml.safe_load(source.read_text(encoding="utf-8"))
+    except (OSError, RuntimeError, ValueError, yaml.YAMLError) as exc:
+        raise ConfigError(f"<root>: cannot load {path}: {exc}") from exc
+
+    cfg = _read_group(Config, raw, "", root)
+    if cfg.window.evict_target_tokens >= cfg.window.hard_limit_tokens:
+        raise ConfigError("window.evict_target_tokens: must be less than window.hard_limit_tokens")
+    retrieval = cfg.retrieval
+    if abs(retrieval.weight_sim + retrieval.weight_recency + retrieval.weight_importance - 1.0) > 1e-9:
+        raise ConfigError(
+            "retrieval.weight_sim, retrieval.weight_recency, retrieval.weight_importance: must sum to 1"
+        )
+    return cfg

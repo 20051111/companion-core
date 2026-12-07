@@ -1,0 +1,1 @@
+"""Companion-Core application package."""
