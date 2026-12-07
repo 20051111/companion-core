@@ -14,6 +14,9 @@ httpx>=0.27.0
 PyYAML>=6.0
 numpy>=1.26
 
+# 时区数据（D11：stdlib zoneinfo 在 Windows 上需此包才能解析 IANA 名，如 Asia/Shanghai）
+tzdata>=2024.1
+
 # 本地 Embedding：BAAI/bge-m3（CPU）
 fastembed>=0.4.0
 
