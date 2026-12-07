@@ -167,15 +167,23 @@ def read_user_name(memory_dir: str | Path) -> str:
     return match.group(1).strip() or "你"
 
 
+def with_speaker(name: str, text: str) -> list[str]:
+    """Prefix every physical line of text with the speaker name; drop blank lines."""
+    lines = []
+    for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if not raw.strip():
+            continue
+        lines.append(f"{name}：{raw}")
+    return lines
+
+
 def format_replay(messages: list[RawMessage], assistant_name: str, user_name: str = "你") -> list[str]:
     """Render past messages like a live session, without ids, timestamps or banners."""
     lines: list[str] = []
     for message in messages:
-        if message.role == "user":
-            lines.append(f"{user_name}：{message.text}")
-            continue
-        for bubble in split_bubbles(message.text):
-            lines.append(f"{assistant_name}：{bubble}")
+        speaker = user_name if message.role == "user" else assistant_name
+        for bubble in ([message.text] if message.role == "user" else split_bubbles(message.text)):
+            lines.extend(with_speaker(speaker, bubble))
     return lines
 
 
@@ -213,7 +221,8 @@ def echo_user_line(
     if interactive:
         sys.stdout.write(_UP_CLEAR_LINE)
         sys.stdout.flush()
-    output_fn(f"{user_name}：{text}")
+    for line in with_speaker(user_name, text):
+        output_fn(line)
 
 
 def set_interactive(flag: bool) -> None:
@@ -263,7 +272,8 @@ def run_repl(
                 stripped = text.strip()
                 if not stripped.startswith("/"):
                     for bubble in core.handle_turn(text):
-                        emit(f"{assistant_name}：{bubble}")
+                        for line in with_speaker(assistant_name, bubble):
+                            emit(line)
                     continue
 
                 command, *arguments = stripped.split(maxsplit=1)

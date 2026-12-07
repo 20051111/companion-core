@@ -407,6 +407,23 @@ def test_replay_defaults_off_and_empty_history_silent(make_core):
     assert output2 == []
 
 
+def test_with_speaker_prefixes_every_physical_line():
+    assert cli_chat.with_speaker("Aurora", "第一行\n第二行") == ["Aurora：第一行", "Aurora：第二行"]
+    assert cli_chat.with_speaker("Aurora", "第一行\n\n第二行") == ["Aurora：第一行", "Aurora：第二行"]
+    assert cli_chat.with_speaker("Aurora", "a\r\nb") == ["Aurora：a", "Aurora：b"]
+    assert cli_chat.with_speaker("Aurora", "") == []
+    assert cli_chat.with_speaker("Aurora", "  \n  ") == []
+    assert cli_chat.with_speaker("A", "  缩进  ") == ["A：  缩进  "]
+
+
+def test_replay_prefixes_continuation_lines(make_core):
+    core = make_core()
+    core.raw_log.append("assistant", "第一句\n第二句")
+    lines = cli_chat.format_replay(core.raw_log.read_all(), "Aurora", "Danill")
+    assert all(line.startswith(("Aurora：", "Danill：")) for line in lines)
+    assert "第二句" not in lines
+
+
 def test_format_replay_is_bannerless_and_named():
     first_text = "  原样保留\n" + "字" * 320 + "  "
     messages = [
@@ -419,7 +436,8 @@ def test_format_replay_is_bannerless_and_named():
     assert isinstance(lines, list) and all(isinstance(line, str) for line in lines)
     assert all(not re.search(r"#\d+|\d{4}-\d{2}-\d{2}|——", line) for line in lines)
     assert lines == [
-        f"Danill：{first_text}", "Aurora：第一条", "Aurora：第二条",
+        "Danill：  原样保留", f"Danill：{'字' * 320}  ",
+        "Aurora：第一条", "Aurora：第二条",
         "Danill：下一句", "Aurora：第三条", "Aurora：第四条",
     ]
     assert cli_chat.format_replay([], "Aurora") == []
@@ -472,6 +490,20 @@ def test_replay_output_has_no_timestamps_or_banners(make_core):
     assert any(line.startswith("Aurora：") for line in out)
     assert core.client.calls == core.purify_client.calls == 0
     assert core.raw_log.path.read_bytes() == before
+
+
+def test_live_multiline_bubble_keeps_name_on_every_line(make_core):
+    core = make_core(replies=("上半句\n下半句",))
+    lines = iter(["hi", "/exit"])
+    out = []
+
+    cli_chat.run_repl(
+        core, input_fn=lambda _: next(lines), output_fn=out.append,
+        assistant_name="Aurora", user_name="Danill",
+    )
+
+    assert "Aurora：上半句" in out and "Aurora：下半句" in out
+    assert "下半句" not in out
 
 
 def test_live_assistant_bubbles_carry_name(make_core):
