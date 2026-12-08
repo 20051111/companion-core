@@ -24,7 +24,8 @@ class CoreError(Exception):
 
 
 def split_bubbles(text: str) -> list[str]:
-    return [bubble for part in re.split(r"\|{3,}", text) if (bubble := part.strip())]
+    normalized = re.sub(r"\n{2,}", "|||", text)
+    return [bubble for part in re.split(r"\|{3,}", normalized) if (bubble := part.strip())]
 
 
 class CompanionCore:

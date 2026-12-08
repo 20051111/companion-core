@@ -182,6 +182,13 @@ def test_split_bubbles_rules():
     cases = {
         "a|||||b": ["a", "b"], "a|||b|||c": ["a", "b", "c"], "hello": ["hello"],
         "": [], "|||": [], "  x ||| y  ": ["x", "y"], "|||  ||| x | y || z |||": ["x | y || z"],
+        "第一段\n|||第二段": ["第一段", "第二段"],
+        "第一段\n\n第二段": ["第一段", "第二段"],
+        "第一段\n\n\n第二段": ["第一段", "第二段"],
+        "标题\n- 项目一\n- 项目二": ["标题\n- 项目一\n- 项目二"],
+        "a\n \n\t\n\nb": ["a", "b"],
+        "a\n\n|||\n\nb": ["a", "b"],
+        "a\nb\n\nc": ["a\nb", "c"],
     }
     for text, expected in cases.items():
         assert split_bubbles(text) == expected
