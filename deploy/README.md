@@ -1,80 +1,121 @@
 # Companion-Core Windows 服务器部署（S5.26）
 
-> 适用：S5.25（QQ 网关）在本机联调通过之后。服务器只做「拉代码 + 放配置 + 装依赖 + 注册计划任务」，所有脚本已随仓库准备好。
-> 全部脚本均为 PowerShell 5.1 兼容（Windows Server 2019/2022 自带），**不需要 NSSM / Docker**。
+> 前提：本机 S5.25 联调已通过。服务器只做「拷文件 + 拉代码 + 放配置 + 注册计划任务」。
+> 全部脚本 PowerShell 5.1 兼容（Windows Server 2019/2022 自带），**不需要 NSSM / Docker**。
 
 ## 0. 前置条件
 
 | 项 | 要求 |
 | :--- | :--- |
 | 操作系统 | Windows 10/11 或 Windows Server 2019+（x64） |
-| Python | 3.12（与本地 `.venv` 一致；用 `uv` 建虚拟环境） |
+| Python | 3.12（用 `uv` 建虚拟环境，与本地一致） |
 | Git | 任意近期版本 |
-| 协议端 | **LLBot（LuckyLillia）Desktop**，与本机联调时同一版本（v9.0.12） |
-| QQ 账号 | **小号**登录 LLBot（LLBot 官方提醒：Bot 号与常用号勿同 IP/设备）；**大号**为管理员 |
-| 端口 | `3001`（OneBot 正向 WS，仅 `127.0.0.1`）、`3080`（LLBot WebUI，仅本机） |
+| LLBot | **从本机整目录拷贝**（`llbot/`，含内置 Node 26 + 已装插件 + Auth Token + 登录态） |
+| 端口 | `3001`（OneBot 正向 WS，仅 `127.0.0.1`）、`3080`（LLBot WebUI，仅本机）——都不对外 |
 
-## 1. 部署清单（按顺序执行）
+## 1. 从本机打包（在本地电脑执行）
 
 ```powershell
-# 1) 拉代码（在仓库目录）
-git pull
+# 在仓库根目录
+git archive -o companion-code.zip HEAD            # 主仓库代码（不含被 .gitignore 的东西）
+Compress-Archive -Path llbot -DestinationPath llbot.zip   # LLBot 协议端（~140 MB，含登录态）
+# 另外手动带上：config.yaml、memory\（SOUL.md / USER.md / raw_logs.jsonl / archive\）、data\episodic.db
+```
 
-# 2) 放配置：复制 config.example.yaml 为 config.yaml，填入：
-#    - api_keys.* / endpoints.* / models.*（与本地一致）
-#    - window.hard_limit_tokens: 35000 / evict_target_tokens: 15000（生产值）
-#    - qq.enabled: true
-#    - qq.admin_user_ids: [<大号 QQ>]
-#    - qq.onebot_access_token: "<与 LLBot 侧一致的 token>"
-#    - logging.file: "data/qq_bot.log"（可选，服务器无终端时建议开）
-copy config.example.yaml config.yaml
-notepad config.yaml
+**为什么整目录拷 `llbot/`**：登录态（`bin\llbot\data\plugin-data\…\qq-session-*.json`）和机器 GUID（`machine_guid.bin`）绑定，Auth Token（`auth_token.txt`）也在里面。整目录拷过去**可能**免扫码；若 QQ 因 IP 变化要求重新验证，按 §4 扫码。
 
-# 3) 装 Python 依赖（本机 .venv 由 uv 创建，内部无 pip；uv 路径按服务器实际位置调整）
+## 2. 服务器上执行（按顺序）
+
+```powershell
+# 1) 解压到目标目录，例如 C:\Companion\
+#    C:\Companion\            ← 代码（companion-code.zip）
+#    C:\Companion\llbot\      ← 协议端（llbot.zip 解出来的 llbot 目录）
+#    C:\Companion\config.yaml
+#    C:\Companion\memory\     ← 从本机拷
+#    C:\Companion\data\      ← 从本机拷（含 episodic.db）
+cd C:\Companion
+
+# 2) 装依赖（uv 路径按服务器实际位置调整）
 uv venv .venv --python 3.12
 uv pip install -r requirements.txt --python .venv\Scripts\python.exe
 
-# 4) 装 LLBot Desktop：解压 LuckyLillia-Desktop-win-x64.zip → 启动 → 小号扫码登录
-#    WebUI http://127.0.0.1:3080 → 插件市场装「OneBot 11」→ 新建正向 WS 服务端：
-#      host 127.0.0.1 / port 3001 / token <同 config.yaml> / messageFormat array / reportSelfMessage false
+# 3) 检查 config.yaml（和本机一致即可；若本机还没改回生产值，改这两项）
+#    window.hard_limit_tokens: 35000 / evict_target_tokens: 15000
+#    qq.enabled: true / admin_user_ids: [<大号 QQ>]
+#    logging.file: "data/qq_bot.log"   ← 服务器无终端，建议开
 
-# 5) 初始化 memory/ 独立 Git + 注册每小时自动提交
+# 4) 先手动跑一次确认 LLBot 能登录（看 bin\llbot\data\logs\ 或屏幕输出 UIN）
+cd llbot\bin\llbot
+node.exe --enable-source-maps --disable-warning=ExperimentalWarning llbot-core.js --instance default
+#    看到 "UIN: 3559448155" 和 "OneBot V11 WebSocket server started 127.0.0.1:3001" 即 OK，Ctrl-C 停掉
+cd ..\..
+
+# 5) 若上一步没自动登录（IP 变了 QQ 要求验证）→ 扫码，见 §4
+
+# 6) 初始化 memory/ 独立 Git + 每小时自动提交
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy\windows\memory_backup.ps1 -Init
 
-# 6) 注册并启动 QQ 网关计划任务
+# 7) 注册并启动计划任务（QQ 网关 + LLBot 两个任务，见 §3）
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy\windows\install.ps1
 
-# 7) 验收：用大号给小号发 /stats → 应回三项；再发一句话 → 正常回复
-schtasks /Query /TN CompanionQQBot /V /FO LIST | findstr /I "状态 Status"
+# 8) 验收：大号给小号发 /stats → 应回三项
 ```
 
-## 2. 脚本说明
+## 3. 计划任务说明
 
-| 脚本 | 作用 | 计划任务名 |
+| 脚本 | 任务名 | 内容 |
 | :--- | :--- | :--- |
-| `deploy/windows/install.ps1` | 注册 `CompanionQQBot`：开机自启 + 崩溃后 1 分钟重启 + 工作目录 = 仓库根，执行 `.venv\Scripts\python.exe app\qq_bot.py`，stdout/stderr 追加到 `data\qq_bot.out.log`；注册后立即启动 | `CompanionQQBot` |
-| `deploy/windows/memory_backup.ps1` | `-Init`：在 `memory/` 建**独立 Git 仓库**（`.git` 在 `memory/` 内，主仓库 `.gitignore` 已忽略整个目录），设仓库级 `user.name/email` 为 `CompanionBot`，首次提交；之后每次运行 `git add -A && git commit -m "auto <本地时间>"`，无改动则跳过。`-Init` 同时注册每小时任务 | `CompanionMemoryBackup` |
-| `deploy/windows/uninstall.ps1` | 反注册上述两个计划任务（不删数据、不删 `memory/.git`） | — |
+| `deploy/windows/install.ps1` | `CompanionQQBot` | `.venv\Scripts\python.exe app\qq_bot.py`，开机自启 + 崩溃 1 分钟重启，输出追加到 `data\qq_bot.out.log` |
+| `deploy/windows/install.ps1` | `CompanionLLBot` | `llbot\bin\llbot\node.exe llbot-core.js --instance default`（工作目录 `llbot\bin\llbot`，**必须**——数据目录跟 cwd），输出追加到 `llbot\logs\core.out`；同样开机自启 + 崩溃重启 |
+| `deploy/windows/memory_backup.ps1` | `CompanionMemoryBackup` | 每小时 `git add -A && git commit` `memory/`（独立仓库，主仓库 `.gitignore` 已忽略） |
+| `deploy/windows/uninstall.ps1` | — | 反注册上述三个任务（不删数据） |
 
-手动执行备份：`powershell -NoProfile -ExecutionPolicy Bypass -File deploy\windows\memory_backup.ps1`
-手动停止网关：`schtasks /End /TN CompanionQQBot`；查看日志：`Get-Content data\qq_bot.out.log -Tail 50 -Wait`
+手动：`schtasks /End /TN CompanionQQBot`、`schtasks /Run /TN CompanionLLBot`；看日志 `Get-Content data\qq_bot.out.log -Tail 50 -Wait`。
 
-## 3. 升级流程
+## 4. 需要重新扫码时（服务器无 GUI）
+
+LLBot 登录走 HTTP API，不需要桌面：
 
 ```powershell
-schtasks /End /TN CompanionQQBot      # 停网关
-git pull                              # 拉新代码
-uv pip install -r requirements.txt --python .venv\Scripts\python.exe   # 依赖有变时
-schtasks /Run /TN CompanionQQBot      # 起网关
+# 1) 确保 LLBot 在跑（计划任务或手动）
+# 2) WebUI 密码（明文，用它算哈希）
+$type  = Get-Content llbot\bin\llbot\data\webui_token.txt -Raw
+$hash  = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($type.Trim()))).Replace('-','').ToLower()
+# 3) 取二维码（180 秒有效）
+$qr = Invoke-RestMethod -Headers @{'X-Webui-Token'=$hash} 'http://127.0.0.1:3080/api/login-qrcode?refresh=1'
+[IO.File]::WriteAllBytes("$PWD\qrcode.png", [Convert]::FromBase64String($qr.data.pngBase64QrcodeData.Split(',')[1]))
+#    把 qrcode.png 下载到手机（或打印/远程桌面看），用小号 QQ 扫
+# 4) 轮询直到 online=true
+Invoke-RestMethod -Headers @{'X-Webui-Token'=$hash} 'http://127.0.0.1:3080/api/login-info'
+# 5) 成功后设自动登录（下次重启免扫）
+Invoke-RestMethod -Method Put -Headers @{'X-Webui-Token'=$hash} -ContentType 'application/json' `
+  -Body '{"config":{"autoLoginUin":"3559448155"}}' 'http://127.0.0.1:3080/api/plugins/<nt-protocol 插件 id>/config'
+#    插件 id 查法：Invoke-RestMethod -Headers @{'X-Webui-Token'=$hash} 'http://127.0.0.1:3080/api/plugins' | % data | ? packageName -like '*nt-protocol*' | % id
 ```
 
-`memory/` 独立仓库不受主仓库 `git pull` 影响；回滚主仓库代码不需要动 `memory/`。
+**坑（本机实测踩过）**：
+- `X-Webui-Token` 是 **sha256(明文密码)**，不是明文；错 3 次锁 1 小时
+- 登录路由前缀是 `/api/`（不是 `/api/ntqq/`）
+- LLBot 核心**必须**在 `llbot\bin\llbot\` 下启动，否则把当前目录当数据目录，Token/登录态全找不到
+- Auth Token（`auth_token.txt`）是 LLBot 纯协议登录的授权，从 `auth.luckylillia.com` 申请，和 QQ 号无关；服务器上用同一个文件即可
 
-## 4. 故障排查
+## 5. 升级
+
+```powershell
+schtasks /End /TN CompanionQQBot
+git pull
+uv pip install -r requirements.txt --python .venv\Scripts\python.exe   # 依赖有变时
+schtasks /Run /TN CompanionQQBot
+```
+
+`memory/` 独立仓库不受 `git pull` 影响；LLBot 不随主仓库升级（它自己有更新机制，`llbot\bin\llbot\` 下的 `更新日志.txt`）。
+
+## 6. 故障排查
 
 | 现象 | 看哪里 |
 | :--- | :--- |
-| 计划任务状态不是 Running | `data\qq_bot.out.log`（启动失败会打印 `启动失败：<原因>`） |
-| 网关起但 QQ 不回 | `data\qq_bot.log`（`logging.file`）找 `ws connect` / `reconnect` / `403`；403 = token 不一致 |
-| LLBot 掉线 | LLBot WebUI 重新扫码；网关会按 1→2→4…→60s 退避自动重连 |
-| 小号被风控 | LLBot 官方口径：解除限制后重新登录；勿与大号同 IP/设备 |
+| 计划任务不是 Running | `data\qq_bot.out.log`（启动失败会打印 `启动失败：<原因>`）；`llbot\logs\core.out` |
+| 网关起但 QQ 不回 | `data\qq_bot.log` 找 `onebot connected` / `retrying`；`403` = OneBot token 不一致（两边都空即可） |
+| LLBot 掉线 | §4 重新扫码；网关会按 1→2→4…→60s 自动重连 |
+| 小号被风控 | LLBot 官方口径：解除限制后重新登录；**勿与大号同 IP/设备** |
+| WebUI 403「Token 校验失败」 | 哈希算错或锁了，等 1 小时 |
