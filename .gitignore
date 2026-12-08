@@ -31,3 +31,6 @@ venv/
 .agent-foreman.log
 .stage*
 .tmp/
+
+# --- 施工隔离沙箱（项目 AGENTS.md §6：worktree 沙箱，严禁入库） ---
+.worktrees/
