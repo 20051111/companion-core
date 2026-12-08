@@ -128,11 +128,11 @@ def find_repo_root(start: Path | None = None) -> Path:
     try:
         directory = Path(__file__).resolve().parent.parent if start is None else start.resolve()
         for candidate in (directory, *directory.parents):
-            if (candidate / "ARCHITECTURE.md").is_file() and (candidate / "PLAN.md").is_file():
+            if (candidate / "ARCHITECTURE.md").is_file() and (candidate / "config.example.yaml").is_file():
                 return candidate
     except (OSError, RuntimeError, ValueError) as exc:
         raise ConfigError(f"repo_root: {exc}") from exc
-    raise ConfigError(f"repo_root: no directory with ARCHITECTURE.md and PLAN.md above {directory}")
+    raise ConfigError(f"repo_root: no directory with ARCHITECTURE.md and config.example.yaml above {directory}")
 
 
 def _field_path(prefix: str, name: str) -> str:

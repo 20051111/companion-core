@@ -789,7 +789,7 @@ def test_module_and_script_launch_import_same_main(tmp_path, repo_root):
     if (repo_root / "config.yaml").exists() or (repo_root / "config.yaml").is_symlink():
         # Outside the sandbox, use a config-free copy rather than the user's config.
         shutil.copytree(repo_root / "app", tmp_path / "app", ignore=shutil.ignore_patterns("__pycache__"))
-        for marker in ("ARCHITECTURE.md", "PLAN.md"):
+        for marker in ("ARCHITECTURE.md", "config.example.yaml"):
             (tmp_path / marker).touch()
         repo_root = tmp_path
 
