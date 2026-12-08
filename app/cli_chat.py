@@ -3,6 +3,7 @@
 import ctypes
 import json
 import logging
+import os
 import re
 import shutil
 import sys
@@ -230,6 +231,8 @@ _console = _WinConsoleInput()
 
 
 def _should_take_over(input_fn: Callable[[str], str]) -> bool:
+    if os.environ.get("COMPANION_RAW_INPUT") != "1":
+        return False
     if not _interactive or msvcrt is None or input_fn is not input or sys.stdin is None:
         return False
     try:
@@ -422,10 +425,9 @@ def run_repl(
     poll_key: Callable[[], bool] | None = None,
 ) -> None:
     user_prompt = f"{user_name}："
-    current_prompt = user_prompt
+    last_shown_prompt = ""
     output_lock = threading.Lock()
-    awaiting_input = threading.Event()
-    prompt_visible = threading.Event()
+    prompt_visible = False
     editor = None
     if _should_take_over(input_fn):
         editor = _RawLineEditor(
@@ -441,40 +443,53 @@ def run_repl(
         for line in replay_lines:
             output_fn(line)
 
-    def emit(message: str) -> None:
+    def write_block(message: str, *, whole: bool = False, submitted_text: str | None = None) -> None:
+        with output_lock:
+            if not _interactive:
+                if submitted_text is not None and last_shown_prompt:
+                    return  # The prompt already prefixes the input echo.
+                if whole:
+                    output_fn(message)
+                elif message:
+                    # Match with_speaker's CR/LF boundaries without splitting other Unicode characters.
+                    lines = message.replace("\r\n", "\n").replace("\r", "\n").removesuffix("\n")
+                    for line in lines.split("\n"):
+                        output_fn(line)
+                return
+
+            prompt = last_shown_prompt if prompt_visible else ""
+            if submitted_text is None:
+                clear = _clear_input_line(prompt)
+            else:
+                # input() has moved below the echoed text; step back before clearing its wrapped rows.
+                clear = _UP_CLEAR_LINE + _clear_input_line(last_shown_prompt + submitted_text)
+            _write_stdout(clear + message.rstrip("\r\n") + "\n" + prompt)
+
+    def emit(message: str, *, is_error: bool = False) -> None:
         if editor is not None:
             editor.show_output(message.rstrip("\r\n") + "\n", consume_input=True)
             return
-        with output_lock:
-            emit_with_prompt(
-                output_fn,
-                message,
-                interactive=_interactive,
-                awaiting_input=awaiting_input.is_set() and prompt_visible.is_set(),
-                prompt=current_prompt,
-            )
+        write_block(message, whole=not is_error)
 
     def on_user_message(text: str) -> None:
+        block = "\n".join(with_speaker(user_name, text))
         if editor is not None:
-            editor.finish_input("\n".join(with_speaker(user_name, text)) + "\n")
-        # The visible fallback prompt already prefixes the terminal's own echo.
-        elif not current_prompt:
-            with output_lock:
-                echo_user_line(output_fn, text, user_name=user_name, interactive=_interactive)
+            editor.finish_input(block + "\n")
+        else:
+            write_block(block, submitted_text=text)
 
     def on_reply(raw: str) -> None:
         lines = [line for bubble in split_bubbles(raw) for line in with_speaker(assistant_name, bubble)]
         if editor is not None:
             editor.show_output("\n".join(lines) + "\n" if lines else "")
         else:
-            for line in lines:
-                emit(line)
+            write_block("\n".join(lines))
 
     def on_error(message: str) -> None:
         if editor is not None:
             editor.show_output(f"错误：{message}".rstrip("\r\n") + "\n")
         else:
-            emit(f"错误：{message}")
+            write_block(f"错误：{message}")
 
     coordinator = TurnCoordinator(
         core, base_window=base_window, on_user_message=on_user_message, on_reply=on_reply, on_error=on_error,
@@ -494,17 +509,14 @@ def run_repl(
                 busy = coordinator.is_busy()
                 show_prompt = not busy and not just_empty
                 prompt = user_prompt if show_prompt else ""
-                current_prompt = prompt
-                if show_prompt:
-                    prompt_visible.set()
-                else:
-                    prompt_visible.clear()
-                awaiting_input.set()
+                with output_lock:
+                    last_shown_prompt = prompt
+                    prompt_visible = show_prompt
                 try:
                     text = input_fn(prompt)
                 finally:
-                    awaiting_input.clear()
-                    prompt_visible.clear()
+                    with output_lock:
+                        prompt_visible = False
 
             stripped = text.strip()
             just_empty = not stripped
@@ -547,7 +559,7 @@ def run_repl(
                 if editor is not None and not stripped.startswith("/"):
                     # Ingestion failed before the synchronous submit callback.
                     on_user_message(text)
-                emit(f"错误：{exc}")
+                emit(f"错误：{exc}", is_error=True)
     except (EOFError, StopIteration, KeyboardInterrupt):
         return
     finally:
