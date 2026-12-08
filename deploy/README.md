@@ -47,7 +47,7 @@ uv pip install -r requirements.txt --python .venv\Scripts\python.exe
 # 4) 先手动跑一次 LLBot 核心，确认能自动登录（登录态随包带过来了，可能免扫码）
 cd llbot\bin\llbot
 node.exe --enable-source-maps --disable-warning=ExperimentalWarning llbot-core.js --instance default
-#    看到 "UIN: 3559448155" 和 "OneBot V11 WebSocket server started 127.0.0.1:3001" 即 OK，Ctrl-C 停掉
+#    看到 "UIN: <小号QQ>" 和 "OneBot V11 WebSocket server started 127.0.0.1:3001" 即 OK，Ctrl-C 停掉
 cd ..\..
 
 # 5) 若上一步没自动登录（IP 变了 QQ 要求验证）→ 扫码，见 §4
@@ -89,7 +89,7 @@ $qr = Invoke-RestMethod -Headers @{'X-Webui-Token'=$hash} 'http://127.0.0.1:3080
 Invoke-RestMethod -Headers @{'X-Webui-Token'=$hash} 'http://127.0.0.1:3080/api/login-info'
 # 5) 成功后设自动登录（下次重启免扫）
 Invoke-RestMethod -Method Put -Headers @{'X-Webui-Token'=$hash} -ContentType 'application/json' `
-  -Body '{"config":{"autoLoginUin":"3559448155"}}' 'http://127.0.0.1:3080/api/plugins/<nt-protocol 插件 id>/config'
+  -Body '{"config":{"autoLoginUin":"<小号QQ>"}}' 'http://127.0.0.1:3080/api/plugins/<nt-protocol 插件 id>/config'
 #    插件 id 查法：Invoke-RestMethod -Headers @{'X-Webui-Token'=$hash} 'http://127.0.0.1:3080/api/plugins' | % data | ? packageName -like '*nt-protocol*' | % id
 ```
 

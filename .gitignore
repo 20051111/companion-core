@@ -41,3 +41,7 @@ venv/
 # --- LLBot 协议端（含登录态/Token/插件，严禁入库） ---
 llbot/
 config.yaml.bak*
+
+# --- 流水线内部文档（开发过程记录，不公开） ---
+PLAN.md
+AGENTS.md

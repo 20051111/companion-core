@@ -31,9 +31,9 @@
 
 ```text
 companion-core/
-├── AGENTS.md                   # 项目工作区与流水线协作红线
+├── README.md                   # 项目说明与快速开始
 ├── ARCHITECTURE.md             # 本工程规约与版本路线图
-├── PLAN.md                     # L1 维护的分阶段施工计划与验收断言
+├── LICENSE                     # MIT
 ├── config.example.yaml         # 唯一入库的配置模板
 ├── config.yaml                 # 本地配置（API Key、模型路由、窗口阈值与检索参数，被 .gitignore 忽略）
 ├── memory/                     # 【v0.2 独立 Git 仓库】程序自动修改前强制 git commit，随时可回滚
@@ -80,7 +80,7 @@ companion-core/
 全链路 XML 同构为 `<user_profile>`，消除与 `SOUL.md` 内部 XML 引用指针的格式断层。**彻底移除静态 `[Shared_Glossary]` 词典**（私有黑话与个人项目全部收编进 v0.2 动态向量库 `glossary` 通道，根治未提项目时的“上帝视角全知感”与手动维护成本），仅保留决定日常相处底色的极简常驻画像与真实坐标：
 ```xml
 <user_profile>
-<name>Danill</name>
+<name>你的名字</name>
 <location>浙江</location>
 <background>学业/长期背景</background>
 <schedule>作息特征</schedule>
@@ -209,7 +209,7 @@ CREATE TABLE memories (
 
 ### v0.1.5：QQ 网关接入与 Windows 服务器部署（S5.25）
 - **定位：** v0.1 底座已经稳定、S6 真机实测通过之后，在动记忆管线（v0.2）之前，先把 **第二个前端** 接上并完成 **首次服务器部署**。目的：让 v0.2 起的所有 Stage 都能在真实长期在线的环境里验证（跨天摘要、睡眠节律等本地不可能测），同时把部署相关工作在本地做完，服务器只做 `git pull` + 重启。
-- **S5.25（QQ 网关薄适配器）：** 新建 `app/adapters/qq_gateway.py` + 入口 `app/qq_bot.py`，经 `TurnCoordinator` 投递（见 §1 前端接入约定）。QQ 侧只放行 **管理员账号** 的 **只读斜杠命令**（`/stats` `/search` `/history` `/prompt`），`/evict` `/reset` `/exit` 等有副作用的命令 **QQ 侧禁用**（防止群里一条消息就归档记忆）。**协议选型已定（2026-12-08）**：OneBot v11 正向 WebSocket，协议端 **LLBot（LuckyLillia）** 的 `plugin-onebot11`（NapCat 主仓库 2026-11-12 已停更删源；官方 Bot API 个人开发者不能主动私聊）；唯一依赖 `websockets>=13,<18`（已是 `google-genai` 传递依赖）。字段级协议事实与验收断言见 `PLAN.md` §8 S5.25。
+- **S5.25（QQ 网关薄适配器）：** 新建 `app/adapters/qq_gateway.py` + 入口 `app/qq_bot.py`，经 `TurnCoordinator` 投递（见 §1 前端接入约定）。QQ 侧只放行 **管理员账号** 的 **只读斜杠命令**（`/stats` `/search` `/history` `/prompt`），`/evict` `/reset` `/exit` 等有副作用的命令 **QQ 侧禁用**（防止群里一条消息就归档记忆）。**协议选型已定（2026-12-08）**：OneBot v11 正向 WebSocket，协议端 **LLBot（LuckyLillia）** 的 `plugin-onebot11`（NapCat 主仓库 2026-11-12 已停更删源；官方 Bot API 个人开发者不能主动私聊）；唯一依赖 `websockets>=13,<18`（已是 `google-genai` 传递依赖）。
 - **本机联调先于部署（用户拍板）：** S5.25 = 代码 + 单测 + **本机** LLBot 全链路跑通（小号登录协议端、大号当管理员）；Windows 服务器部署拆为 **S5.26**。
 - **部署约定（Windows 服务器，S5.26）：** 记忆数据 `memory/` 在服务器上为生产数据，部署时即建 **独立 Git 仓库** + 计划任务自动 commit（从 v0.2 提前，不等 `async_worker.py`）；`config.yaml` 手动放置、不入库；`window.hard_limit / evict_target` 部署前改回生产值 `35000 / 15000`；服务化用 NSSM / 计划任务包裹 `qq_bot.py`（Linux 才用 systemd）。
 
