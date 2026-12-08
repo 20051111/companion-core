@@ -271,6 +271,114 @@ def test_default_path_slash_output_is_single_block_without_prefix(make_core, def
     assert default_terminal.output == []
 
 
+def test_default_path_slash_after_async_reply_clears_enter_blank_line(make_core, default_terminal, monkeypatch):
+    core = make_core()
+    client = core.client = _BlockingFirstChat(("第一句|||第二句",))
+    replied = threading.Event()
+    original_write = default_terminal.stream.write
+
+    def tracking_write(block):
+        result = original_write(block)
+        if "TA：第一句" in block:
+            replied.set()
+        return result
+
+    monkeypatch.setattr(default_terminal.stream, "write", tracking_write)
+    seq = iter(["hi", "/stats", "/stats", "/exit"])
+    calls = 0
+
+    def read(_prompt):
+        nonlocal calls
+        calls += 1
+        text = next(seq)
+        if calls == 2:
+            # Simulate typing /stats before reply arrives, then pressing Enter after reply prints.
+            _wait(client.started)
+            client.release.set()
+            _wait(replied)
+        return text
+
+    try:
+        default_terminal.run(core, (), input_fn=read)
+    finally:
+        client.release.set()
+
+    stats_blocks = [block for block in default_terminal.stream.blocks if "window_tokens:" in block]
+    assert len(stats_blocks) == 2
+    assert stats_blocks[0].startswith(UP_CLEAR)
+    assert stats_blocks[1].startswith(CLEAR) and not stats_blocks[1].startswith(UP_CLEAR)
+
+
+def test_default_path_long_message_after_async_reply_clears_only_one_row(make_core, default_terminal, monkeypatch):
+    default_terminal.width(10)
+    core = make_core()
+    client = core.client = _BlockingFirstChat(("第一句|||第二句", "收到"))
+    replied = threading.Event()
+    original_write = default_terminal.stream.write
+
+    def tracking_write(block):
+        result = original_write(block)
+        if "TA：第一句" in block:
+            replied.set()
+        return result
+
+    monkeypatch.setattr(default_terminal.stream, "write", tracking_write)
+    long_text = "a" * 25
+    seq = iter(["hi", long_text, "/exit"])
+    calls = 0
+
+    def read(_prompt):
+        nonlocal calls
+        calls += 1
+        text = next(seq)
+        if calls == 2:
+            _wait(client.started)
+            client.release.set()
+            _wait(replied)
+        return text
+
+    try:
+        default_terminal.run(core, (), input_fn=read)
+    finally:
+        client.release.set()
+
+    long_submits = [block for block in default_terminal.stream.blocks if f"你：{long_text}\n" in block]
+    assert long_submits == [UP_CLEAR + f"你：{long_text}\n"]
+
+
+def test_default_path_slash_before_reply_does_not_erase_barrier_reply(make_core, default_terminal, monkeypatch):
+    core = make_core()
+    client = core.client = _BlockingFirstChat(("回复",))
+    original_barrier = cli_chat.TurnCoordinator.barrier
+
+    def releasing_barrier(coordinator, **kwargs):
+        client.release.set()
+        return original_barrier(coordinator, **kwargs)
+
+    monkeypatch.setattr(cli_chat.TurnCoordinator, "barrier", releasing_barrier)
+    seq = iter(["hi", "/stats", "/exit"])
+    calls = 0
+
+    def read(_prompt):
+        nonlocal calls
+        calls += 1
+        text = next(seq)
+        if calls == 2:
+            _wait(client.started)
+        return text
+
+    try:
+        default_terminal.run(core, (), input_fn=read)
+    finally:
+        client.release.set()
+
+    blocks = default_terminal.stream.blocks
+    reply_index = next(i for i, block in enumerate(blocks) if "TA：回复\n" in block)
+    stats_index = next(i for i, block in enumerate(blocks) if "window_tokens:" in block)
+    assert stats_index > reply_index
+    assert blocks[stats_index].startswith(CLEAR) and not blocks[stats_index].startswith(UP_CLEAR)
+
+
 @pytest.mark.parametrize("interactive", [True, False])
 @pytest.mark.parametrize("command", ["hi", "/stats"])
 def test_default_path_multiline_errors_follow_reply_delivery(
