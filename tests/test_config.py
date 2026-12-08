@@ -111,7 +111,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "window.tiktoken_encoding": "cl100k_base",
         "window.archive_backups": 5,
         "retrieval.noise_gate_max_len": 4,
-        "retrieval.sim_threshold": 0.55,
+        "retrieval.sim_threshold": 0.58,
         "retrieval.top_k_recent": 3,
         "retrieval.top_k_far": 2,
         "retrieval.anchor_threshold": 0.62,

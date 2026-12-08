@@ -223,9 +223,9 @@ def test_noise_tokens_exclude_meaningful_words():
 
 
 def test_hard_threshold_boundary(cfg, store, add, make_retriever):
-    assert cfg.retrieval.sim_threshold == 0.55
-    add(mix(0.54))
-    above = add(mix(0.56))
+    assert cfg.retrieval.sim_threshold == 0.58
+    add(mix(0.57))
+    above = add(mix(0.59))
     retriever, _ = make_retriever(store, query_vec=unit(0))
     assert [hit.memory.id for hit in retriever.search(QUERY)] == [above]
 
@@ -370,7 +370,7 @@ def test_thresholds_come_from_config(repo_root):
         node.value for node in ast.walk(ast.parse(source))
         if isinstance(node, ast.Constant) and type(node.value) in (int, float)
     }
-    assert constants.isdisjoint({0.65, 0.2, 0.15, 0.55, 0.62, 0.45, 30})
+    assert constants.isdisjoint({0.65, 0.2, 0.15, 0.55, 0.58, 0.62, 0.45, 30})
 
 
 def test_search_read_only_when_mark_accessed_false(store, add, make_retriever):
