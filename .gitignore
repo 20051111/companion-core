@@ -34,3 +34,6 @@ venv/
 
 # --- 施工隔离沙箱（项目 AGENTS.md §6：worktree 沙箱，严禁入库） ---
 .worktrees/
+
+# --- pi 本地会话配置（不入库） ---
+.pi/
