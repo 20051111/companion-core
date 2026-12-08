@@ -33,7 +33,7 @@ Get-FileHash E:\qqbot\companion-deploy-20261208.zip -Algorithm SHA256   # 与 .s
 
 # 1) 解压（目标目录任意，下文以 E:\qqbot 为例；脚本全部用 $PSScriptRoot 相对解析，不依赖盘符）
 Expand-Archive E:\qqbot\companion-deploy-20261208.zip -DestinationPath E:\qqbot
-cd E:\qqbot          # 应看到 app/ tests/ deploy/ llbot/ memory/ data/ config.yaml PLAN.md ...
+cd E:\qqbot          # 应看到 app/ tests/ deploy/ llbot/ memory/ data/ config.yaml README.md ARCHITECTURE.md ...
 
 # 2) 装依赖（uv 路径按服务器实际位置调整）
 uv venv .venv --python 3.12
