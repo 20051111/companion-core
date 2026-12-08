@@ -223,7 +223,7 @@
 - [x] S5.23 归档配对档案（原料 + 提纯原始响应 + 入库事实同文件落盘，便于调提纯 prompt；`fast_worker_a` 默认 GLM-5.4，M4 需探活 ALIVE）—— **已完成** `829669f`（365 tests green）
 - [x] S5.24 噪音门误伤中文短词修复（“火星”“面馆”“git”被 `len<=4` 直接跳过检索；改为只拦纯语气词），沙箱 `wip/S5.24` 施工 —— **已完成** `2a920cd`（407 tests green）
 - [x] S6 端到端实测（integration，非 L3）—— **已完成（2026-12-08 用户真机实测，GLM-5.4 + Qwen3-Embedding-0.6B）**：evict 强制 / 自动换页（含积压兑底）/ 配对档案 / raw_logs 不删行 / 提纯质量（v4 prompt）/ `/search` 召回 / `sim_threshold` 校准 / `/prompt` 头部锁死 / 去重 update 全部通过；实测记录见 §4「S6 实测回填」
-- [ ] **S5.25（v0.1.5）QQ 网关薄适配器**（新建 `app/adapters/qq_gateway.py` + `app/qq_bot.py`；经 `TurnCoordinator` 投递；管理员只读斜杠命令；本机 LLBot 全链路联调）—— 用户已拍板：协议端 **LLBot（OneBot v11 正向 WS）**、`websockets` 显式进 `requirements.txt`、回复延迟**按字数**、**先本机跑通再谈服务器**（2026-12-08）；服务器部署拆为 **S5.26**
+- [x] **S5.25（v0.1.5）QQ 网关薄适配器**（新建 `app/adapters/qq_gateway.py` + `app/qq_bot.py`；经 `TurnCoordinator` 投递；管理员只读斜杠命令；本机 LLBot 全链路联调）—— 用户已拍板：协议端 **LLBot（OneBot v11 正向 WS）**、`websockets` 显式进 `requirements.txt`、回复延迟**按字数**、**先本机跑通再谈服务器**（2026-12-08）；服务器部署拆为 **S5.26** —— **已完成（沙箱 commit `0dfd5af`，498 tests green）**；本机联调待用户 + L1 执行
 - [ ] S5.26（v0.1.5）Windows 服务器部署（`memory/` 独立 Git + 计划任务自动 commit + 服务化 + 部署清单）—— **S5.25 本机联调通过后**再拆单
 - [ ] S7a（v0.2）KV Cache 保序校验（取消 SOUL/USER xml_escape）+ `<recent_sessions>` 近况摘要（退出时触发）
 - [ ] S8（v0.2）双通道原子化向量库（`events` + 豁免衰减 `glossary`；**锚点路由保留**）
