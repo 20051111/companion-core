@@ -224,6 +224,7 @@
 - [x] S5.24 噪音门误伤中文短词修复（“火星”“面馆”“git”被 `len<=4` 直接跳过检索；改为只拦纯语气词），沙箱 `wip/S5.24` 施工 —— **已完成** `2a920cd`（407 tests green）
 - [x] S6 端到端实测（integration，非 L3）—— **已完成（2026-12-08 用户真机实测，GLM-5.4 + Qwen3-Embedding-0.6B）**：evict 强制 / 自动换页（含积压兑底）/ 配对档案 / raw_logs 不删行 / 提纯质量（v4 prompt）/ `/search` 召回 / `sim_threshold` 校准 / `/prompt` 头部锁死 / 去重 update 全部通过；实测记录见 §4「S6 实测回填」
 - [x] **S5.25（v0.1.5）QQ 网关薄适配器**（新建 `app/adapters/qq_gateway.py` + `app/qq_bot.py`；经 `TurnCoordinator` 投递；管理员只读斜杠命令；本机 LLBot 全链路联调）—— **已完成 `d10adb7`（498 tests green）+ 本机联调通过（2026-12-08 21:46，用户小号 3559448155 登录 LLBot，大号 2317407549 发 /stats、4 轮聊天、1 张图片全部走通）** —— **已完成（沙箱 commit `0dfd5af`，498 tests green）**；本机联调待用户 + L1 执行
+- [ ] S5.25b（v0.1.5 补丁）QQ 侧开放全部管理员命令（`/evict` 透传 `force=True` 复用 `format_evict`；`/exit` `/quit` 发「QQ 网关已停止」后独立线程延迟 0.5s `stop()`；删除「QQ 侧不支持该命令」；`/reset` `/stop` 不造、落「未知命令」）—— **已完成（沙箱 `9dafc2f`，506 tests green）**，待 L1 `git apply` 回主仓库
 - [ ] S5.26（v0.1.5）Windows 服务器**实机**部署（脚本已入库 `e397f73`：`deploy/windows/{install,memory_backup,uninstall}.ps1` + `deploy/README.md`；服务器上按清单执行 + 管理员 QQ 发 `/stats` 验收）—— **S5.25 本机联调通过后**由用户执行
 - [ ] S7a（v0.2）KV Cache 保序校验（取消 SOUL/USER xml_escape）+ `<recent_sessions>` 近况摘要（退出时触发）
 - [ ] S8（v0.2）双通道原子化向量库（`events` + 豁免衰减 `glossary`；**锚点路由保留**）
