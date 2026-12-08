@@ -86,3 +86,16 @@ logging:
 
 # ---------- 时区（D11：仅影响 [YYYY-MM-DD] 日期戳与当前时间展示） ----------
 timezone: Asia/Shanghai
+
+# ---------- QQ 网关（v0.1.5 / S5.25：LLBot OneBot v11 正向 WebSocket 薄适配器） ----------
+qq:
+  enabled: false                  # 默认关，部署/联调时显式开
+  admin_user_ids: []              # 管理员 QQ 号（int 列表；只读斜杠命令只响应该列表）
+  allow_private: true             # 是否响应私聊
+  allow_group_ids: []             # 允许响应的群号（int 列表；空 = 不响应任何群）
+  debounce_window: 2.0            # 传给 TurnCoordinator.base_window（秒，>=0；0 = 零窗口 legacy）
+  onebot_ws_url: "ws://127.0.0.1:3001"   # 正向 WS；非空且以 ws:// 或 wss:// 开头
+  onebot_access_token: ""         # 空 = 不带 Authorization 头
+  reply_delay_base: 0.6           # 秒，>=0
+  reply_delay_per_char: 0.04      # 秒/字符，>=0
+  reply_delay_max: 4.0            # 秒，>=0；单条气泡延迟封顶

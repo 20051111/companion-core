@@ -1,0 +1,418 @@
+"""Thin LLBot OneBot v11 forward-WebSocket adapter for QQ messages."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import random
+import threading
+import time
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+from websockets.exceptions import ConnectionClosed, InvalidStatus
+
+from app.cli_chat import format_history, format_prompt, format_search, format_stats
+from app.core import CoreError, split_bubbles
+from app.llm import LLMError
+from app.rawlog import RawLogError
+from app.session import TurnCoordinator
+
+logger = logging.getLogger(__name__)
+
+_TURN_ERROR = "刚才出了点问题，稍后再试"
+
+
+class QQGateway:
+    """OneBot v11 WebSocket client which adapts QQ events to the core session."""
+
+    def __init__(
+        self,
+        core,
+        cfg,
+        *,
+        sleep=time.sleep,
+        rng=None,
+        ws_factory=None,
+        downloader=None,
+    ) -> None:
+        self._core = core
+        self._cfg = cfg
+        self._sleep = sleep
+        self._rng = rng if rng is not None else random.Random()
+        self._downloader = downloader if downloader is not None else self._default_downloader
+        self._stopped = False
+        self._stop_event = threading.Event()
+        self._ws = None
+        self._ws_lock = threading.Lock()
+        self._event_lock = threading.Lock()
+        self._pending_target: tuple[str, int] | None = None
+        # Keep the route until a barrier drains it: another same-target submit
+        # may already be buffered when the previous callback clears pending.
+        self._routing_target: tuple[str, int] | None = None
+        self._pending_lock = threading.Lock()
+        self._echo_seq = 0
+        self._last_heartbeat: float | None = None
+
+        if ws_factory is None:
+            token = cfg.qq.onebot_access_token
+
+            def default_ws_factory():
+                from websockets.sync.client import connect
+
+                headers = {"Authorization": f"Bearer {token}"} if token else None
+                return connect(cfg.qq.onebot_ws_url, additional_headers=headers, max_size=None)
+
+            self._ws_factory = default_ws_factory
+        else:
+            self._ws_factory = ws_factory
+
+        self._coordinator = TurnCoordinator(
+            core,
+            base_window=cfg.qq.debounce_window,
+            on_reply=self._on_reply,
+            on_error=self._on_error,
+        )
+
+    @property
+    def config(self):
+        return self._core.config
+
+    @property
+    def coordinator(self) -> TurnCoordinator:
+        return self._coordinator
+
+    @property
+    def last_heartbeat(self) -> float | None:
+        return self._last_heartbeat
+
+    @staticmethod
+    def _default_downloader(url: str) -> bytes:
+        if urlsplit(url).scheme not in {"http", "https"}:
+            raise ValueError("QQ image URL must use HTTP(S)")
+        with urllib.request.urlopen(url, timeout=30) as response:
+            return response.read()
+
+    @staticmethod
+    def _extension(url: str, data: bytes) -> str:
+        path = urlsplit(url).path
+        suffix = Path(path).suffix.lower()
+        if suffix and len(suffix) <= 10 and suffix[1:].isalnum():
+            return suffix
+        if data.startswith(b"\xff\xd8\xff"):
+            return ".jpg"
+        if data.startswith(b"\x89PNG"):
+            return ".png"
+        if data.startswith(b"GIF8"):
+            return ".gif"
+        if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return ".webp"
+        return ".bin"
+
+    def _save_image(self, url: str) -> str | None:
+        try:
+            data = self._downloader(url)
+            if not isinstance(data, bytes):
+                raise TypeError("downloader must return bytes")
+            memory_dir = Path(self._cfg.paths.memory_dir)
+            date = datetime.now(ZoneInfo(self._cfg.timezone)).strftime("%Y-%m-%d")
+            digest = hashlib.sha256(data).hexdigest()[:12]
+            destination = memory_dir / "media" / date / f"{digest}{self._extension(url, data)}"
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if not destination.exists():
+                destination.write_bytes(data)
+            return destination.relative_to(memory_dir.parent).as_posix()
+        except Exception:
+            logger.warning("failed to save QQ image", exc_info=True)
+            return None
+
+    @staticmethod
+    def _message_text(message) -> str:
+        if isinstance(message, list):
+            parts = []
+            for segment in message:
+                if not isinstance(segment, dict) or segment.get("type") != "text":
+                    continue
+                data = segment.get("data")
+                if isinstance(data, dict):
+                    value = data.get("text")
+                    if isinstance(value, str):
+                        parts.append(value)
+            return "".join(parts)
+        if isinstance(message, str):
+            return message
+        return ""
+
+    def _handle_media(self, message) -> list[str]:
+        media: list[str] = []
+        if not isinstance(message, list):
+            return media
+        for segment in message:
+            if not isinstance(segment, dict) or segment.get("type") != "image":
+                continue
+            data = segment.get("data")
+            if not isinstance(data, dict):
+                continue
+            url = data.get("url")
+            if not url:
+                logger.info("QQ image has no URL; file=%s", data.get("file"))
+                continue
+            saved = self._save_image(url)
+            if saved is not None:
+                media.append(saved)
+        return media
+
+    @staticmethod
+    def _contains_encoded(value: str) -> bool:
+        return "data:" in value or "base64," in value
+
+    def handle_event(self, raw: str) -> None:
+        try:
+            event = json.loads(raw)
+        except (TypeError, ValueError):
+            logger.warning("invalid OneBot event JSON")
+            return
+        if not isinstance(event, dict):
+            logger.warning("invalid OneBot event: expected object")
+            return
+
+        if event.get("post_type") == "meta_event":
+            self._last_heartbeat = time.monotonic()
+            return
+        if event.get("post_type") != "message":
+            if "echo" in event:
+                logger.debug("received OneBot action response: retcode=%s", event.get("retcode"))
+            return
+
+        with self._event_lock:
+            if not self._stopped:
+                self._handle_message(event)
+
+    @staticmethod
+    def _read_id(event: dict, field: str) -> int | None:
+        value = event.get(field)
+        if type(value) in (int, str):
+            try:
+                return int(value)
+            except ValueError:
+                pass
+        logger.warning("OneBot message has invalid %s", field)
+        return None
+
+    def _handle_message(self, event: dict) -> None:
+        message_type = event.get("message_type")
+        if message_type not in ("private", "group"):
+            return
+        user_id = self._read_id(event, "user_id")
+        if user_id is None:
+            return
+
+        qq = self._cfg.qq
+        if message_type == "private":
+            group_id = None
+            target_id = user_id
+            allowed = qq.allow_private and (not qq.admin_user_ids or user_id in qq.admin_user_ids)
+        else:
+            group_id = self._read_id(event, "group_id")
+            if group_id is None:
+                return
+            target_id = group_id
+            allowed = group_id in qq.allow_group_ids
+
+        message = event.get("message")
+        if not allowed:
+            incoming = event.get("raw_message")
+            length = len(incoming if isinstance(incoming, str) else self._message_text(message))
+            logger.info(
+                "QQ message rejected by allowlist: user_id=%s group_id=%s text_length=%s",
+                user_id,
+                group_id,
+                length,
+            )
+            return
+
+        text = self._message_text(message).strip()
+        media = self._handle_media(message)
+        if self._contains_encoded(text):
+            logger.warning("rejecting encoded QQ message text")
+            text = ""
+        clean_media = []
+        for item in media:
+            if self._contains_encoded(item):
+                logger.warning("rejecting encoded QQ media path")
+            else:
+                clean_media.append(item)
+        media = clean_media
+        if text == "" and not media:
+            return
+
+        target = (message_type, target_id)
+        if text.startswith("/") and user_id in qq.admin_user_ids:
+            self._coordinator.barrier()
+            with self._pending_lock:
+                self._pending_target = self._routing_target = None
+            self._send(target, self._handle_command(text))
+            return
+
+        # One coordinator can batch messages, but must not mix destinations.
+        with self._pending_lock:
+            switching_target = self._routing_target not in (None, target)
+        if switching_target:
+            self._coordinator.barrier()
+        with self._pending_lock:
+            self._pending_target = self._routing_target = target
+        self._coordinator.submit(text, media if media else None)
+
+    def _handle_command(self, text: str) -> str:
+        command, *arguments = text.split(maxsplit=1)
+        argument = arguments[0] if arguments else ""
+        try:
+            if command == "/stats":
+                return format_stats(self._core.stats())
+            if command == "/search":
+                if not argument:
+                    return "用法：/search <关键词>"
+                return format_search(self._core.search(argument))
+            if command == "/history":
+                if not argument:
+                    limit = 20
+                else:
+                    try:
+                        limit = int(argument)
+                    except ValueError:
+                        return "用法：/history [正整数]，默认 20"
+                    if limit < 1:
+                        return "用法：/history [正整数]，默认 20"
+                return format_history(self._core.history(min(limit, 500)), self._cfg.timezone)
+            if command == "/prompt":
+                return format_prompt(self._core.prompt_preview())
+            if command in {"/evict", "/reset", "/stop", "/exit", "/quit"}:
+                return "QQ 侧不支持该命令"
+            return f"未知命令：{command}"
+        except (CoreError, LLMError, RawLogError):
+            logger.warning("QQ command failed: %s", command, exc_info=True)
+            return _TURN_ERROR
+
+    def _send_locked(self, target: tuple[str, int], text: str) -> None:
+        """Send one action with _ws_lock held by the caller."""
+        ws = self._ws
+        if ws is None:
+            logger.warning("cannot send QQ reply: WebSocket is not connected")
+            return
+        message_type, target_id = target
+        if message_type == "private":
+            action = "send_private_msg"
+            params = {"user_id": target_id, "message": text}
+        else:
+            action = "send_group_msg"
+            params = {"group_id": target_id, "message": text}
+        self._echo_seq += 1
+        payload = json.dumps(
+            {"action": action, "params": params, "echo": str(self._echo_seq)},
+            ensure_ascii=False,
+        )
+        try:
+            ws.send(payload)
+        except Exception:
+            logger.warning("failed to send QQ reply", exc_info=True)
+
+    def _send(self, target: tuple[str, int], text: str) -> None:
+        with self._ws_lock:
+            self._send_locked(target, text)
+
+    def _on_reply(self, raw: str) -> None:
+        with self._pending_lock:
+            target = self._pending_target or self._routing_target
+        if target is None:
+            logger.warning("received QQ reply without a pending target")
+            return
+        qq = self._cfg.qq
+        try:
+            with self._ws_lock:
+                for index, bubble in enumerate(split_bubbles(raw)):
+                    if index:
+                        delay = min(qq.reply_delay_max, qq.reply_delay_base + qq.reply_delay_per_char * len(bubble))
+                        delay *= 1 + (self._rng.random() - 0.5) * 0.4
+                        self._sleep(delay)
+                    self._send_locked(target, bubble)
+        finally:
+            with self._pending_lock:
+                self._pending_target = None
+
+    def _on_error(self, message: str) -> None:
+        logger.warning("turn failed: %s", message)
+        with self._pending_lock:
+            target = self._pending_target or self._routing_target
+        if target is not None:
+            self._send(target, _TURN_ERROR)
+        with self._pending_lock:
+            self._pending_target = None
+
+    def _recv_loop(self, ws) -> None:
+        while not self._stop_event.is_set():
+            try:
+                raw = ws.recv()
+                self.handle_event(raw)
+            except (ConnectionClosed, OSError):
+                logger.info("onebot receive loop closed")
+                return
+            except Exception:
+                logger.exception("onebot receive loop failed")
+                return
+
+    def run(self) -> int:
+        attempt = 0
+        while not self._stopped:
+            try:
+                ws = self._ws_factory()
+            except Exception as exc:
+                if isinstance(exc, InvalidStatus):
+                    code = getattr(getattr(exc, "response", None), "status_code", None)
+                    if code in {401, 403}:
+                        logger.error("onebot handshake rejected: %s", code)
+                        return 2
+                    logger.warning("onebot handshake failed: HTTP %s", code)
+                else:
+                    logger.warning("connect failed (attempt %d): %s", attempt, exc)
+                if not self._stopped:
+                    # Clamp the exponent too: repeated failures cannot grow it indefinitely.
+                    delay = min(60, 2 ** min(attempt, 6))
+                    logger.info("retrying OneBot connection in %s seconds", delay)
+                    self._sleep(delay)
+                    attempt += 1
+                continue
+            attempt = 0
+            with ws:
+                with self._ws_lock:
+                    self._ws = ws
+                logger.info("onebot connected")
+                try:
+                    receiver = threading.Thread(
+                        target=self._recv_loop, args=(ws,), name="qq-recv", daemon=True,
+                    )
+                    receiver.start()
+                    # A peer disconnect must also wake run(), without marking it stopped.
+                    receiver.join()
+                finally:
+                    with self._ws_lock:
+                        self._ws = None
+                    logger.info("onebot disconnected")
+        return 0
+
+    def stop(self) -> None:
+        self._stopped = True
+        self._stop_event.set()
+        # Let a handler that passed the stopped check finish submitting before closing.
+        with self._event_lock:
+            pass
+        self._coordinator.close()
+        ws = self._ws
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                logger.warning("failed to close OneBot WebSocket", exc_info=True)
