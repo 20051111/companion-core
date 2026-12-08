@@ -444,6 +444,8 @@ def run_repl(
     last_shown_prompt = ""
     output_lock = threading.Lock()
     prompt_visible = False
+    reading_input = False
+    interrupted_input = False
     editor = None
     if _should_take_over(input_fn):
         editor = _RawLineEditor(
@@ -460,6 +462,7 @@ def run_repl(
             output_fn(line)
 
     def write_block(message: str, *, whole: bool = False, submitted_text: str | None = None) -> None:
+        nonlocal interrupted_input
         with output_lock:
             if not _interactive:
                 if submitted_text is not None and last_shown_prompt:
@@ -474,7 +477,14 @@ def run_repl(
                 return
 
             prompt = last_shown_prompt if prompt_visible else ""
-            if submitted_text is None:
+            if reading_input and submitted_text is None:
+                interrupted_input = True
+                clear = _clear_input_line(prompt)
+            elif interrupted_input:
+                # Async output already wiped the echoed draft; Enter only left one stale row above.
+                interrupted_input = False
+                clear = _UP_CLEAR_LINE
+            elif submitted_text is None:
                 clear = _clear_input_line(prompt)
             else:
                 # input() has moved below the echoed text; step back before clearing its wrapped rows.
@@ -528,11 +538,14 @@ def run_repl(
                 with output_lock:
                     last_shown_prompt = prompt
                     prompt_visible = show_prompt
+                    reading_input = True
+                    interrupted_input = False
                 try:
                     text = input_fn(prompt)
                 finally:
                     with output_lock:
                         prompt_visible = False
+                        reading_input = False
 
             stripped = text.strip()
             just_empty = not stripped
