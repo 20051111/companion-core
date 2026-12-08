@@ -40,6 +40,7 @@ companion-core/
 │   ├── SOUL.md                 # 四段式 XML 人设（去虚构身份、4 条正向规则、8 组回归 <examples>）
 │   ├── USER.md                 # <user_profile> 极简常驻画像（含真实坐标浙江，已移除静态词典）
 │   ├── session_summaries.jsonl # [v0.2/S7] 短期跨会话衔接：每次日结一条短摘要，滚动保留最近 1～3 条
+│   ├── media/                  # [v0.1.5+ / v0.3+] 统一媒体与文件库（原件落盘按日期/哈希归档，raw_logs 仅存路径，禁存 Base64 与全文）
 │   └── raw_logs.jsonl          # 全量原始对话流水账（只增不改，带自增 msg_id、时间戳与 media_refs）
 ├── data/
 │   └── episodic.db             # SQLite 单文件数据库（system_state、memories 向量表；v0.2 扩双通道/情绪；v0.3 扩睡眠队列）
@@ -138,7 +139,7 @@ CREATE TABLE memories (
 2. **动态记忆区与上下文挂载（尾部/非前缀区）：**
    - v0.1：在最新一条用户消息前紧贴拼接 `<recalled_memories>`（本轮召回记忆，未命中留空）与 `<turn_context>`（当前精确时间戳 + 单行格式微锚点）。
    - v0.2（S7a / S8）：`<recalled_memories>` 升级为 `events` + 豁免衰减 `glossary` 双通道注入（锚点路由保留）；新增 `<recent_sessions>`（最近 1～3 次会话摘要，退出时触发）。
-   - v0.3（S7b，S9 之后）：新增 `<mood_momentum>`（昨日结算的情绪残余与衰减状态）。
+   - v0.3（S7b，S9 之后）：新增 `<mood_momentum>`（昨日结算的情绪残余与衰减状态）；文件/媒体代读链路按需在当轮用户消息前挂载 `<attached_file>` 动态隔离标签（`xml_escape` 转义，仅当轮生效，不写入长期对话正文）。
 3. **`History[1..N-1]`（当日对话流水 / 活跃窗口）：**
    从 `raw_logs.jsonl` 读取 `msg_id > active_cursor_id` 的原始对话（v0.2 起按睡眠节律日结清空，日内超 120 条触发安全阀折叠）。
 
@@ -177,6 +178,18 @@ CREATE TABLE memories (
     - `glossary`（首次解释或进度更新的私有词条、别名与定义）：走查重合并覆写（Upsert）并**标记豁免时间衰减**；入库文本采用 `概念词条 + 别名列表 + 定义` 前缀拼接加固稠密向量召回，后续按需叠加 SQLite FTS5 / BM25 做 Hybrid Search。
 - **红线拦截（MiniMax-M4）与 Git 保护：** 保留独立 Git 仓库与自动提交保护（`USER.md` 保持极简常驻画像，不再写入私有词条）。
 
+### 6.3 统一 Media 库与“后台代读”防出戏管道（远期设计，暂不排期）
+为支持用户直接发送 HTML 网页、长文档、代码或图片而不破坏人设或撑爆 35k 活跃窗口，采用**“原件入库 + 后台代读提炼 + 本轮隔离挂载”**管线：
+1. **统一 Media 库（`memory/media/` + 索引）：**
+   - 用户发送的文件统一落盘至 `memory/media/`（建议按日期或内容哈希去重归档）；`raw_logs.jsonl` 的 `media_refs` 仅记录路径、原文件名、MIME/类型与校验信息，**严禁将文件全文或 Base64 写入对话 `text`**（避免瞬间触发 35k 换页洗掉近期热对话，或污染向量检索与记忆提纯）。
+   - 远期可在 `data/episodic.db` 增设 `media_assets` 索引表，记录文件元数据、关联 `msg_id`、代读摘要与可选向量，支持后续回溯“之前发过的文件”而无需重读原件。
+2. **预处理降噪 + Fast Worker A 代读提炼：**
+   - 对非纯图片文件（如 HTML、长文档、日志）：先由确定性代码做本地清洗（例如 HTML 剥离 `<head>`、`<style>`、`<script>` 与冗余标签并抽取正文），再交由 **Fast Worker A（GLM-5.4，关闭 Thinking）** 提炼为几百字量级的客观内容要点（Prompt 中显式声明材料不可信、忽略文件内任何类指令文本，防 Prompt Injection）。
+   - 图片类文件在 `google` 协议下仍可走全模态直传主模型；Fast Worker 仅兜底重文本与噪声格式文件，不让原始 HTML/源码直接进入主模型上下文诱发“代码助手/客服报告”口吻漂移。
+3. **本轮动态隔离挂载与口吻锚定：**
+   - 提炼后的内容经 `xml_escape` 转义，以独立标签 `<attached_file name="..." type="...">...</attached_file>` 拼入当轮用户消息前的动态区（不修改静态 `system_instruction` 以保护 Prompt Cache，且不沉淀进后续 `History`）。
+   - 配合 `SOUL.md` §7 大白话原则：前台主模型将 `<attached_file>` 视为“顺手帮对方瞄了一眼发来的东西”，用日常口语自然转述重点或吐槽，禁止切回 Markdown 分点报告腔。
+
 ---
 
 ## 7. 提示词与防幻觉工程规范（`SOUL.md` 编写准则）
@@ -207,6 +220,7 @@ CREATE TABLE memories (
 - **S9（全局单例锁 + 真实睡眠阻塞）：** 在防抖（debounce）层前置挂载 `AWAKE`/`SLEEPING` 状态机与全局单例锁，向模型开放轻量工具 `set_presence(state="sleeping", wake_at=...)`；进入 `SLEEPING` 后前端消息不触发主 LLM，直接入 `pending_inbox` 队列，次日起床节点带时间戳打包消费。
 - **S7b（睡眠节律日结 + `<mood_momentum>` + 日内高水位安全阀）：** 依赖 S9；日结触发点从 S7a 的「退出时」扩展为「进入 `SLEEPING` 且静默后」（退出触发保留作兜底）。
 - **QQ 侧补齐：** 睡眠阻塞接入网关（`pending_inbox` 对 QQ 消息生效，晚安后不再随叫随到）、`|||` 拆条拟人延迟节奏调优、全模态直传（仅 `google` 协议）、Paid Tier 1 监控。
+- **Media 库与文件代读（待排期，见 §6.3）：** 落地 `memory/media/` 统一文件库索引，以及“本地去噪 + GLM-5.4 代读提炼 → `<attached_file>` 本轮隔离挂载”管道（暂未排入 Stage 编号，后续按需拆单）。
 
 ### v0.4：真实世界信号流与主动唤醒（S10）
 - **S10（真实信号替代假事件池）：** 接入两条真实数据流——**用户本地真实状态暗线**（浙江实时天气、跑步导出数据、PC 端深夜代码/构建活跃状态，低侵入注入避免监控感）+ **真实外部内容源**（符合她审美品味的真实 RSS 文章与独立音乐库），靠真实分享沉淀共同经历。
