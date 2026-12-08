@@ -25,21 +25,34 @@
 
 ```text
 companion-core/
-├── AGENTS.md                   # 本工程规约文件
-├── config.yaml                 # API Key、模型路由、窗口阈值（生产 35k/15k，调试可调低）与检索参数
-├── memory/                     # 【独立 Git 仓库】程序自动修改前强制 git commit，随时可回滚
-│   ├── SOUL.md                 # 性格底色、反讨好红线、认识论约束与短气泡 Few-Shot（手动维护）
-│   ├── USER.md                 # 动态用户档案（严禁小模型全文重写，仅允许结构化区块更新）
+├── AGENTS.md                   # 项目工作区与流水线协作红线
+├── ARCHITECTURE.md             # 本工程规约与版本路线图
+├── PLAN.md                     # L1 维护的分阶段施工计划与验收断言
+├── config.example.yaml         # 唯一入库的配置模板
+├── config.yaml                 # 本地配置（API Key、模型路由、窗口阈值与检索参数，被 .gitignore 忽略）
+├── memory/                     # 【v0.2 独立 Git 仓库】程序自动修改前强制 git commit，随时可回滚
+│   ├── SOUL.md                 # 四段式 XML 人设（去虚构身份、4 条正向规则、8 组回归 <examples>）
+│   ├── USER.md                 # <user_profile> 极简常驻画像（含真实坐标浙江，已移除静态词典）
+│   ├── session_summaries.jsonl # [v0.2/S7] 短期跨会话衔接：每次日结一条短摘要，滚动保留最近 1～3 条
 │   └── raw_logs.jsonl          # 全量原始对话流水账（只增不改，带自增 msg_id、时间戳与 media_refs）
 ├── data/
-│   └── episodic.db             # SQLite 单文件数据库（system_state 游标 + memories 向量表）
+│   └── episodic.db             # SQLite 单文件数据库（system_state、memories 向量表；v0.2 扩双通道/情绪；v0.3 扩睡眠队列）
 └── app/
-    ├── core.py                 # 协议无关核心入口：handle_turn(text, media) -> list[str]
-    ├── context_builder.py      # 三层漏斗记忆检索 + XML 缓存锁死拼装器
-    ├── memory_pager.py         # 35k/15k 软硬对齐切块 + GLM-5.4 提纯 + 0.88 去重入库
-    ├── async_worker.py         # [v0.2] MiniMax-M4 红线拦截、50 轮睡眠蒸馏、Git 自动提交
+    ├── config.py               # [v0.1] 配置加载与冻结 dataclass 强校验
+    ├── llm.py                  # [v0.1] ChatClient 协议 + Gemini/OpenAI 兼容/Fake 实现（显式关 Thinking）
+    ├── embedder.py             # [v0.1] Embedder 协议 + FastEmbed/Fake 实现
+    ├── store.py                # [v0.1] SQLite Schema、memories CRUD、游标读写与全表余弦检索
+    ├── rawlog.py               # [v0.1] raw_logs.jsonl 只增追加与活跃窗口读取
+    ├── retrieval.py            # [v0.1] 三层漏斗记忆检索（v0.2/S8 适配双通道与 glossary 豁免衰减）
+    ├── context_builder.py      # [v0.1] XML 语义边界与 Prompt Cache 锁死拼装器（v0.2/S7 扩动态三件套）
+    ├── memory_pager.py         # [v0.1] 35k/15k 换页与提纯入库（v0.2/S7-S8 演进为睡眠日结 + 双通道原子化）
+    ├── core.py                 # [v0.1] 协议无关核心入口：handle_turn(text, media) -> list[str] + 拆条清洗（S5.21）
+    ├── session.py              # [v0.1/S5.18] TurnCoordinator 动态防抖/抢占协调层（v0.3/S9 挂睡眠状态机与 pending_inbox）
     ├── cli_chat.py             # [v0.1] 终端交互外壳 + 本地调试斜杠命令
-    ├── heartbeat.py            # [v0.4] 独立主动唤醒守护进程（APScheduler / Cron）
+    ├── async_worker.py         # [v0.2] 异步代谢、红线拦截与 Git 自动提交
+    ├── session_digest.py       # [v0.2/S7] 日结会话摘要与情绪残余（Mood Momentum）结算
+    ├── heartbeat.py            # [v0.4/S10] 独立主动唤醒守护进程（APScheduler / Cron）
+    ├── signals/                # [v0.4/S10] 真实世界信号适配器（本地天气/跑步/PC 活跃暗线 + RSS/独立音乐源）
     └── adapters/
         └── qq_gateway.py       # [v0.3] QQ Bot WebSocket / OneBot v11（防抖合并 + ||| 拆条队列）
 ```
@@ -54,26 +67,23 @@ companion-core/
 {"msg_id": 1, "ts": 1765082340, "role": "user", "text": "刚到家", "media_refs": []}
 ```
 
-### 4.2 动态系统档案（`memory/USER.md`）
-由 Python 代码按结构化区块精确维护（**严禁让小模型全文重写，防止压缩漂移**）：
-```markdown
-# USER PROFILE
-
-## [Hard_Constraints]
-<!-- 不可逆行为红线与偏好补丁，由后台实时拦截器追加，永久生效 -->
-- 禁止使用心理咨询话术、反射式倾听套话或居高临下的说教口吻。
-- 禁止客服式结尾诱导反问；日常闲聊禁用 Markdown 标题与编号列表。
-
-## [Shared_Glossary]
-<!-- 双方长期共识与私有概念词典，由周期蒸馏折叠写入 -->
-
-## [Current_Context]
-<!-- 近期生活与项目背景摘要 -->
+### 4.2 常驻用户档案（`memory/USER.md`）
+全链路 XML 同构为 `<user_profile>`，消除与 `SOUL.md` 内部 XML 引用指针的格式断层。**彻底移除静态 `[Shared_Glossary]` 词典**（私有黑话与个人项目全部收编进 v0.2 动态向量库 `glossary` 通道，根治未提项目时的“上帝视角全知感”与手动维护成本），仅保留决定日常相处底色的极简常驻画像与真实坐标：
+```xml
+<user_profile>
+<name>Danill</name>
+<location>浙江</location>
+<background>学业/长期背景</background>
+<schedule>作息特征</schedule>
+<interests>日常爱好（不硬编码具体私有项目词条）</interests>
+<communication>语言与沟通偏好</communication>
+</user_profile>
 ```
 
 ### 4.3 SQLite 数据库 Schema（`data/episodic.db`）
+**v0.1 现行表结构**：
 ```sql
--- 系统运行状态表（记录活跃窗口起点游标）
+-- 系统运行状态表（记录活跃窗口起点游标；后续承接情绪残余与睡眠状态机元数据）
 CREATE TABLE system_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL               -- 例如 active_cursor_id = "1024"
@@ -83,14 +93,18 @@ CREATE TABLE system_state (
 CREATE TABLE memories (
     id TEXT PRIMARY KEY,
     fact_text TEXT NOT NULL,          -- 带强制日期戳的第三人称原子事实，如 "[2026-12-07] ..."
-    embedding BLOB NOT NULL,          -- L2 归一化向量（bge-m3）
-    category TEXT DEFAULT 'fact',     -- 枚举：'fact' | 'principle' | 'lesson'
+    embedding BLOB NOT NULL,          -- L2 归一化向量（float32 BLOB）
+    category TEXT DEFAULT 'fact',     -- v0.1 枚举：'fact' | 'principle' | 'lesson'
     importance INTEGER DEFAULT 3,     -- 1~5 分权重
     created_at INTEGER NOT NULL,      -- 创建时间戳（秒）
     last_accessed INTEGER NOT NULL,   -- 最近召回时间戳（秒）
     access_count INTEGER DEFAULT 0    -- 累计召回次数（高频记忆抗衰减）
 );
 ```
+**v0.2（S7 / S8）与 v0.3（S9）Schema 演进约定**：
+- **双通道记忆扩展（S8）**：在 `memories`（或拆分 `glossary_entries`）中区分 `events`（一次性情景事实，附 `chunk_id` + 精确 `ts`，检索叠时间衰减，支持按时间邻域回捞）与 `glossary`（私有词条/别名/定义，走 Upsert 覆写并**标记豁免时间衰减**；入库文本采用 `词条 + 别名 + 定义` 前缀拼接，预留 SQLite FTS5 / BM25 做 Hybrid Search）。
+- **情绪残余（S7）**：在 `system_state` 或独立表记录 `mood_momentum`（当晚结算情绪状态、强度与衰减截止时间戳）。
+- **睡眠状态机队列（S9）**：记录全局 `presence_state`（`AWAKE` / `SLEEPING`、`wake_at`）及 `pending_inbox` 未读阻塞队列。
 
 ---
 
@@ -110,69 +124,76 @@ CREATE TABLE memories (
    - **决策/纠结锚点**（如“拿不准怎么选”“很纠结要不要做”）：额外执行一次 `WHERE category IN ('principle', 'lesson')` 定向查询。
 
 ### 5.2 XML 语义边界与 Prompt Cache 锁死拼装
+固定拼装顺序为 **`静态前缀（SOUL.md + USER.md）→ 动态记忆区 → 当日对话流水`**（动态内容严禁放最开头，避免每轮击穿 KV Cache）：
 1. **`system_instruction`（静态置顶，字节锁死吃满 Cache）：**
    包裹 `<soul>`（`SOUL.md`）与 `<user_profile>`（`USER.md`）。
-2. **`History[1..N-1]`（活跃窗口）：**
-   从 `raw_logs.jsonl` 读取 `msg_id > active_cursor_id` 的完整原始对话。
-3. **`User[N]`（动态尾部注入）：**
-   在最新一条用户消息前紧贴拼接 `<recalled_memories>`（本轮召回记忆）与 `<turn_context>`（当前精确时间戳 + 单行格式微锚点，在不破坏前置 35k 缓存的前提下对抗长对话人设衰减）。
+2. **动态记忆区与上下文挂载（尾部/非前缀区）：**
+   - v0.1：在最新一条用户消息前紧贴拼接 `<recalled_memories>`（本轮召回记忆，未命中留空）与 `<turn_context>`（当前精确时间戳 + 单行格式微锚点）。
+   - v0.2（S7）升级为**动态记忆区三件套**：`<recalled_memories>`（`events` + 豁免衰减 `glossary` 单通道注入，废除外置关键词触发器）+ `<recent_sessions>`（最近 1～3 次会话摘要）+ `<mood_momentum>`（昨日结算的情绪残余与衰减状态）。
+3. **`History[1..N-1]`（当日对话流水 / 活跃窗口）：**
+   从 `raw_logs.jsonl` 读取 `msg_id > active_cursor_id` 的原始对话（v0.2 起按睡眠节律日结清空，日内超 120 条触发安全阀折叠）。
+
+### 5.3 动态记忆区补齐：近况连续性与情绪残余（v0.2 / S7）
+- **近况连续性摘要（`<recent_sessions>`）：** 补齐跨天聊天的自然衔接（不依赖关键词触发）。每次日结归档时由 **GLM-5.4**（关闭 Thinking）生成短摘要写入 `memory/session_summaries.jsonl`，滚动保留最近 1～3 条，拼入动态区。
+- **情绪残余（`<mood_momentum>`）：** 日结归档时同步评估当晚情绪状态及衰减时长写库，次日拼入动态区，避免每次重启对话自动“满血重置”。
+- **与 `glossary` 通道的分工（不冲突）：** 长期私有词条与项目定义进向量库 `glossary` 通道（Upsert + 豁免衰减，按需通过 `<recalled_memories>` 召回）；一次性事实进 `events` 通道（带 `chunk_id`/`ts` + 时间衰减）；跨天近况进 `<recent_sessions>`；情绪延续进 `<mood_momentum>`。
+
+### 5.4 输出拆条兜底（v0.1 收尾补丁 / S5.21）
+- 在 `core.py` 的 `split_bubbles` 解析层用确定性代码根治 `\n|||` 与 `\n\n` 串行污染：
+  1. 先将连续空行 `\n{2,}` 统一替换为 `|||`（保留单换行 `\n`，避免科普问答或列表排版被误拆）。
+  2. 执行 `re.split(r"\|{3,}", ...)` 切分，对每条子消息执行 `.strip()` 清除首尾换行与空白，并过滤空片段。
+- `raw_logs.jsonl` 的 `assistant` 行仍严格保留模型原始返回（D12），拆条仅作用于对外返回值。
 
 ---
 
-## 6. 异步换页与代谢管线：`memory_pager.py` & `async_worker.py`
+## 6. 异步换页、睡眠日结与代谢管线：`memory_pager.py` & `async_worker.py`
 
-### 6.1 35k / 15k 软硬对齐切块与向量归档（虚拟内存换页）
+### 6.1 v0.1 现行机制：35k / 15k 软硬对齐切块
 - **触发条件：** 当活跃窗口（`msg_id > active_cursor_id`）累计 Token 达到 **35k**（`config.yaml` 可配置）时启动切块，目标切出最旧的约 **15k** 对话（保留约 20k 热对话防止断片）。
 - **断点定位算法：**
   - **硬对齐：** 候选断点必须落在完整的 `(User, Assistant)` 轮次之间，严禁拆散单轮问答。
   - **软对齐：** 在最接近 15k 位置的 **±5 轮缓冲带**内，选取 `BoundaryScore` 最高的自然话题断层下刀：
     $$\text{BoundaryScore}(i) = 0.5 \cdot \min\left(\frac{\Delta t_i}{30\text{ min}}, 1.0\right) + 0.5 \cdot \big(1 - \text{CosineSim}(V_i, V_{i+1})\big)$$
-- **提纯入库与去重覆盖：**
-  - 切出的完整章节交给 **GLM-5.4** 提炼为带强制日期戳 `[YYYY-MM-DD]` 的第三人称原子事实，并标注 `fact` / `principle` / `lesson` 与 `importance`。
-  - 写入 `episodic.db` 前计算向量相似度：若已存在 `CosineSim > 0.88` 的同主题旧记录，执行**状态覆盖更新**（更新内容与时间戳，防新旧认知冲突）；否则插入新记录。
-  - 入库完成后推进 `active_cursor_id` 至断点处。
+- **提纯入库与去重覆盖：** 切出章节交 **GLM-5.4** 提炼为带 `[YYYY-MM-DD]` 的原子事实，`CosineSim > 0.88` 覆盖更新，完成后推进 `active_cursor_id`。
 
-### 6.2 红线实时拦截与周期蒸馏（v0.2 接入）
-- **红线拦截（MiniMax-M4）：** 每轮回复后异步扫描 `(User, Assistant)`，若用户明确纠正风格或下达禁令，输出结构化 JSON（如 `{"op": "ADD_CONSTRAINT", "text": "..."}`），Python 先执行 `git commit` 再确定性追加至 `USER.md` 的 `[Hard_Constraints]`。
-- **周期睡眠蒸馏（GLM-5.4）：** 每满 50 轮或每日定时读取近期归档与 `USER.md`，将共识与私有黑话折叠写入 `[Shared_Glossary]` 与 `[Current_Context]`（修改前强制 `git commit`）。
+### 6.2 v0.2 演进（S7 / S8）：睡眠节律日结 + 双通道原子化落盘
+- **按“睡眠节律”切分上下文（S7）：**
+  - 废弃固定条数滑动窗口，改为每晚进入 `SLEEPING` 且静默后触发日结归档：一次性完成**长期记忆提炼 + 昨日摘要生成 + 情绪残余结算 + 推进游标清空当日流水**。
+  - 加设**日内高水位安全阀**（如单日超 120 条时折叠前半天流水，防止上下文过长稀释人设注意力）。
+- **单次原子化 LLM 双通道分流（S8）：**
+  - 后台原子化 LLM（GLM-5.4，关 Thinking）在完成去噪、指代消解和相对时间绝对化的同时，输出结构化 JSON，拆为两类落盘：
+    - `events`（一次性情景事实）：直接追加写入，元数据附带 `chunk_id` 与精确时间戳 `ts`，需要还原完整背景时按时间邻域回捞相邻事实；同主题正反观点的时效判定交由主模型结合时间戳处理。
+    - `glossary`（首次解释或进度更新的私有词条、别名与定义）：走查重合并覆写（Upsert）并**标记豁免时间衰减**；入库文本采用 `概念词条 + 别名列表 + 定义` 前缀拼接加固稠密向量召回，后续按需叠加 SQLite FTS5 / BM25 做 Hybrid Search。
+- **红线拦截（MiniMax-M4）与 Git 保护：** 保留独立 Git 仓库与自动提交保护（`USER.md` 保持极简常驻画像，不再写入私有词条）。
 
 ---
 
 ## 7. 提示词与防幻觉工程规范（`SOUL.md` 编写准则）
-参考 Anthropic 系统提示词工程模式，在 `SOUL.md` 中固化以下规则：
-1. **反讨好与反依赖红线：** 禁用“反射式倾听”共情套话、禁用客服式结尾诱导反问、闲聊禁用 Markdown 标题与编号列表。
-2. **认识论边界约束（Epistemic Rules）：** 检索不到或记不清的细节必须诚实承认遗忘，严禁概率猜测或顺话茬脑补。
-3. **动机解释 + `<example>` Few-Shot：** 用即时通讯场景说明替代抽象形容词，底部附 3～4 组带 `|||` 拆条的真实短气泡范例直接定调。
+1. **四段式 XML + 彻底去虚构：** 统一为 `<identity>`、`<world_anchors>`、`<behavioral_rules>`、`<protocol>`，删掉所有虚构社会身份（北京、大学、专业、课表）与假日常、散文诗意象；仅保留“同龄女生”性格底色、平实大白话审美与作息节律。
+2. **4 条高信号正向规则：** 将反讨好、去表演感、禁偶像剧/排他台词、守作息边界、禁泄露发消息条数/停顿规则等红线融进 4 条正向原则，避免“排雷式紧绷”。
+3. **锁死第四面墙 + 大白话知识问答：** 剥离对伴侣项目的认知；保留世界知识问答能力（大白话口述核心原理，复杂概念单条放宽至 35 字，超纲用“刚顺手帮你查了下”桥接）；`<recalled_memories>` 之外的共同经历坦然承认不记得。
+4. **8 组校准 `<examples>`：** 覆盖低能量日常（1B）、软着陆睡眠边界（2B）、轻情绪余温（3A+3B）、科普与工具问答（4B/4C）、自然忘事（5A）、矩阵/存在感试探（6A）、化解表演感质疑（7-1），兼作换模型与调温度的回归测试集。
 
 ---
 
 ## 8. 分阶段工程路线图（v0.1 → v0.5）
 
-### v0.1：伪无限上下文底座（当前起步）
-- **目标：** 在终端（`pi`）跑通 `handle_turn` + `35k/15k` 换页 + GLM-5.4 提纯 + `bge-m3` 三层漏斗检索 + XML 缓存锁死拼装。
-- **开发期提效设计：**
-  - `config.yaml` 支持临时将窗口阈值调低（如 `1500 / 600`），5～8 轮即可实测换页与召回。
-  - `cli_chat.py` 内置四个本地调试斜杠命令（不发给模型）：
-    - `/stats`：查看当前活跃窗口 Token 数、`active_cursor_id`、`episodic.db` 记忆条数。
-    - `/evict`：手动强制触发一次切块归档，单步验证断点算法与 GLM-5.4 提纯质量。
-    - `/search <关键词>`：直接运行 `bge-m3` 漏斗检索并打印召回结果与相似度分数。
-    - `/prompt`：打印本轮实际拼装发送的上下文结构，检查头部锁死与尾部挂载。
+### v0.1：伪无限上下文底座 + CLI 稳定化（S0–S5.21 → S6）
+- **已完成（S0–S5.20）：** `handle_turn` + `35k/15k` 换页 + GLM-5.4 提纯 + 三层漏斗检索 + XML 缓存锁死拼装 + 动态防抖/抢占协调层（`TurnCoordinator`）+ 终端原子输出与本地斜杠命令（`/stats`、`/evict`、`/search`、`/prompt`、`/history`）。
+- **收尾补丁（S5.21）：** 输出拆条兜底（`\n{2,}` → `|||` + `.strip()` + 去空），在 **S6 端到端实测**前落地。
 
-### v0.2：异步代谢闭环与高可用（补齐 1+1+4）
-- 接入 **MiniMax-M4** 每轮红线实时拦截与 **GLM-5.4** 50 轮睡眠蒸馏。
-- `memory/` 初始化独立 Git 仓库，自动修改 `USER.md` 前强制 `git commit`。
-- 实现主链路 Auto-Fallback（Gemini 异常时无缝降级至 MiniMax-M4，并自动处理非文本模态降级）。
+### v0.2：记忆管线升级与异步代谢闭环（S7 / S8）
+- **S7（上下文生命周期与动态三件套）：** 巩固 KV Cache 静态前缀顺序；动态区落地 `<recalled_memories>` + `<recent_sessions>` + `<mood_momentum>`；废弃滑动窗口，改为睡眠节律日结归档 + 日内 120 条高水位安全阀。
+- **S8（双通道原子化向量库与词典自动化）：** 废除外置关键词触发器，单次原子化 LLM 分流落盘 `events`（追加 + `chunk_id`/`ts` 邻域回捞）与 `glossary`（Upsert + 豁免衰减 + 前缀拼接），预留 SQLite FTS5 / BM25 Hybrid Search。
+- 同步补齐 `memory/` 独立 Git 保护、MiniMax-M4 红线拦截与主链路 Auto-Fallback。
 
-### v0.3：QQ 通信网关与全模态拟人层
-- 新增 `adapters/qq_gateway.py`（官方 QQ Bot WebSocket 或 OneBot v11 / NapCatQQ），内部直调 `handle_turn`。
-- 实现 **2.5s 输入防抖合并（Debounce）** 与 **`|||` 拆条拟人延迟发送队列**。
-- 打通图片、语音、短视频二进制流直传 Gemini 多模态接口（免外挂 ASR/VLM），同时落盘写入 `media_refs`。
-- 切换至 Paid Tier 1，日志监控每轮 Prompt Cache 命中率。
+### v0.3：睡眠状态机网关、QQ 接入与全模态拟人层（S9）
+- **S9（全局单例锁 + 真实睡眠阻塞）：** 在防抖（debounce）层前置挂载 `AWAKE`/`SLEEPING` 状态机与全局单例锁，向模型开放轻量工具 `set_presence(state="sleeping", wake_at=...)`；进入 `SLEEPING` 后前端消息不触发主 LLM，直接入 `pending_inbox` 队列，次日起床节点带时间戳打包消费。
+- 新增 `adapters/qq_gateway.py`（QQ Bot WebSocket / OneBot v11）、`|||` 拆条拟人延迟队列、全模态直传与 Paid Tier 1 监控。
 
-### v0.4：异步主动唤醒（Active Heartbeat）
-- 新增独立守护进程 `app/heartbeat.py`（APScheduler / Cron），与主对话循环完全解耦。
-- 结合 `raw_logs.jsonl` 静默时长与 `episodic.db` 近期高权重事件，通过免打扰与触发阈值判断后，单向推送破冰消息并写入日志。
+### v0.4：真实世界信号流与主动唤醒（S10）
+- **S10（真实信号替代假事件池）：** 接入两条真实数据流——**用户本地真实状态暗线**（浙江实时天气、跑步导出数据、PC 端深夜代码/构建活跃状态，低侵入注入避免监控感）+ **真实外部内容源**（符合她审美品味的真实 RSS 文章与独立音乐库），靠真实分享沉淀共同经历。
+- 搭配独立守护进程 `app/heartbeat.py`（APScheduler / Cron），按静默时长与免打扰规则单向破冰。
 
 ### v0.5：受控数字生活环境（Headless Docker + MCP）
-- 弃用完整桌面 GUI 虚拟机，采用轻量级无头 Docker 沙箱 + MCP 协议挂载三个原子工具：`bash`、`filesystem`（容器内独立持久化 `/home`）、`Playwright`（网页转 Markdown 省 Token，`screenshot` 经 QQ 图片通道发出）。
-- **缓存保护路由：** 日常闲聊主循环绝不加载工具 Schema；仅在显式指令触发或 `heartbeat.py` 巡检时，由独立执行链路动态唤醒沙箱并将精简结果回写。
+- 轻量级无头 Docker 沙箱 + MCP 协议挂载 `bash`、`filesystem`、`Playwright`；日常闲聊主循环不加载工具 Schema，仅显式触发或 `heartbeat.py` 巡检时按需唤醒。

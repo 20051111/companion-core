@@ -106,3 +106,38 @@
 
 | 查看当前 Stage 拆解、里程碑勾选状态与验收标准 | `PLAN.md` |
 
+---
+
+## 6. 施工隔离规范（worktree 沙箱，v0.1 收尾起强制）
+
+> **核心原则：施工期间主仓库 `app/` 一个字节都不动。** 改动只发生在沙箱内，验证全绿后才把**白名单文件的 diff** 应用回主仓库，保证用户随时可以正常使用现有功能。
+
+### 6.1 适用范围
+- **必须走沙箱**：任何触碰 `app/`、`tests/` 的施工（轨道 B 全部）。
+- **不需要沙箱**：L1 轨道 A 的纯文档/规则/配置模板改动（`PLAN.md`、`ARCHITECTURE.md`、`AGENTS.md`、`.gitignore`、`config.example.yaml`），直接在主仓库改并**随手 commit**（不得攒着，避免阻塞后续合并）。
+
+### 6.2 六步流程
+
+| 步 | 谁 | 动作 |
+| :--- | :--- | :--- |
+| 1 | L1 | 派发前建沙箱：`git worktree add .worktrees/<RunTag> -b wip/<RunTag>` |
+| 2 | L1 | 提示词**必须写明**：施工根目录 = `.worktrees/<RunTag>`；`<verify_cmd>` 的 Python 用**主仓库 `.venv` 绝对路径**（沙箱内无 venv） |
+| 3 | L2 / L3 | **所有读写、测试、探针、`./.tmp/` 全部在沙箱内**；主仓库只读（流水线文件 `.task*.tmp` / `.agent-*` / `.stage*` 仍放主仓库根） |
+| 4 | L2 | 沙箱内 `git add -N . && git diff` 逐行质检 + `<verify_cmd>` 至少连续 2 轮全绿 → 在沙箱分支 `wip/<RunTag>` commit |
+| 5 | L2 | **最保守合并（不动主仓库 git 历史）**：在沙箱生成白名单文件补丁 `git diff <base>..HEAD -- <白名单文件> > .worktrees/<RunTag>/whitelist.patch` → 回主仓库 `git apply --check` 通过后 `git apply`；**主仓库工作区必须干净**（除白名单文件外），否则停手上报 L1 |
+| 6 | L1 | 验收通过 → `git worktree remove .worktrees/<RunTag>` + `git branch -D wip/<RunTag>`；失败/中断轮次**保留沙箱**供排障 |
+
+### 6.3 硬红线
+1. **沙箱外不得写业务文件**：L2/L3 严禁在主仓库直接编辑 `app/`、`tests/`（发现即停手上报）。
+2. **合并只带白名单**：`git apply` 的补丁**只允许包含白名单文件**；出现白名单外文件 → 停手上报 L1。
+3. **沙箱内不得读写真实数据**：`<repo_root>/memory/` 与 `<repo_root>/data/` 依旧严禁触碰（沙箱内本来就没有，测试一律 `tmp_path`）。
+4. **沙箱不绕过既有铁律**：单仓库单流水线锁、任务单原子性、两轮熔断、`<verify_cmd>` 口径、禁真实网络/LLM/embedding、禁新增依赖——全部照旧。
+5. **主仓库工作区脏时不得合并**：先由 L1 把文档改动 commit（或与用户确认），再执行第 5 步。
+6. **L2 运行期间，L1 不得修改任何规约/配置文件**（`AGENTS.md`、`.gitignore`、`config.example.yaml`、`PLAN.md`、`ARCHITECTURE.md`）——L3 会实时读到红线，中途改规约会导致 L3/L2 正确停手、整轮零产出。确需改 → **先停线再改**。
+7. **L1 改配置模板前必须确认 schema 同步**：`config.example.yaml` 新增字段而 `app/config.py` 未同步时，主仓库 `<verify_cmd>` 会立刻全红（`unknown field`）；此类改动一律放进沙箱与代码一并验证。
+
+### 6.4 与用户的交互约定
+- 施工期间**用户可随时正常使用现有功能**（主仓库代码恒为上一个已验收版本）。
+- L1 派发时**必须告知用户**："本轮在沙箱施工，主仓库不受影响，可以正常聊天"。
+- 合并完成后 L1 通知用户实测。
+

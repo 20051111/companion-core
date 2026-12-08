@@ -14,7 +14,7 @@
 ### 0.2 范围（不做，留给后续版本）
 | 版本 | 内容 |
 | :--- | :--- |
-| v0.1（收尾补丁 S5.21） | 输出拆条兜底（`\n{2,}` → `\|\|\|` + `.strip()` + 去空），S6 前落地 |
+| v0.1（收尾补丁 S5.21 / S5.22） | 输出拆条兜底（`\n{2,}` → `\|\|\|` + `.strip()` + 去空）；归档备份与 `/evict` 强制执行（`window.archive_backups` 默认 5）；均 S6 前落地 |
 | v0.2（S7 / S8） | 上下文生命周期与记忆管线升级（KV Cache 保序校验 + 动态记忆区三件套 + 睡眠节律日结 & 日内高水位安全阀）、双通道原子化向量库（`events` + 豁免衰减 `glossary`）、MiniMax-M4 红线拦截、`memory/` 独立 Git 自动提交、Auto-Fallback |
 | v0.3（S9） | 睡眠状态机网关（全局单例锁、`AWAKE`/`SLEEPING`、`set_presence`、`pending_inbox` 防抖层阻塞队列）、QQ 网关、防抖合并、`\|\|\|` 拆条延迟队列、全模态直传、Paid Tier |
 | v0.4（S10） | 真实世界信号流（浙江天气/跑步/PC 深夜活跃暗线 + 真实 RSS/独立音乐源，替代假事件池）、`heartbeat.py` 主动唤醒 |
@@ -217,6 +217,7 @@
 - [x] S5.19 输入行接管（msvcrt）修复打字中途回复顶空行/吞名称
 - [x] S5.20 输入侧接管改默认关闭 + 输出侧原子写下沉回退路径
 - [x] S5.21 输出拆条兜底（`\n{2,}` → `|||` + `.strip()` + 去空，v0.1 收尾补丁）
+- [ ] S5.22 归档备份与 `/evict` 强制执行（先备份 → 移出活跃窗口 → 提纯入库；`window.archive_backups` 默认 5，v0.1 收尾补丁）
 - [ ] S6 端到端实测（integration，非 L3）
 - [ ] S7（v0.2）上下文生命周期与动态记忆区三件套（KV Cache 保序 + 睡眠节律日结 & 日内高水位安全阀）
 - [ ] S8（v0.2）双通道原子化向量库与词典自动化（`events` + 豁免衰减 `glossary`）
@@ -430,10 +431,26 @@
   3. 保持 D12 不变量：`raw_logs.jsonl` 的 `assistant` 行仍原样记录模型原始返回，拆条仅作用于返回值。
 - **验收断言**：覆盖 `\n|||`、`\n\n` 漏切、多连续空行 `\n\n\n`、段内单换行 `\n` 保留、纯空白片段过滤。
 
+### Stage 5.22 — 归档备份与 `/evict` 强制执行（v0.1 收尾补丁，插在 S6 之前）
+- **白名单**：`app/memory_pager.py`、`app/core.py`、`app/cli_chat.py`、`app/config.py`、`config.example.yaml`、`tests/test_memory_pager.py`、`tests/test_core.py`、`tests/test_config.py`（**本轮按 §6 施工隔离规范在沙箱内施工**；`config.example.yaml` 的模板改动与代码一并验证后 `git apply` 回主仓库）
+- **改动内容**：
+  1. **`/evict` 真正强制**：`MemoryPager.evict(*, force: bool = False)`——`force=True` 时**跳过 `should_evict()` 的 35k 门槛**直接切块归档；`CompanionCore.evict(force=...)` 透传；`cli_chat` 的 `/evict` 传 `force=True`；**自动换页路径（`core.py` 主链路与 `session.py`）保持 `force=False`**，仍受 35k 门槛约束。`find_boundary` 无断点 / 提纯失败时仍返回 `skipped`，不写坏库。
+  2. **归档三步顺序**：① **先备份**——切出的原始记录（`window[:cut.cut_index]`）在提纯入库**之前**原样写入 `memory/archive/raw_logs.<unix_ts>.jsonl`（每行一条 JSON，字段与 `raw_logs.jsonl` 完全一致：`msg_id` / `ts` / `role` / `text` / `media_refs`）；**备份失败 → 整个 evict 中止**，不推进游标、不入库。② **再移出活跃窗口**——仅推进 `active_cursor_id` 至断点处，**`raw_logs.jsonl` 只增不改、一个字节不删**（全量流水账可追溯）。③ **再提纯入库**——按现有去重覆盖规则写 `episodic.db`。
+  3. **备份滚动保留**：`config.yaml` 新增 `window.archive_backups`（**默认 5**）；**本轮同时在 `config.example.yaml` 补上该字段**，`app/config.py` 强校验为正整数；每次备份成功后清理 `memory/archive/` 中超出份数的**最旧**文件（按文件名时间戳）。
+  4. **顺手修 R7（模板启动即崩）**：`config.example.yaml` 的 `models.embedding` 改为 `intfloat/multilingual-e5-large`（fastembed 0.9.1 不支持 `BAAI/bge-m3`），**并同步修正 `tests/test_config.py` 中断言旧模板值的用例**（含 `test_all_template_values` 与禁 `baai` 字面量的用例），保证最终 `<verify_cmd>` 全绿。
+- **验收断言**：
+  1. `/evict` 在**未超 35k** 时也能切块归档（`force` 生效）；自动换页路径仍受 35k 门槛（未超阈值不切）。
+  2. 备份文件内容与切出的原始记录**逐行等价**；**备份先于入库与游标推进**（备份失败时游标与库均不变）。
+  3. 滚动保留：连续写入 `N+2` 份后，`memory/archive/` 只剩**最新 N 份**（`N = window.archive_backups`）。
+  4. evict 前后 `raw_logs.jsonl` 的**行数与内容完全不变**（只增不改红线）。
+  5. `window.archive_backups` 缺失 / 非正整数 / 非整数时，`app/config.py` 必须显式抛错（不得静默默认值）。
+  6. 现有测试全绿。
+- **红线**：`handle_turn` 契约一字不改；`raw_logs.jsonl` 只增不改；`app/session.py`、`app/llm.py`、`app/context_builder.py`、`app/retrieval.py`、`app/store.py` 不得改动；测试一律 `tmp_path`，**严禁读写真实 `memory/` 与 `data/`**；禁真实网络 / 真实 LLM / 加载 fastembed；不新增依赖。
+
 ### Stage 7 — 上下文生命周期与动态记忆区三件套（v0.2）
 - **预计白名单**：`app/context_builder.py`、`app/memory_pager.py`、`app/session.py`、`app/store.py`、`app/config.py`、`tests/test_context_builder.py`、`tests/test_memory_pager.py`
 - **改动内容**：
-  1. **Prompt 组装顺序巩固（保 KV Cache）**：固定按 `静态前缀（SOUL.md + USER.md）→ 动态记忆区 → 当日对话流水` 拼装，动态内容绝不前置。
+  1. **Prompt 组装顺序巩固（保 KV Cache）**：固定按 `静态前缀（SOUL.md + USER.md）→ 动态记忆区 → 当日对话流水` 拼装，动态内容绝不前置；同时评估取消对可信静态文件 `SOUL.md`/`USER.md` 的 `xml_escape`（仅对动态输入与召回转义，避免静态 XML 标签被转成 `&lt;` `&gt;`）。
   2. **动态记忆区三件套**：
      - `<recalled_memories>`：高相似度阈值召回，未命中留空，宁缺毋滥。
      - `<recent_sessions>`（近况连续性摘要）：固定拼入最近 1～3 次会话简短摘要，保跨天自然衔接。
