@@ -37,3 +37,7 @@ venv/
 
 # --- pi 本地会话配置（不入库） ---
 .pi/
+
+# --- LLBot 协议端（含登录态/Token/插件，严禁入库） ---
+llbot/
+config.yaml.bak*
