@@ -3,7 +3,7 @@
 ## 1. 系统定位与核心原则
 本系统是一个**单机运行、数据主权 100% 本地化**的长期 AI 伴侣后端。核心采用**“虚拟内存换页（35k 黄金窗口 + 15k 切块归档）+ 本地向量库 + 动态系统档案 + 双流异步代谢”**的极简架构，零重型框架依赖，聚焦解决长期对话中的三大痛点：**上下文腐烂（Context Rot）、人设漂移（Persona Drift）与延迟/成本失控**。
 
-- **协议无关核心：** 所有交互收敛至单一入口 `handle_turn(text: str, media: list | None = None) -> list[str]`，终端 CLI、QQ 网关等仅作为薄适配器。
+- **协议无关核心：** 所有交互收敛至单一入口 `handle_turn(text: str, media: list | None = None) -> list[str]`，终端 CLI、QQ 网关等仅作为薄适配器。**前端接入约定（v0.1.5 起）**：任何长期在线的前端（CLI / QQ 网关）一律经 `app/session.py::TurnCoordinator` 投递（`submit` → 防抖/合批/抢占 → `on_reply` / `on_error` 回调），**不得直接循环调用 `handle_turn`**（会绕开 S5.18 的合批与抢占机制）；`handle_turn` 保留为同步单轮契约（测试与一次性脚本用）。
 - **合规接入：** 默认使用 Google AI Studio 官方 API Key + 原生 `google-genai` SDK（前期 Free Tier 调试，正式期使用 Google AI Pro 附带每月 $10 Google Cloud Billing 抵扣金升入 Paid Tier 1）。严禁使用 CLI 子进程封装或第三方 OAuth 反代。
 - **主对话协议可切（D15）：** `models.main_chat_protocol` 决定主对话走 `google`（原生 SDK，默认）还是 `openai`（任意 OpenAI 兼容 `/chat/completions` 端点：DeepSeek / OpenRouter / Ollama / vLLM / Google 自家的 OpenAI 兼容层等）。切 `openai` 时 `endpoints.gemini` 必填。此开关用于接其他 API 做对比测试；全模态直读（v0.3）仅在 `google` 协议下可用。
 - **缓存优先：** 静态人设与档案锁死在上下文头部吃满 Prompt Cache；日常闲聊主循环默认不挂载任何工具 Schema。
@@ -60,7 +60,8 @@ companion-core/
     ├── heartbeat.py            # [v0.4/S10] 独立主动唤醒守护进程（APScheduler / Cron）
     ├── signals/                # [v0.4/S10] 真实世界信号适配器（本地天气/跑步/PC 活跃暗线 + RSS/独立音乐源）
     └── adapters/
-        └── qq_gateway.py       # [v0.3] QQ Bot WebSocket / OneBot v11（防抖合并 + ||| 拆条队列）
+        ├── __init__.py         # [v0.1.5] 空包标记
+        └── qq_gateway.py       # [v0.1.5] QQ Bot WebSocket / OneBot v11 薄适配器（OneBot 客户端 → TurnCoordinator.submit；on_reply → 逐气泡发送；拆条延迟队列；v0.3 加 S9 睡眠阻塞）
 ```
 
 ---
@@ -192,14 +193,20 @@ CREATE TABLE memories (
 - **已完成（S0–S5.20）：** `handle_turn` + `35k/15k` 换页 + GLM-5.4 提纯 + 三层漏斗检索 + XML 缓存锁死拼装 + 动态防抖/抢占协调层（`TurnCoordinator`）+ 终端原子输出与本地斜杠命令（`/stats`、`/evict`、`/search`、`/prompt`、`/history`）。
 - **收尾补丁（S5.21）：** 输出拆条兜底（`\n{2,}` → `|||` + `.strip()` + 去空），在 **S6 端到端实测**前落地。
 
+### v0.1.5：QQ 网关接入与 Windows 服务器部署（S5.25）
+- **定位：** v0.1 底座已经稳定、S6 真机实测通过之后，在动记忆管线（v0.2）之前，先把 **第二个前端** 接上并完成 **首次服务器部署**。目的：让 v0.2 起的所有 Stage 都能在真实长期在线的环境里验证（跨天摘要、睡眠节律等本地不可能测），同时把部署相关工作在本地做完，服务器只做 `git pull` + 重启。
+- **S5.25（QQ 网关薄适配器）：** 新建 `app/adapters/qq_gateway.py` + 入口 `app/qq_bot.py`，经 `TurnCoordinator` 投递（见 §1 前端接入约定）。QQ 侧只放行 **管理员账号** 的 **只读斜杠命令**（`/stats` `/search` `/history` `/prompt`），`/evict` `/exit` 等有副作用的命令 **QQ 侧禁用**（防止群里一条消息就归档记忆）。协议/框架选型与新增依赖由 L1 在派发前定死并写进 PLAN（候选：OneBot v11 via NapCat / Lagrange，或官方 Bot API）。
+- **部署约定（Windows 服务器）：** 记忆数据 `memory/` 在服务器上为生产数据，部署时即建 **独立 Git 仓库** + 计划任务自动 commit（从 v0.2 提前，不等 `async_worker.py`）；`config.yaml` 手动放置、不入库；`window.hard_limit / evict_target` 部署前改回生产值 `35000 / 15000`；服务化用 NSSM / 计划任务包裹 `qq_bot.py`（Linux 才用 systemd）。
+
 ### v0.2：记忆管线升级与异步代谢闭环（S7a / S8）
 - **S7a（KV Cache 保序 + 近况摘要）：** 巩固静态前缀顺序；`SOUL.md`/`USER.md` 不再 `xml_escape`（动态内容仍转义）；动态区落地 `<recent_sessions>`（退出时触发，不依赖状态机）。
 - **S8（双通道原子化向量库；**锚点路由保留**）：** 单次原子化 LLM 分流落盘 `events`（追加 + `chunk_id`/`ts` 邻域回捞）与 `glossary`（Upsert + 豁免衰减 + 前缀拼接），同表加 `channel` 列，预留 SQLite FTS5 / BM25 Hybrid Search。
 - 同步补齐 `memory/` 独立 Git 保护、MiniMax-M4 红线拦截与主链路 Auto-Fallback。
 
-### v0.3：睡眠状态机网关、QQ 接入与全模态拟人层（S9）
+### v0.3：睡眠状态机网关与全模态拟人层（S9 → S7b）
 - **S9（全局单例锁 + 真实睡眠阻塞）：** 在防抖（debounce）层前置挂载 `AWAKE`/`SLEEPING` 状态机与全局单例锁，向模型开放轻量工具 `set_presence(state="sleeping", wake_at=...)`；进入 `SLEEPING` 后前端消息不触发主 LLM，直接入 `pending_inbox` 队列，次日起床节点带时间戳打包消费。
-- 新增 `adapters/qq_gateway.py`（QQ Bot WebSocket / OneBot v11）、`|||` 拆条拟人延迟队列、全模态直传与 Paid Tier 1 监控。
+- **S7b（睡眠节律日结 + `<mood_momentum>` + 日内高水位安全阀）：** 依赖 S9；日结触发点从 S7a 的「退出时」扩展为「进入 `SLEEPING` 且静默后」（退出触发保留作兜底）。
+- **QQ 侧补齐：** 睡眠阻塞接入网关（`pending_inbox` 对 QQ 消息生效，晚安后不再随叫随到）、`|||` 拆条拟人延迟节奏调优、全模态直传（仅 `google` 协议）、Paid Tier 1 监控。
 
 ### v0.4：真实世界信号流与主动唤醒（S10）
 - **S10（真实信号替代假事件池）：** 接入两条真实数据流——**用户本地真实状态暗线**（浙江实时天气、跑步导出数据、PC 端深夜代码/构建活跃状态，低侵入注入避免监控感）+ **真实外部内容源**（符合她审美品味的真实 RSS 文章与独立音乐库），靠真实分享沉淀共同经历。

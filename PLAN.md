@@ -14,9 +14,10 @@
 ### 0.2 范围（不做，留给后续版本）
 | 版本 | 内容 |
 | :--- | :--- |
-| v0.1（收尾补丁 S5.21 / S5.22 / S5.23） | 输出拆条兜底（`\n{2,}` → `\|\|\|` + `.strip()` + 去空）；归档备份与 `/evict` 强制执行（`window.archive_backups` 默认 5）；归档配对档案（提纯可追溯，便于调 prompt）；均 S6 前落地 |
-| v0.2（S7a / S8 / S7b） | 上下文生命周期与记忆管线升级：**S7a** KV Cache 保序校验（取消 SOUL/USER 的 xml_escape）+ `<recent_sessions>` 近况摘要（退出时触发，不依赖状态机）；**S8** 双通道原子化向量库（`events` + 豁免衰减 `glossary`，同表加 `channel` 列）；**S7b**（S9 之后）睡眠节律日结 & `<mood_momentum>` & 日内高水位安全阀；MiniMax-M4 红线拦截、`memory/` 独立 Git 自动提交、Auto-Fallback |
-| v0.3（S9） | 睡眠状态机网关（全局单例锁、`AWAKE`/`SLEEPING`、`set_presence`、`pending_inbox` 防抖层阻塞队列）、QQ 网关、防抖合并、`\|\|\|` 拆条延迟队列、全模态直传、Paid Tier |
+| v0.1（收尾补丁 S5.21 / S5.22 / S5.23 / S5.24） | 输出拆条兜底（`\n{2,}` → `\|\|\|` + `.strip()` + 去空）；归档备份与 `/evict` 强制执行（`window.archive_backups` 默认 5）；归档配对档案（提纯可追溯，便于调 prompt）；噪音门误伤中文短词修复；均 S6 前落地 |
+| **v0.1.5（S5.25）** | **QQ 网关接入与 Windows 服务器首次部署**：新建 `app/adapters/qq_gateway.py` + 入口 `app/qq_bot.py`，经 `TurnCoordinator` 投递；管理员只读斜杠命令；`memory/` 独立 Git + 计划任务自动 commit（从 v0.2 提前）；`config.yaml` 改回生产阈值；服务化包裹。目的：让 v0.2 起的 Stage 在真实长期在线环境里验证，部署工作全在本地做完 |
+| v0.2（S7a / S8） | 上下文生命周期与记忆管线升级：**S7a** KV Cache 保序校验（取消 SOUL/USER 的 xml_escape）+ `<recent_sessions>` 近况摘要（退出时触发，不依赖状态机）；**S8** 双通道原子化向量库（`events` + 豁免衰减 `glossary`，同表加 `channel` 列）；MiniMax-M4 红线拦截、`async_worker.py`、主链路 Auto-Fallback |
+| v0.3（S9 → S7b） | 睡眠状态机网关（全局单例锁、`AWAKE`/`SLEEPING`、`set_presence`、`pending_inbox` 防抖层阻塞队列）+ QQ 侧睡眠阻塞接入；S7b 睡眠节律日结 & `<mood_momentum>` & 日内高水位安全阀；`\|\|\|` 拆条延迟节奏调优、全模态直传、Paid Tier |
 | v0.4（S10） | 真实世界信号流（浙江天气/跑步/PC 深夜活跃暗线 + 真实 RSS/独立音乐源，替代假事件池）、`heartbeat.py` 主动唤醒 |
 | v0.5 | Headless Docker + MCP 工具沙箱 |
 
@@ -221,9 +222,10 @@
 - [x] S5.23 归档配对档案（原料 + 提纯原始响应 + 入库事实同文件落盘，便于调提纯 prompt；`fast_worker_a` 默认 GLM-5.4，M4 需探活 ALIVE）—— **已完成** `829669f`（365 tests green）
 - [x] S5.24 噪音门误伤中文短词修复（“火星”“面馆”“git”被 `len<=4` 直接跳过检索；改为只拦纯语气词），沙箱 `wip/S5.24` 施工 —— **已完成** `2a920cd`（407 tests green）
 - [x] S6 端到端实测（integration，非 L3）—— **已完成（2026-12-08 用户真机实测，GLM-5.4 + Qwen3-Embedding-0.6B）**：evict 强制 / 自动换页（含积压兑底）/ 配对档案 / raw_logs 不删行 / 提纯质量（v4 prompt）/ `/search` 召回 / `sim_threshold` 校准 / `/prompt` 头部锁死 / 去重 update 全部通过；实测记录见 §4「S6 实测回填」
+- [ ] **S5.25（v0.1.5）QQ 网关薄适配器 + Windows 服务器首次部署**（新建 `app/adapters/qq_gateway.py` + `app/qq_bot.py`；经 `TurnCoordinator` 投递；管理员只读斜杠命令；`memory/` 独立 Git；服务化）—— 派发前需用户拍板协议选型 / 依赖授权 / 管理员 QQ 号
 - [ ] S7a（v0.2）KV Cache 保序校验（取消 SOUL/USER xml_escape）+ `<recent_sessions>` 近况摘要（退出时触发）
 - [ ] S8（v0.2）双通道原子化向量库（`events` + 豁免衰减 `glossary`；**锚点路由保留**）
-- [ ] S9（v0.3）睡眠状态机网关（全局单例锁 + `set_presence` + 防抖层 `pending_inbox` 阻塞）
+- [ ] S9（v0.3）睡眠状态机网关（全局单例锁 + `set_presence` + 防抖层 `pending_inbox` 阻塞 + QQ 侧接入）
 - [ ] S7b（v0.3，S9 之后）睡眠节律日结归档 + `<mood_momentum>` 情绪残余 + 日内高水位安全阀
 - [ ] S10（v0.4）真实世界信号流接入（本地状态暗线 + 真实 RSS/独立音乐源）
 
@@ -453,7 +455,7 @@
 
 ---
 
-## 8. 架构演进施工规划（四步融入：S5.21 & S7–S10）
+## 8. 架构演进施工规划（四步融入：S5.21 & S5.25 & S7–S10）
 
 > 将已拍板的 4 项工程架构改动纳入现有施工流水线，保持 v0.1 既有里程碑与测试隔离红线不被破坏。
 
@@ -526,6 +528,40 @@
   4. 混合：`"火星项目"` / `"git rebase"` 进入检索。
   5. 现有测试全绿（含 `test_noise_gate_boundary` 按新语义调整断言，但须保留原意图：噪音不触 store）。
 - **红线**：`handle_turn` 契约一字不改；`app/memory_pager.py`、`app/context_builder.py`、`app/store.py`、`app/cli_chat.py`、`config.example.yaml`、`config.yaml` 不得改动；测试一律 `tmp_path`；禁真实网络 / 真实 LLM / 加载 fastembed；不新增依赖。
+
+### Stage 5.25 — QQ 网关薄适配器 + Windows 服务器首次部署（v0.1.5，S6 之后、S7a 之前）
+- **动机**：v0.1 底座已稳定（S6 真机实测通过），下一阶段 v0.2 的跨天摘要、睡眠节律等特性需要**真实长期在线**才能验证，本地敲终端不可能测。因此在动记忆管线之前先把第二个前端接上并完成首次部署；部署相关工作全部在本地做完，服务器只做 `git pull` + 重启。
+- **架构前提（已核实 2026-12-08）**：`app/session.py::TurnCoordinator` 已是前端无关的协调层（`submit(text, media)` / `flush()` / `barrier()` / `close()` / `is_busy()` + `on_user_message` / `on_reply` / `on_error` 三回调；`_log_lock` 与 `_lock` 不嵌套；`on_reply` / `on_error` 在 worker 线程执行且 `_notify` 已包 try/except）。QQ 网关只需把 QQ 事件投递到 `submit`、把 `on_reply` 的气泡列表发回 QQ。
+- **派发前用户必答（不定下来 L1 不拆单）**：
+  1. **协议/框架选型**：OneBot v11（NapCat / Lagrange 等实现，普通 QQ 号登录，非官方）还是官方 QQ Bot API（需机器人资质，审核周期长）？
+  2. **新增依赖授权**：任一方案都要装 SDK（候选 `websockets` + 自写 OneBot 客户端 / `botpy` / `nonebot2` 等），需用户明确授权并写进本节白名单下方「依赖」行。
+  3. **管理员 QQ 号**：斜杠命令只响应该账号；建议同时配置「只响应私聊」或「只响应指定群」白名单，避免陌生人消耗额度。
+- **白名单**：`app/adapters/__init__.py`（新建）、`app/adapters/qq_gateway.py`（新建）、`app/qq_bot.py`（新建，入口脚本）、`app/config.py`、`config.example.yaml`、`tests/test_qq_gateway.py`（新建）、`tests/test_config.py`。**不动**：`app/session.py`、`app/core.py`、`app/cli_chat.py`、`app/llm.py`、`app/context_builder.py`、`app/retrieval.py`、`app/store.py`、`app/memory_pager.py`、`app/rawlog.py`。
+- **依赖**：<待用户授权后填写；原则：最小化，优先仅 `websockets` 一个传递依赖>
+- **改动内容**：
+  1. **配置**：`config.example.yaml` 新增 `qq:` 组（叶子数相应增加，`tests/test_config.py` 口径同步）：`enabled: false`（默认关，部署时显式开）、`admin_user_ids: []`（管理员 QQ 号列表）、`allow_private: true`、`allow_group_ids: []`（空 = 不响应任何群）、`onebot.ws_url`（如 `ws://127.0.0.1:3001`）、`onebot.access_token: ""`、`reply_delay_seconds: 1.5`（拆条发送间隔基线）、`reply_delay_jitter: 0.8`（随机抖动上限）。`app/config.py` 建冻结 dataclass `QQCfg` 强校验（`ws_url` 非空且以 `ws://` 或 `wss://` 开头；`reply_delay_*` 非负）。
+  2. **`app/adapters/qq_gateway.py`**：
+     - `QQGateway(core, cfg, *, sleep=time.sleep, ws_factory=None)`：构造时创建 `TurnCoordinator(core, base_window=cfg.qq.debounce_window, on_reply=self._send_bubbles, on_error=self._send_error)`；`ws_factory` 为注入点（测试传假 WebSocket，零网络）。
+     - **入站**：解析 OneBot 事件 → 仅处理 `message_type ∈ {private, group}` 且通过白名单（`allow_private` / `allow_group_ids` / 发送者是否管理员）→ 文本以 `/` 开头且发送者是管理员 → 走只读命令（见下）；否则 `coordinator.submit(text, media)`。非白名单消息**静默丢弃并记日志**，不回复（避免陌生人探测）。
+     - **出站**：`_send_bubbles(bubbles: list[str])` 按顺序逐条发送，每条之间 `sleep(reply_delay ± jitter)`；`_send_error(text)` 发送一条「刚才出了点问题，稍后再试」的固定文案 + 日志（不向 QQ 泄露异常细节）。
+     - **只读命令**：管理员发 `/stats` `/search <kw>` `/history [n]` `/prompt` → 先 `coordinator.barrier()` 排空在途轮次，再调用 `core` 上对应方法（复用 `cli_chat.py` 已暴露的格式化函数，不复制逻辑），结果以纯文本发回；**`/evict` `/reset` `/exit` 在 QQ 侧禁用**，回复固定文案「QQ 侧不支持该命令」。
+     - **媒体**：OneBot 的 `[CQ:image,file=...]` → 落盘到 `memory/media/` 后以路径列表传入 `submit(media=[...])`（遵守 D10：只存路径不存 Base64）。
+     - **断线重连**：WebSocket 断开后指数退避重连（1s → 2s → … → 上限 60s），重连期间 `submit` 仍可落盘（`TurnCoordinator` 自身不依赖网络）。
+  3. **`app/qq_bot.py`（入口）**：加载配置 → `build_core`（复用 `cli_chat.build_core`，或把装配逻辑抽到可共用的位置；若需改 `cli_chat.py` 则停手上报）→ `QQGateway(...)` → `gateway.run()` 阻塞直到 Ctrl-C → `coordinator.close()`。
+  4. **Windows 服务器部署（本地准备好，服务器只执行）**：
+     - `deploy/windows/install.ps1`（新建，不入 Stage 白名单也可由 L1 直接落地）：创建计划任务 `CompanionQQBot`，开机自启、崩溃重启，执行 `.venv\Scripts\python.exe app\qq_bot.py`，工作目录为仓库根。
+     - `deploy/windows/memory_backup.ps1`：`memory/` 独立 Git 仓库初始化 + `git add -A && git commit -m "auto <ts>"`，由计划任务每小时跑一次（`memory/` 内已建 `.git`，主仓库 `.gitignore` 仍忽略它）。
+     - 部署清单（写进本节）：`git pull` → 放 `config.yaml`（生产阈值 `35000 / 15000`，`qq.enabled: true`）→ `uv` 装依赖 → 注册计划任务 → 启动 → 用管理员 QQ 发 `/stats` 验证。
+- **验收断言**：
+  1. **零网络**：全部单测用假 WebSocket / `FakeClient`，conftest 网络阻断不触发；真实连接仅 integration。
+  2. **投递契约**：假 WebSocket 收到一条合法私聊消息 → `coordinator.submit` 被调用恰 1 次且文本相等；`FakeClient` 返回 `"a|||b"` → 假 WebSocket 发送恰 2 条消息、顺序正确、间隔 ≥ `reply_delay - jitter`（用注入的 `sleep` 记录调用序列断言）。
+  3. **白名单**：非管理员群消息 / `allow_group_ids` 之外的群 / `allow_private=false` 时的私聊 → `submit` 调用计数 0，且不发送任何消息。
+  4. **只读命令**：管理员 `/stats` → 先 `barrier` 再发回含「活跃窗口 token」等三项的结果，`FakeClient` 调用增量 0；管理员 `/evict` → 回复「QQ 侧不支持」且 `core.evict` 未被调用；非管理员发 `/stats` → 当普通消息进 `submit`（不执行命令）。
+  5. **错误隔离**：`on_error` 触发 → 发送固定文案，文案不含异常类名/堆栈；`FakeClient` 抛异常不杀进程、下一条消息仍能正常处理。
+  6. **配置强校验**：`qq.ws_url` 为空或非 `ws://`/`wss://` → `ConfigError`；`reply_delay_seconds < 0` → `ConfigError`；`enabled=false` 时 `qq_bot.py` 启动直接退出并提示（不建连接）。
+  7. **媒体不读文件**：CQ 码图片落盘后传入 `submit` 的是路径字符串（与 D10 一致，`raw_logs.jsonl` 中 `media_refs` 不含 Base64）。
+  8. 现有测试全绿；`handle_turn` 签名一字不改；`app/session.py` 一字不改。
+- **停手上报条件**：需要改 `app/session.py` / `core.py` / `cli_chat.py`（如装配逻辑无法复用）；选型 SDK 与 `websockets` 事件模型冲突导致无法注入假 WebSocket；OneBot 实现的真实事件格式与任务单假设不符。
 
 ### Stage 7a — KV Cache 保序校验 + `<recent_sessions>` 近况摘要（v0.2，不依赖状态机）
 - **白名单**：`app/context_builder.py`、`app/session_digest.py`（**新建**）、`app/cli_chat.py`、`tests/test_context_builder.py`、`tests/test_session_digest.py`（**新建**）
