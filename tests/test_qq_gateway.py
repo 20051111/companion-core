@@ -22,13 +22,13 @@ from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK, Inv
 
 from app import qq_bot
 from app.adapters.qq_gateway import QQGateway
-from app.cli_chat import PURIFY_INSTRUCTION
+from app.cli_chat import PURIFY_INSTRUCTION, format_evict
 from app.config import ConfigError, load_config
 from app.context_builder import ContextBuilder
 from app.core import CompanionCore, CoreError
 from app.embedder import FakeEmbedder
 from app.llm import FakeClient
-from app.memory_pager import MemoryPager
+from app.memory_pager import EvictResult, MemoryPager
 from app.rawlog import RawLog
 from app.retrieval import Retriever
 from app.store import Store
@@ -238,6 +238,7 @@ def test_admin_commands_barrier_precedes_send(make_core, attach, monkeypatch):
     gateway, ws, _ = attach(core)
     order = []
     barrier, send = gateway.coordinator.barrier, ws.send
+    evict_calls = []
 
     def record_barrier():
         order.append("barrier")
@@ -247,17 +248,143 @@ def test_admin_commands_barrier_precedes_send(make_core, attach, monkeypatch):
         order.append("send")
         send(payload)
 
+    def fake_evict(*, force=False):
+        evict_calls.append(force)
+        return EvictResult(
+            cut=None, evicted_count=0, inserted_ids=(), updated_ids=(), skipped=True,
+            reason="below threshold", backup_path=None,
+        )
+
     monkeypatch.setattr(gateway.coordinator, "barrier", record_barrier)
     monkeypatch.setattr(ws, "send", record_send)
-    monkeypatch.setattr(core, "evict", lambda: pytest.fail("/evict must never call core.evict"))
+    monkeypatch.setattr(core, "evict", fake_evict)
     _wait_for(lambda: _receive(gateway, _event(text="/stats")))
     assert order == ["barrier", "send"]
     assert all(field in _replies(ws)[0] for field in ("window_tokens:", "active_cursor_id:", "memory_count:"))
-    for command in ("/evict", "/reset", "/stop", "/exit", "/quit"):
-        _wait_for(lambda: _receive(gateway, _event(text=command)))
-        assert "QQ 侧不支持该命令" in _replies(ws)[-1]
+    _wait_for(lambda: _receive(gateway, _event(text="/evict")))
+    assert evict_calls == [True]
+    for command in ("/reset", "/stop", "/foo"):
+        _wait_for(lambda command=command: _receive(gateway, _event(text=command)))
+        assert _replies(ws)[-1].startswith("未知命令：")
+        assert command in _replies(ws)[-1]
     assert core.client.calls == 0
     assert core.history() == []
+
+
+def test_admin_evict_forces_and_formats(make_core, attach, monkeypatch):
+    core = make_core()
+    gateway, ws, _ = attach(core)
+    result = EvictResult(
+        cut=None, evicted_count=0, inserted_ids=(), updated_ids=(), skipped=True,
+        reason="below threshold", backup_path=None,
+    )
+    calls = []
+
+    def fake_evict(*, force=False):
+        calls.append(force)
+        return result
+
+    monkeypatch.setattr(core, "evict", fake_evict)
+    _receive(gateway, _event(text="/evict"))
+    assert calls == [True]
+    assert _replies(ws) == [format_evict(result)]
+
+
+@pytest.mark.parametrize("command", ["/exit", "/quit"])
+def test_admin_exit_notifies_then_stops_in_background(make_core, attach, monkeypatch, command):
+    core = make_core()
+    sleep = RecordingSleep()
+    gateway, ws, _ = attach(core, sleep=sleep)
+    stops = []
+    stopped = threading.Event()
+
+    def fake_stop():
+        stops.append(threading.current_thread().name)
+        gateway._stopped = True
+        gateway._stop_event.set()
+        stopped.set()
+
+    monkeypatch.setattr(gateway, "stop", fake_stop)
+    send = ws.send
+    observed_stops = []
+
+    def record_send(payload):
+        if json.loads(payload)["params"]["message"] == "QQ 网关已停止":
+            observed_stops.append(len(stops))
+        send(payload)
+
+    monkeypatch.setattr(ws, "send", record_send)
+    _receive(gateway, _event(text=command))
+    assert _replies(ws) == ["QQ 网关已停止"]
+    assert observed_stops == [0]
+    assert stopped.wait(5)
+    assert stops == ["qq-exit"]
+    assert sleep.calls == [0.5]
+    assert _wait_for(gateway.run) == 0
+
+
+def test_admin_exit_thread_error_is_isolated(make_core, attach, monkeypatch):
+    core = make_core()
+    sleep = RecordingSleep()
+    gateway, ws, _ = attach(core, sleep=sleep)
+    failure_logged = threading.Event()
+
+    def failing_stop():
+        raise RuntimeError("stop failed")
+
+    def record_exception(message):
+        if message == "delayed QQ gateway stop failed":
+            failure_logged.set()
+
+    monkeypatch.setattr(gateway, "stop", failing_stop)
+    monkeypatch.setattr("app.adapters.qq_gateway.logger.exception", record_exception)
+    _receive(gateway, _event(text="/exit"))
+    assert failure_logged.wait(5)
+    assert sleep.calls == [0.5]
+    _receive(gateway, _event(text="/stats"))
+    assert "window_tokens:" in _replies(ws)[-1]
+
+
+@pytest.mark.parametrize("command", ["/evict", "/exit"])
+def test_non_admin_evict_exit_is_normal_chat(make_core, attach, monkeypatch, command):
+    core = make_core(admin=(1,), allow_group_ids=(99,))
+    gateway, ws, _ = attach(core)
+    evict_calls, stop_calls = [], []
+    monkeypatch.setattr(core, "evict", lambda **kwargs: evict_calls.append(kwargs))
+    monkeypatch.setattr(gateway, "stop", lambda: stop_calls.append(True))
+    _receive(gateway, _event(user_id=2, text=command, message_type="group", group_id=99))
+    _wait_for(gateway.coordinator.barrier)
+    assert [item.text for item in core.history() if item.role == "user"] == [command]
+    assert _replies(ws) == ["ok"]
+    assert evict_calls == []
+    assert stop_calls == []
+
+
+def test_admin_exit_notifies_group_when_from_group(make_core, attach, monkeypatch):
+    core = make_core(allow_group_ids=(99,))
+    gateway, ws, _ = attach(core)
+    stopped = threading.Event()
+    monkeypatch.setattr(gateway, "stop", stopped.set)
+    _receive(gateway, _event(user_id=1, text="/exit", message_type="group", group_id=99))
+    assert stopped.wait(5)
+    assert len(_actions(ws)) == 1
+    assert _actions(ws)[0]["action"] == "send_group_msg"
+    assert _actions(ws)[0]["params"] == {"group_id": 99, "message": "QQ 网关已停止"}
+
+
+def test_admin_evict_core_error_keeps_process_alive(make_core, attach, monkeypatch, caplog):
+    core = make_core()
+    gateway, ws, _ = attach(core)
+
+    def fail_evict(*, force=False):
+        raise CoreError("secret diagnostic")
+
+    monkeypatch.setattr(core, "evict", fail_evict)
+    _receive(gateway, _event(text="/evict"))
+    assert _replies(ws) == ["刚才出了点问题，稍后再试"]
+    assert "secret diagnostic" in caplog.text
+    _receive(gateway, _event(text="/stats"))
+    assert "window_tokens:" in _replies(ws)[-1]
 
 
 @pytest.mark.parametrize(("options", "event"), [
@@ -276,6 +403,8 @@ def test_non_admin_command_is_normal_chat(make_core, attach, options, event):
 def test_command_formats_and_history_cap(make_core, attach, monkeypatch):
     core = make_core()
     gateway, ws, _ = attach(core)
+    evict_calls = []
+    monkeypatch.setattr(core, "evict", lambda **kwargs: evict_calls.append(kwargs))
     core.ingest_user("history sample")
     limits = []
     history = core.history
@@ -295,12 +424,16 @@ def test_command_formats_and_history_cap(make_core, attach, monkeypatch):
         "/history": "history sample",
         "/prompt": "system_instruction:",
         "/unknown args": "未知命令：/unknown",
+        "/reset": "未知命令：/reset",
+        "/stop": "未知命令：/stop",
     }
     for command, expected in cases.items():
         _wait_for(lambda: _receive(gateway, _event(text=command)))
         assert expected in _replies(ws)[-1]
     assert limits == [5, 500, 20]
     assert core.client.calls == 0
+    assert evict_calls == []
+    assert gateway._stop_scheduled is False
 
 
 def test_command_error_details_stay_in_logs(make_core, attach, monkeypatch, caplog):
