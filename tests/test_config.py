@@ -104,7 +104,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "models.fast_worker_b": "",
         "models.main_chat_protocol": "google",
         "models.disable_thinking_kwargs": True,
-        "models.embedding": "intfloat/multilingual-e5-large",
+        "models.embedding": "Qwen/Qwen3-Embedding-0.6B",
         "window.hard_limit_tokens": 35000,
         "window.evict_target_tokens": 15000,
         "window.token_estimator": "tiktoken",
@@ -155,7 +155,7 @@ def test_archive_backups_validation(_mutate, value, message):
 
 def test_template_embedding_is_supported_by_fastembed(example_yaml_path):
     text = example_yaml_path.read_text(encoding="utf-8")
-    assert "intfloat/multilingual-e5-large" in text
+    assert "Qwen/Qwen3-Embedding-0.6B" in text
     assert "bge-m3" not in text.lower()
     assert "baai" not in text.lower()
 
