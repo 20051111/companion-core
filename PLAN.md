@@ -14,7 +14,7 @@
 ### 0.2 范围（不做，留给后续版本）
 | 版本 | 内容 |
 | :--- | :--- |
-| v0.1（收尾补丁 S5.21 / S5.22） | 输出拆条兜底（`\n{2,}` → `\|\|\|` + `.strip()` + 去空）；归档备份与 `/evict` 强制执行（`window.archive_backups` 默认 5）；均 S6 前落地 |
+| v0.1（收尾补丁 S5.21 / S5.22 / S5.23） | 输出拆条兜底（`\n{2,}` → `\|\|\|` + `.strip()` + 去空）；归档备份与 `/evict` 强制执行（`window.archive_backups` 默认 5）；归档配对档案（提纯可追溯，便于调 prompt）；均 S6 前落地 |
 | v0.2（S7 / S8） | 上下文生命周期与记忆管线升级（KV Cache 保序校验 + 动态记忆区三件套 + 睡眠节律日结 & 日内高水位安全阀）、双通道原子化向量库（`events` + 豁免衰减 `glossary`）、MiniMax-M4 红线拦截、`memory/` 独立 Git 自动提交、Auto-Fallback |
 | v0.3（S9） | 睡眠状态机网关（全局单例锁、`AWAKE`/`SLEEPING`、`set_presence`、`pending_inbox` 防抖层阻塞队列）、QQ 网关、防抖合并、`\|\|\|` 拆条延迟队列、全模态直传、Paid Tier |
 | v0.4（S10） | 真实世界信号流（浙江天气/跑步/PC 深夜活跃暗线 + 真实 RSS/独立音乐源，替代假事件池）、`heartbeat.py` 主动唤醒 |
@@ -218,6 +218,7 @@
 - [x] S5.20 输入侧接管改默认关闭 + 输出侧原子写下沉回退路径
 - [x] S5.21 输出拆条兜底（`\n{2,}` → `|||` + `.strip()` + 去空，v0.1 收尾补丁）
 - [x] S5.22 归档备份与 `/evict` 强制执行（先备份 → 移出活跃窗口 → 提纯入库；`window.archive_backups` 默认 5，v0.1 收尾补丁）—— **已完成** `a59dfac`（353 tests green），首次走 worktree 沙箱施工
+- [ ] S5.23 归档配对档案（原料 + 提纯原始响应 + 入库事实同文件落盘，便于调提纯 prompt；`fast_worker_a` 默认 GLM-5.4，M4 需探活 ALIVE）
 - [ ] S6 端到端实测（integration，非 L3）
 - [ ] S7（v0.2）上下文生命周期与动态记忆区三件套（KV Cache 保序 + 睡眠节律日结 & 日内高水位安全阀）
 - [ ] S8（v0.2）双通道原子化向量库与词典自动化（`events` + 豁免衰减 `glossary`）
@@ -457,6 +458,35 @@
   5. `window.archive_backups` 缺失 / 非正整数 / 非整数时，`app/config.py` 必须显式抛错（不得静默默认值）。
   6. 现有测试全绿。
 - **红线**：`handle_turn` 契约一字不改；`raw_logs.jsonl` 只增不改；`app/session.py`、`app/llm.py`、`app/context_builder.py`、`app/retrieval.py`、`app/store.py` 不得改动；测试一律 `tmp_path`，**严禁读写真实 `memory/` 与 `data/`**；禁真实网络 / 真实 LLM / 加载 fastembed；不新增依赖。
+
+### Stage 5.23 — 归档配对档案与提纯可追溯（v0.1 收尾补丁，插在 S6 之前）
+- **动机（用户实测反馈）**：S5.22 落地后首次 `/evict` 切出 8 条对话，提纯只产出 1 条且是「用户尚未说明…」这类**元信息**，真正的事实（用户在开发火星项目、浙江湿冷等）全部漏提；而 `_purify()` 的**原始响应既不落盘也不记日志**，无法判断是「模型没提」还是「校验器丢了候选」，也无法 A/B 对比 prompt 改动。用户要求：**提取后的原子事实与切下来的原料放在同一个文件里储存，方便调 prompt。**
+- **白名单**：`app/memory_pager.py`、`tests/test_memory_pager.py`、`tests/test_core.py`（仅端到端断言）
+- **改动内容**：
+  1. **备份格式升级为配对档案**：文件改为 `memory/archive/<unix_ts>[-<n>].json`（**单个 JSON 文件**，不再是 jsonl；同秒冲突仍用 `-<n>` 后缀；S5.22 已生成的 `raw_logs.<ts>.jsonl` 不迁移、不删除），结构固定为：
+     ```json
+     {
+       "archived_at": <int>, "cut_msg_id": <int>, "evicted_count": <int>,
+       "model": "<fast_worker_a 模型名>", "purify_instruction_sha": "<PURIFY_INSTRUCTION 的 sha256 前 12 位>",
+       "messages": [ {"msg_id","ts","role","text","media_refs"}, ... ],   // 原料，原样
+       "purify_raw": "<模型原始响应字符串，未解析>",
+       "facts": [ {"fact","category","importance","stamped","inserted_id","dedup": "insert"|"update"} ],
+       "purify_error": null | "<失败原因>"
+     }
+     ```
+  2. **写入时序（保证原料不丢）**：`_write_backup` 先写**只含 `messages` 的占位档案**（`facts: []`、`purify_raw: null`、`purify_error: null`，原子写 + fsync）→ 提纯 → 入库事务提交后**回填** `purify_raw` / `facts` / `purify_error` 并再次原子写。**备份失败仍中止 evict**（与 S5.22 一致）；`purify_failed` 时档案保留（`purify_error` 有值），游标不推进。
+  3. **`_purify()` 返回值扩展**：除规范化事实列表外，同时返回**原始响应字符串**（内部用，不改公开签名语义）；`PURIFY_INSTRUCTION` 的 sha 指纹由调用方计算后写入档案。
+  4. **滚动保留不变**：`_prune_backups` 对 `.json` 档案按 `(ts, n)` 排序，保留 `window.archive_backups` 份；旧的 `raw_logs.*.jsonl` 若也在 `archive/` 内，**不纳入新命名规则的淘汰**（只按新档案计数），避免误删 S5.22 产物。
+  5. **`EvictResult.backup_path`** 仍指向档案路径；`format_evict` 输出不变。
+- **验收断言**：
+  1. 成功 evict 后档案结构完整：`messages` 与切出 chunk **逐条等价**；`purify_raw` 为模型原始响应；`facts` 与入库结果一致（`inserted_id` / `dedup` 对得上）。
+  2. `purify_failed` 时档案存在、`messages` 完整、`purify_error` 非空、`facts: []`，且游标与库未变。
+  3. 备份写入失败 → 整个 evict 中止（无半写文件）。
+  4. 滚动保留：连续 `N+2` 次后只剩最新 `N` 份 `.json` 档案；同目录下的旧 `raw_logs.*.jsonl` **不被删除**。
+  5. `purify_instruction_sha` 随 `PURIFY_INSTRUCTION` 变化而变化（换 prompt 一眼可分）。
+  6. 现有测试全绿。
+- **红线**：`handle_turn` 契约一字不改；`raw_logs.jsonl` 只增不改；`app/session.py`、`app/llm.py`、`app/context_builder.py`、`app/retrieval.py`、`app/store.py`、`app/cli_chat.py` 不得改动（**`PURIFY_INSTRUCTION` 本轮不动**，等用户看到配对档案、攒够样本后再针对性改，避免拍脑袋）；测试一律 `tmp_path`；禁真实网络 / 真实 LLM / 加载 fastembed；不新增依赖。
+- **配套架构变更（L1 已落 ARCHITECTURE §2.1）**：`fast_worker_a` **默认 GLM-5.4**；`MiniMax-M4` 仅作可选替代，必须 `pi-probe` 返回 `ALIVE` 才可启用，`NOKEY`/`AUTH` 一律回退 GLM。用户 `config.yaml` 当前把 `fast_worker_a` 路由到 M4 且该通道 2026-12-08 多次 `NOKEY`，**S6 实测前应改回 GLM-5.4**。
 
 ### Stage 7 — 上下文生命周期与动态记忆区三件套（v0.2）
 - **预计白名单**：`app/context_builder.py`、`app/memory_pager.py`、`app/session.py`、`app/store.py`、`app/config.py`、`tests/test_context_builder.py`、`tests/test_memory_pager.py`

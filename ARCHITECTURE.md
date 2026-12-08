@@ -15,9 +15,15 @@
 | 任务角色 | 指定模型 / 引擎 | 调用时机 | 关键配置与职责边界 |
 | :--- | :--- | :--- | :--- |
 | **Main Chat** | **Gemini 4 Hydrogen**（默认）或任意 OpenAI 兼容模型（`main_chat_protocol: openai`） | 同步（主对话） | `google` 协议：原生 `google-genai` SDK，`system_instruction` 独占最高权重，**关闭 Thinking** 保秒回与全模态（图/音/视频）直读；`openai` 协议：走 `OpenAICompatClient`，`reasoning_effort="none"` + `extra_body.thinking.type="disabled"` 显式关 Thinking（严格服务商可设 `models.disable_thinking_kwargs: false` 关闭这两个参数） |
-| **Fast Worker A（重文本代谢）** | **GLM-5.4** | 异步（换页/周期） | 显式关闭深度思考（`thinking: disabled` / `reasoning_effort: none`）；负责 15k 切块原子事实提纯与 `USER.md` 周期蒸馏合并 |
+| **Fast Worker A（重文本代谢）** | **GLM-5.4**（默认）；**MiniMax-M4 仅作可选替代**，且必须 `pi-probe coreloop/MiniMax-M4` 返回 `ALIVE` 才可启用（`NOKEY` / `AUTH` 一律回退 GLM-5.4，见 §2.1） | 异步（换页/周期） | 显式关闭深度思考（`thinking: disabled` / `reasoning_effort: none`）；负责 15k 切块原子事实提纯与 `USER.md` 周期蒸馏合并 |
 | **Fast Worker B（高频嗅探/灾备）** | **MiniMax-M4** | 异步每轮 / 熔断降级 | 显式关闭深度思考；负责每轮红线/黑话实时嗅探，并作为主对话 Auto-Fallback 灾备（降级时自动剥离非文本二进制流并附加文本提示） |
 | **Embedding** | **BAAI/bge-m3** | 同步检索 & 异步入库 | 本地 CPU 运行 `fastembed`（或 `sentence-transformers`），编码为 L2 归一化向量存入 SQLite |
+
+### 2.1 Fast Worker A 通道选择规则（S5.23 定）
+- `config.yaml` 的 `models.fast_worker_a` **默认填 GLM-5.4**，与上表一致。
+- 若用户希望改用 `MiniMax-M4`（例如 GLM 通道不可用），必须先 `bash ~/.pi/agent/bin/pi-probe coreloop/MiniMax-M4` 探活：**`ALIVE` 才允许切换**；`NOKEY`（503 / No active API keys / 429 / 额度耗尽）或 `AUTH`（401 / 403）**一律不得使用，保持 GLM-5.4**；`UNSTABLE` 可间隔 30～60 秒重试至多 3 次。
+- 判定口径与全局铁律 §3.1 一致，不凭历史日志或旧会话推断。
+- 提纯质量调试期间（S5.23 配对档案落地后）换模型属于**实验变量**：同一批原料下换模型前先保留旧模型档案，便于对比。
 
 ---
 
