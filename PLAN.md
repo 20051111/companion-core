@@ -224,7 +224,7 @@
 - [x] S5.24 噪音门误伤中文短词修复（“火星”“面馆”“git”被 `len<=4` 直接跳过检索；改为只拦纯语气词），沙箱 `wip/S5.24` 施工 —— **已完成** `2a920cd`（407 tests green）
 - [x] S6 端到端实测（integration，非 L3）—— **已完成（2026-12-08 用户真机实测，GLM-5.4 + Qwen3-Embedding-0.6B）**：evict 强制 / 自动换页（含积压兑底）/ 配对档案 / raw_logs 不删行 / 提纯质量（v4 prompt）/ `/search` 召回 / `sim_threshold` 校准 / `/prompt` 头部锁死 / 去重 update 全部通过；实测记录见 §4「S6 实测回填」
 - [x] **S5.25（v0.1.5）QQ 网关薄适配器**（新建 `app/adapters/qq_gateway.py` + `app/qq_bot.py`；经 `TurnCoordinator` 投递；管理员只读斜杠命令；本机 LLBot 全链路联调）—— **已完成 `d10adb7`（498 tests green）+ 本机联调通过（2026-12-08 21:46，用户小号 3559448155 登录 LLBot，大号 2317407549 发 /stats、4 轮聊天、1 张图片全部走通）** —— **已完成（沙箱 commit `0dfd5af`，498 tests green）**；本机联调待用户 + L1 执行
-- [ ] S5.25b（v0.1.5 补丁）QQ 侧开放全部管理员命令（`/evict` 透传 `force=True` 复用 `format_evict`；`/exit` `/quit` 发「QQ 网关已停止」后独立线程延迟 0.5s `stop()`；删除「QQ 侧不支持该命令」；`/reset` `/stop` 不造、落「未知命令」）—— **已完成（沙箱 `9dafc2f`，506 tests green）**，待 L1 `git apply` 回主仓库
+- [x] S5.25b（v0.1.5 补丁）QQ 侧开放全部管理员命令（`/evict` 透传 `force=True` 复用 `format_evict`；`/exit` `/quit` 发「QQ 网关已停止」后独立线程延迟 0.5s `stop()`；删除「QQ 侧不支持该命令」；`/reset` `/stop` 不造、落「未知命令」）—— **已完成（沙箱 `9dafc2f`，506 tests green）**，主仓库已 apply，3 轮 506 green
 - [ ] S5.26（v0.1.5）Windows 服务器**实机**部署（脚本已入库 `e397f73`：`deploy/windows/{install,memory_backup,uninstall}.ps1` + `deploy/README.md`；服务器上按清单执行 + 管理员 QQ 发 `/stats` 验收）—— **S5.25 本机联调通过后**由用户执行
 - [ ] S7a（v0.2）KV Cache 保序校验（取消 SOUL/USER xml_escape）+ `<recent_sessions>` 近况摘要（退出时触发）
 - [ ] S8（v0.2）双通道原子化向量库（`events` + 豁免衰减 `glossary`；**锚点路由保留**）
@@ -349,13 +349,22 @@
   - **落位**：LLBot 从 `.tmp/` 搬到 **`<repo_root>/llbot/`**（`.gitignore` 已忽略，含登录态/Token/插件）；新增 **`启动QQ机器人.bat`**（GBK + CRLF，与 `启动聊天.bat` 同款；先起 LLBot 核心再起网关，关窗口即停）；`config.yaml.bak-pre-qq` 备份已忽略。**用户不在时网关与 LLBot 均已停止**，用户自行双击 bat 启动。
   - **S5.26 前置补充**：服务器上 LLBot 需同一 Auth Token 文件 + 重新扫码（快速登录态不跨设备）；`deploy/README.md` 待补 LLBot CLI 启动方式与 WebUI Token 哈希鉴权说明。
 
+**S5.25b QQ 侧开放全部管理员命令（`L1-20261208-220036-S5.25b`）—— L1 验收记录（沙箱 `wip/S5.25b` → 沙箱 commit `9dafc2f` → 主仓库 apply）**
+
+- **需求来源**：S5.25 联调通过后用户问「QQ 不支持 evict 吗」，L1 解释是防误触的保守默认；用户拍板「你把所有指令都开放，我不在群里用」——**不加开关**，QQ 侧管理员命令与终端对等。**事实基线核实**：CLI 实际只有 6 个命令（`/stats /search /history /prompt /evict /exit`），`/reset` `/stop` **从未实现**（PLAN §6.4C 是设计稿，S5.18 记录「未新增」），本轮**不造新命令**。
+- **范围**：白名单 2 文件全部命中、零越界（`+171 / −11`）；`config.py` / `config.example.yaml` / `session.py` / `core.py` / `cli_chat.py` / `qq_bot.py` **零 diff**，叶子数不变 52。
+- **实现**（仅 `qq_gateway.py` +37）：import `format_evict`（复用，不复制）；`/evict` → `format_evict(core.evict(force=True))`（与 CLI 口径一致，`PagerError` 由 `core.evict` 包成 `CoreError` 走既有兜底）；`/exit` `/quit` → 先 `_send(target, "QQ 网关已停止")` → `_schedule_stop()`（`_stop_schedule_lock` + `_stop_scheduled` 保证只调度一次）→ 独立 `qq-exit` 线程 `sleep(0.5)` 后 `stop()`；返回空串，`_send_locked` 新增 `if not text: return` 守卫。**为什么必须独立线程**：`_handle_command` 运行在 recv 线程，同步 `stop()` 会关掉自己正在用的 ws 并让 `run()` 在 `handle_event` 栈内返回。LLBot 核心不随 `/exit` 退出（独立进程，由 bat 的 LLBot 窗口管理）。
+- **L2 施工**：`coreloop/glm-5.4 --thinking medium`，**1 轮零返工、零停手**；L3 单次派发（`relay-codex/gpt-6.2-sol`，施工中 7 次 auto_retry 自愈，**未动订阅**）；全程 12 分钟，`exit=0`，看板 `L2`/`L3` 均 `MATCH`，无残留。
+- **L1 验收**：主仓库 `git apply --check` 通过 → apply → **`<verify_cmd>` 连续 3 轮 506 passed / 0 failed（498 旧 + 8 新），`py_compile` 退出码 0**。测试改写 `test_admin_commands_barrier_precedes_send` 的 evict 分支（「不支持」→ `evict(force=True)` 断言，函数数不减），新增 6 函数（含参数化 8 条）：`/exit` 发 1 条通知 + `stop()` ≤1s 内恰 1 次 + `run()` 返回 0；`/reset` `/stop` `/foo` 落未知命令且零 evict/stop；非管理员 `/evict` `/exit` 进 `submit`；`/evict` 抛 `CoreError` 回固定文案进程不死。
+- **已知限制**：① `/exit` 只停 Python 网关，**LLBot 核心继续跑**（小号仍在线），要完全停需关 bat 的 LLBot 窗口；② `stop()` 后 `run()` 返回 0，bat 显示「[网关已退出]」并 `pause`，不会自动关窗；③ `/exit` 通知发出后 0.5s 内若 LLBot 恰好断线，通知可能丢失（fire-and-forget，与所有出站一致）。
+
 ---
 
 ## 5. 已知风险与开放问题
 
 | # | 风险 | 处置 |
 | :--- | :--- | :--- |
-| R1 | `ARCHITECTURE.md` 提到的模型（Gemini 4 Hydrogen / GLM-5.4 / MiniMax-M4）真实可用 model id 未实测 | **已回填（S6）**：`coreloop/glm-5.4` 经 `pi-probe` 多次 ALIVE，真机跑通主对话 + 提纯；`coreloop/MiniMax-M4` 2026-12-08 15:5x 起持续 `NOKEY`（503 No active API keys），已切回 GLM；Gemini 4 Hydrogen 未测（用户走 openai 协议） |
+| R1 | `ARCHITECTURE.md` 提到的模型（Gemini 4 Hydrogen / GLM-5.4 / MiniMax-M4）真实可用 model id 未实测 | **已回填（S6）**：`coreloop/glm-5.4` 经 `pi-probe` 多次 ALIVE，真机跑通主对话 + 提纯；Gemini 4 Hydrogen 未测（用户走 openai 协议）。**`coreloop/MiniMax-M4` key 池反复不稳**：2026-12-08 15:5x 起 `NOKEY` → 22:0x 短暂 `ALIVE`（用户切 `main_chat` 到 M4 并真调通「通了」）→ 22:2x 再度 `NOKEY`（503 No active API keys available for this group），已切回 GLM-5.4。**结论**：M4 只能做临时实验，不能当生产主对话；ARCHITECTURE §2.1「ALIVE 才允许切」规则有效但不充分（ALIVE 后几分钟就可能 NOKEY），切 M4 后要盯一轮再放心 |
 | R2 | `tiktoken` 估算 ≠ Gemini 真实 token，35k 阈值可能偏早/偏晚 | D1 允许 config 切换；S6 记录偏差率，必要时加 `token_safety_factor`（新增字段需 L1 批准）。**S6 未测**：用户用 `1000/400` 调试值，未对比 GLM 真实 token；生产值 `35000/15000` 待长期使用后观察 |
 | R3 | bge-m3 权重约 2GB，首次运行需下载；单测禁止加载 | 测试一律 `FakeEmbedder`；真实模型仅 S6 |
 | R4 | ~~主仓库尚未 `git init`~~ **已消解**：主仓库已初始化（`c71cdc3`，分支 `main`，`core.autocrlf=false`，仓库级身份 `20051111 <20051111@users.noreply.github.com>`）。`memory/` 独立仓库按 D7 留待 v0.2 | 无需动作；L2 直接在 `main` 上作业 |

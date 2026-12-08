@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from app.cli_chat import format_history, format_prompt, format_search, format_stats
+from app.cli_chat import format_evict, format_history, format_prompt, format_search, format_stats
 from app.core import CoreError, split_bubbles
 from app.llm import LLMError
 from app.rawlog import RawLogError
@@ -25,6 +25,8 @@ from app.session import TurnCoordinator
 logger = logging.getLogger(__name__)
 
 _TURN_ERROR = "刚才出了点问题，稍后再试"
+_EXIT_DELAY = 0.5
+_EXIT_NOTICE = "QQ 网关已停止"
 
 
 class QQGateway:
@@ -47,6 +49,8 @@ class QQGateway:
         self._downloader = downloader if downloader is not None else self._default_downloader
         self._stopped = False
         self._stop_event = threading.Event()
+        self._stop_schedule_lock = threading.Lock()
+        self._stop_scheduled = False
         self._ws = None
         self._ws_lock = threading.Lock()
         self._event_lock = threading.Lock()
@@ -255,7 +259,7 @@ class QQGateway:
             self._coordinator.barrier()
             with self._pending_lock:
                 self._pending_target = self._routing_target = None
-            self._send(target, self._handle_command(text))
+            self._send(target, self._handle_command(target, text))
             return
 
         # One coordinator can batch messages, but must not mix destinations.
@@ -267,7 +271,7 @@ class QQGateway:
             self._pending_target = self._routing_target = target
         self._coordinator.submit(text, media if media else None)
 
-    def _handle_command(self, text: str) -> str:
+    def _handle_command(self, target: tuple[str, int], text: str) -> str:
         command, *arguments = text.split(maxsplit=1)
         argument = arguments[0] if arguments else ""
         try:
@@ -290,8 +294,12 @@ class QQGateway:
                 return format_history(self._core.history(min(limit, 500)), self._cfg.timezone)
             if command == "/prompt":
                 return format_prompt(self._core.prompt_preview())
-            if command in {"/evict", "/reset", "/stop", "/exit", "/quit"}:
-                return "QQ 侧不支持该命令"
+            if command == "/evict":
+                return format_evict(self._core.evict(force=True))
+            if command in {"/exit", "/quit"}:
+                self._send(target, _EXIT_NOTICE)
+                self._schedule_stop()
+                return ""
             return f"未知命令：{command}"
         except (CoreError, LLMError, RawLogError):
             logger.warning("QQ command failed: %s", command, exc_info=True)
@@ -299,6 +307,8 @@ class QQGateway:
 
     def _send_locked(self, target: tuple[str, int], text: str) -> None:
         """Send one action with _ws_lock held by the caller."""
+        if not text:
+            return
         ws = self._ws
         if ws is None:
             logger.warning("cannot send QQ reply: WebSocket is not connected")
@@ -323,6 +333,23 @@ class QQGateway:
     def _send(self, target: tuple[str, int], text: str) -> None:
         with self._ws_lock:
             self._send_locked(target, text)
+
+    def _schedule_stop(self) -> None:
+        with self._stop_schedule_lock:
+            if self._stop_scheduled:
+                return
+            self._stop_scheduled = True
+        threading.Thread(target=self._delayed_stop, name="qq-exit", daemon=True).start()
+
+    def _delayed_stop(self) -> None:
+        try:
+            self._sleep(_EXIT_DELAY)
+        except Exception:
+            logger.exception("delayed QQ gateway stop sleep failed")
+        try:
+            self.stop()
+        except Exception:
+            logger.exception("delayed QQ gateway stop failed")
 
     def _on_reply(self, raw: str) -> None:
         with self._pending_lock:
