@@ -8,7 +8,7 @@ import pytest
 from app.config import load_config
 from app.embedder import FakeEmbedder
 from app.llm import FakeClient
-from app.retrieval import Retriever, clean_text, cosine
+from app.retrieval import _NOISE_TOKENS, Retriever, _is_noise, clean_text, cosine
 from app.store import Store
 
 NOW = 1_700_000_000
@@ -99,9 +99,9 @@ def test_noise_gate_boundary(store, make_retriever, monkeypatch):
 
     monkeypatch.setattr(store, "all_memories", unexpected_store_call)
     monkeypatch.setattr(store, "mark_accessed", unexpected_store_call)
-    for text in ("早啊你好", "早", "哈哈", "！！！？？？", "   ", "……嗯！"):
+    for text in ("早", "哈哈", "嗯嗯", "。", "👍", "", "   ", "！！！？？？", "……嗯！", "早！", "哈。"):
         assert retriever.search(text) == []
-    assert embedder.calls == []
+        assert embedder.calls == []
 
     examples = {
         "早": "早", "哈哈": "哈哈", "早啊你好": "早啊你好", "早啊你好呀": "早啊你好呀",
@@ -109,6 +109,117 @@ def test_noise_gate_boundary(store, make_retriever, monkeypatch):
     }
     for raw, cleaned in examples.items():
         assert clean_text(raw) == cleaned
+
+
+@pytest.fixture
+def noise_gate_retriever(store, cfg, monkeypatch):
+    store_calls = []
+    all_memories = store.all_memories
+
+    def record_all_memories():
+        store_calls.append("all_memories")
+        return all_memories()
+
+    monkeypatch.setattr(store, "all_memories", record_all_memories)
+
+    def make(*queries):
+        vectors = {query: unit(0) for query in queries}
+        embedder = CountingEmbedder(FakeEmbedder(dim=DIM, vectors=vectors))
+        retriever = Retriever(
+            store=store, embedder=embedder, retrieval_cfg=cfg.retrieval,
+            clock=fixed_clock, anchor_phrases=((), ()),
+        )
+        embedder.calls.clear()
+        return retriever, embedder, store_calls
+
+    return make
+
+
+@pytest.mark.parametrize("query", ("火星", "面馆", "git", "那个项目", "火星项目", "git rebase"))
+def test_noise_gate_searches_meaningful_queries(query, noise_gate_retriever):
+    retriever, embedder, store_calls = noise_gate_retriever(query)
+
+    retriever.search(query)
+
+    assert embedder.calls == [(query,)]
+    assert store_calls == ["all_memories"]
+
+
+@pytest.mark.parametrize("query", ("早", "哈哈", "嗯嗯", "。", "👍", "", "ok", "OK", "hmm"))
+def test_noise_gate_skips_empty_and_filler_queries(query, store, make_retriever, monkeypatch):
+    retriever, embedder = make_retriever(store, query_vec=unit(0))
+    embedder.calls.clear()
+
+    def unexpected_store_call(*args, **kwargs):
+        pytest.fail("noise gate should not touch the store")
+
+    monkeypatch.setattr(store, "all_memories", unexpected_store_call)
+    monkeypatch.setattr(store, "mark_accessed", unexpected_store_call)
+    assert retriever.search(query) == []
+    assert embedder.calls == []
+
+
+def test_noise_gate_ascii_uses_tokens_not_length(noise_gate_retriever):
+    meaningful = ("hello world", "git", "python")
+    retriever, embedder, store_calls = noise_gate_retriever(*meaningful)
+
+    for query in ("ok", "OK", "Ok", "hmm", "hehe"):
+        assert retriever.search(query) == []
+    assert embedder.calls == []
+    assert store_calls == []
+
+    for query in meaningful:
+        retriever.search(query)
+    assert embedder.calls == [(query,) for query in meaningful]
+    assert store_calls == ["all_memories"] * len(meaningful)
+
+    assert _is_noise("ok", 4) is True
+    assert _is_noise("OK", 4) is True
+    assert _is_noise("git", 4) is False
+    assert _is_noise("hello", 4) is False
+
+
+@pytest.mark.parametrize(
+    "query,max_len,expected",
+    [
+        ("", 4, True),
+        ("。", 4, True),
+        ("👍", 4, True),
+        ("ok", 4, True),
+        ("OK", 4, True),
+        ("Ok!", 4, True),
+        ("hmm", 4, True),
+        ("hehe", 4, True),
+        ("git", 4, False),
+        ("hello", 4, False),
+        ("xyz", 4, False),
+        ("早", 4, True),
+        ("哈哈", 4, True),
+        ("嗯嗯", 4, True),
+        ("早！", 4, True),
+        ("火星", 4, False),
+        ("那个项目", 4, False),
+        ("早啊你好", 4, False),
+        ("火星ok", 4, False),
+        ("火星", 0, False),
+        ("火星", 100, False),
+        ("git", 0, False),
+        ("ok", 100, True),
+        ("早", 0, True),
+    ],
+)
+def test_is_noise_boundary(query, max_len, expected):
+    assert _is_noise(query, max_len) is expected
+
+
+def test_is_noise_matches_whole_tokens_not_character_sets():
+    assert _is_noise("行好", 4) is False
+    assert _is_noise("好行", 4) is False
+
+
+def test_noise_tokens_exclude_meaningful_words():
+    for word in ("git", "火星", "面馆", "项目"):
+        assert word not in _NOISE_TOKENS
 
 
 def test_hard_threshold_boundary(cfg, store, add, make_retriever):

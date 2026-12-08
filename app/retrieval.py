@@ -33,6 +33,25 @@ def clean_text(text: str) -> str:
     return re.sub(r"[\W_]+", "", text, flags=re.UNICODE)
 
 
+_NOISE_TOKENS: frozenset[str] = frozenset({
+    "早", "嗯", "哈", "哈哈", "行", "好", "哦", "呵", "呵呵", "嘿", "嘿嘿",
+    "呀", "啊", "呢", "吧", "嗯嗯", "好吧", "行吧", "嗯哼", "啦", "哒", "嘛",
+    "咩", "欸", "嗯呢", "呀啊", "好嘞", "好的", "行啊", "可以的",
+    "ok", "okay", "hmm", "mm", "hmmm", "hm", "aha", "wow", "yeah", "yep",
+    "nope", "hehe", "haha", "lol", "omg", "uh", "um", "umm", "eh",
+})
+
+
+def _is_noise(text: str, max_len: int) -> bool:
+    """Recognize empty input or whole filler tokens; max_len is kept for compatibility."""
+    clean = clean_text(text)
+    if not clean:
+        return True
+    if clean.isascii():
+        return clean.casefold() in _NOISE_TOKENS
+    return clean in _NOISE_TOKENS
+
+
 def cosine(a: np.ndarray, b: np.ndarray) -> float:
     a = np.asarray(a, dtype=np.float64)
     b = np.asarray(b, dtype=np.float64)
@@ -72,7 +91,7 @@ class Retriever:
 
     def search(self, query_text: str, *, mark_accessed: bool = True) -> list[Hit]:
         cfg = self._cfg
-        if len(clean_text(query_text)) <= cfg.noise_gate_max_len:
+        if _is_noise(query_text, cfg.noise_gate_max_len):
             return []
 
         now = self._clock()
