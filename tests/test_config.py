@@ -407,11 +407,18 @@ def test_find_repo_root_requires_both_markers(tmp_path):
     child = tmp_path / "child"
     child.mkdir()
     (tmp_path / "ARCHITECTURE.md").touch()
-    (tmp_path / "PLAN.md").touch()
+    (tmp_path / "config.example.yaml").touch()
     (child / "ARCHITECTURE.md").touch()
     assert find_repo_root(child) == tmp_path.resolve()
-    (child / "PLAN.md").touch()
+    (child / "config.example.yaml").touch()
     assert find_repo_root(child) == child.resolve()
+
+
+def test_find_repo_root_requires_config_example_yaml(tmp_path):
+    (tmp_path / "ARCHITECTURE.md").touch()
+    with pytest.raises(ConfigError, match=r"no directory with ARCHITECTURE\.md and config\.example\.yaml") as exc_info:
+        find_repo_root(tmp_path)
+    assert "PLAN.md" not in str(exc_info.value)
 
 
 def test_config_is_frozen(example_yaml_path):
