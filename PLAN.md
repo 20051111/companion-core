@@ -619,6 +619,18 @@
 - **停手上报条件**：需要改 `app/session.py` / `core.py` / `cli_chat.py`（如装配逻辑无法复用）；`websockets.sync` 的上下文管理器无法用 `ws_factory` 注入点模拟；OneBot 事件的真实字段与上述事实表不符（以真实联调为准，L3 不得自行猜测）。
 - **本机联调（L2 验收通过后，用户 + L1，非 L3 任务）**：① 用户安装 LLBot Desktop（`LuckyLillia-Desktop-win-x64.zip` v9.0.12）→ 小号扫码 → WebUI（默认 `127.0.0.1:3080`）从插件市场装 `OneBot 11` 插件 → 新建**正向 WS 服务端** `127.0.0.1:3001` + 任意 token + `messageFormat: array` + `reportSelfMessage: false`；② 用户在 `config.yaml` 填 `qq.enabled: true`、`admin_user_ids: [<大号>]`、`onebot_access_token`；③ L1 启动 `.venv/Scripts/python.exe app/qq_bot.py`；④ 用户用大号发 `/stats`（应回三项）与一句话（应正常回复、拆条按字数延迟）；⑤ 发一张图片 → `memory/media/<日期>/` 出现文件、`raw_logs.jsonl` 的 `media_refs` 为路径；⑥ 验收记录回填本节。**L1 不碰用户 QQ 账号、不替用户运行 LLBot 安装包。**
 
+### Stage 5.25b — QQ 侧开放全部管理员命令（v0.1.5 补丁，S5.25 联调后用户增量需求）
+- **动机**：用户是唯一使用者、不在群里用机器人；希望 QQ 侧拥有与终端**完全对等**的管理员命令，终端可以不开。S5.25 把 `/evict` `/exit` 列为 QQ 侧禁用是防误触的保守默认，现在撤销。**不加开关**（用户拍板）。
+- **事实基线（2026-12-08 核实 `app/cli_chat.py`）**：CLI 实际只有 6 个命令：`/stats` `/search <kw>` `/history [n]` `/prompt` `/evict` `/exit`（`/quit` 同义）。**`/reset` `/stop` 从未实现**（PLAN §6.4C 是设计稿，S5.18 记录「未新增」）——本轮**不造新命令**，保持「未知命令」口径。
+- **白名单**：`app/adapters/qq_gateway.py`、`tests/test_qq_gateway.py`（2 文件；**不动** `config.py` / `config.example.yaml` / `session.py` / `core.py` / `cli_chat.py`；叶子数不变 52）。
+- **改动**（仅 `qq_gateway.py`）：
+  1. `from app.cli_chat import format_evict`（已存在，直接复用）。
+  2. `_handle_command`：`/evict` → `format_evict(self._core.evict(force=True))`（与 CLI 口径一致：强制跳过 35k 门槛；`EvictResult`/`PagerError` 由既有 `except (CoreError, LLMError, RawLogError)` 兜底——**核实**：`core.evict` 已把 `PagerError` 包成 `CoreError`）。
+  3. `/exit` `/quit` → **优雅停机**：发送一条「QQ 网关已停止」给来源 → 在**独立线程**延迟 0.5s 调 `self.stop()`（不能在 `_handle_command` 里同步 stop：它运行在 recv 线程，`stop()` 会 `coordinator.close()` + `ws.close()`，而 `on_reply` 回调正是从这个线程的 `handle_event` 上下文里发出的——同步关会把自己正在用的 ws 关掉）。`run()` 在 `stop()` 后返回 0 → `qq_bot.main()` 退出 → bat 窗口显示「[网关已退出]」。**LLBot 核心不随之退出**（它是独立进程，由 bat 的 LLBot 窗口管理）。
+  4. 删除固定文案「QQ 侧不支持该命令」的分支；`/reset` `/stop` 等落「未知命令：/xxx」。
+- **验收断言**：① 管理员 `/evict` → `core.evict` 被调用恰 1 次且 `force is True`，回复文本 == `format_evict(<返回值>)`；② 管理员 `/exit` → 发送恰 1 条「QQ 网关已停止」到来源，且 `stop()` 在 ≤1s 内被调用恰 1 次（注入 `sleep` 记录；用假 `stop` 计数），`run()` 返回 0；③ 管理员 `/reset` `/stop` `/foo` → 「未知命令：/xxx」且 `core.evict` / `stop` 零调用；④ 非管理员发 `/evict` `/exit` → 当普通文本进 `submit`（零 evict、零 stop）；⑤ `/evict` 抛 `CoreError` → 回「刚才出了点问题，稍后再试」且进程不死；⑥ 现有 498 中 `test_admin_commands_barrier_precedes_send` 的 evict 分支按新口径改写（原「不支持」断言 → `evict(force=True)` 断言），测试数不减；⑦ 现有测试全绿；`session.py` / `core.py` / `cli_chat.py` / `config.py` 零 diff。
+- **停手上报条件**：`format_evict` import 造成循环依赖；`stop()` 在 recv 线程调用导致死锁或 `run()` 不返回（需改线程模型）。
+
 ### Stage 5.26 — Windows 服务器部署（v0.1.5，S5.25 本机联调通过后）
 - **范围**：`deploy/windows/install.ps1`（计划任务 `CompanionQQBot`：开机自启 + 崩溃重启 + 工作目录 = 仓库根，执行 `.venv\Scripts\python.exe app\qq_bot.py`）、`deploy/windows/memory_backup.ps1`（`memory/` 独立 Git 初始化 + `git add -A && git commit -m "auto <ts>"`，计划任务每小时）、`deploy/windows/uninstall.ps1`、`deploy/README.md`（服务器清单：`git pull` → 放 `config.yaml`（生产阈值 `35000/15000` + `qq.enabled: true`）→ `uv` 装依赖 → 装 LLBot → 注册计划任务 → 管理员 QQ 发 `/stats` 验证）。全部为 L1 轨道 A 直办（不触碰 `app/` / `tests/`）。
 - **前置**：S5.25 联调记录回填完毕；服务器上 LLBot 与本机 LLBot 配置口径一致。
