@@ -13,7 +13,7 @@
 | LLBot | **从本机整目录拷贝**（`llbot/`，含内置 Node 26 + 已装插件 + Auth Token + 登录态） |
 | 端口 | `3001`（OneBot 正向 WS，仅 `127.0.0.1`）、`3080`（LLBot WebUI，仅本机）——都不对外 |
 
-## 1. 从本机打包（在本地电脑执行）
+## 1. 部署包怎么来的（本机已执行，服务器不用做）
 
 ```powershell
 # 在仓库根目录
@@ -26,25 +26,25 @@ Compress-Archive -Path llbot -DestinationPath llbot.zip   # LLBot 协议端（~1
 
 ## 2. 服务器上执行（按顺序）
 
+部署包 `companion-deploy-<日期>.zip` 已包含代码 + `llbot/` + `memory/` + `data/` + `config.yaml`（**不含** `.venv`，服务器用 uv 重建）。先核对 `.sha256`：
+
 ```powershell
-# 1) 解压到目标目录，例如 C:\Companion\
-#    C:\Companion\            ← 代码（companion-code.zip）
-#    C:\Companion\llbot\      ← 协议端（llbot.zip 解出来的 llbot 目录）
-#    C:\Companion\config.yaml
-#    C:\Companion\memory\     ← 从本机拷
-#    C:\Companion\data\      ← 从本机拷（含 episodic.db）
-cd C:\Companion
+Get-FileHash E:\qqbot\companion-deploy-20261208.zip -Algorithm SHA256   # 与 .sha256 文件对比
+
+# 1) 解压（目标目录任意，下文以 E:\qqbot 为例；脚本全部用 $PSScriptRoot 相对解析，不依赖盘符）
+Expand-Archive E:\qqbot\companion-deploy-20261208.zip -DestinationPath E:\qqbot
+cd E:\qqbot          # 应看到 app/ tests/ deploy/ llbot/ memory/ data/ config.yaml PLAN.md ...
 
 # 2) 装依赖（uv 路径按服务器实际位置调整）
 uv venv .venv --python 3.12
 uv pip install -r requirements.txt --python .venv\Scripts\python.exe
 
-# 3) 检查 config.yaml（和本机一致即可；若本机还没改回生产值，改这两项）
+# 3) 核对 config.yaml（不要把 Key 打到屏幕）：只需确认这几项
 #    window.hard_limit_tokens: 35000 / evict_target_tokens: 15000
 #    qq.enabled: true / admin_user_ids: [<大号 QQ>]
 #    logging.file: "data/qq_bot.log"   ← 服务器无终端，建议开
 
-# 4) 先手动跑一次确认 LLBot 能登录（看 bin\llbot\data\logs\ 或屏幕输出 UIN）
+# 4) 先手动跑一次 LLBot 核心，确认能自动登录（登录态随包带过来了，可能免扫码）
 cd llbot\bin\llbot
 node.exe --enable-source-maps --disable-warning=ExperimentalWarning llbot-core.js --instance default
 #    看到 "UIN: 3559448155" 和 "OneBot V11 WebSocket server started 127.0.0.1:3001" 即 OK，Ctrl-C 停掉
@@ -55,7 +55,7 @@ cd ..\..
 # 6) 初始化 memory/ 独立 Git + 每小时自动提交
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy\windows\memory_backup.ps1 -Init
 
-# 7) 注册并启动计划任务（QQ 网关 + LLBot 两个任务，见 §3）
+# 7) 注册并启动计划任务（CompanionQQBot + CompanionLLBot，见 §3）
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy\windows\install.ps1
 
 # 8) 验收：大号给小号发 /stats → 应回三项
