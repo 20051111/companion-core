@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sqlite3
 import uuid
@@ -11,6 +12,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -82,9 +84,11 @@ class EvictResult:
     updated_ids: tuple[str, ...]
     skipped: bool
     reason: str
+    backup_path: str | None
 
 
 _REDATED_FACT = re.compile(r"^\[\d{4}-\d{2}-\d{2}\]\s*")
+_BACKUP_NAME = re.compile(r"raw_logs\.(\d+)(?:-(\d+))?\.jsonl")
 
 
 def boundary_score(dt_seconds: float, cosine_adj: float, *, gap_cap_seconds: int) -> float:
@@ -266,20 +270,69 @@ class MemoryPager:
         )
         return identifier
 
-    def evict(self) -> EvictResult:
-        if not self.should_evict():
-            return EvictResult(None, 0, (), (), True, "below_threshold")
+    def _write_backup(self, chunk: list[RawMessage]) -> Path:
+        archive = Path(self._config.paths.memory_dir).absolute() / "archive"
+        archive.mkdir(parents=True, exist_ok=True)
+        timestamp = self._clock()
+        for n in range(1001):  # Try the unsuffixed name, then -1 through -1000.
+            suffix = f"-{n}" if n else ""
+            path = archive / f"raw_logs.{timestamp}{suffix}.jsonl"
+            try:
+                handle = path.open("x", encoding="utf-8", newline="\n")
+            except FileExistsError:
+                continue
+            break
+        else:
+            raise PagerError(f"cannot write archive backup: all names for timestamp {timestamp} are in use")
+
+        try:
+            with handle:
+                for message in chunk:
+                    payload = {
+                        "msg_id": message.msg_id, "ts": message.ts, "role": message.role,
+                        "text": message.text, "media_refs": list(message.media_refs),
+                    }
+                    handle.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        except (OSError, UnicodeError):
+            path.unlink(missing_ok=True)
+            raise
+        return path
+
+    def _prune_backups(self, archive: Path) -> None:
+        backups = []
+        for path in archive.iterdir():
+            match = _BACKUP_NAME.fullmatch(path.name)
+            if match and path.is_file():
+                backups.append(((int(match[1]), int(match[2] or 0)), path))
+        backups.sort(key=lambda item: item[0], reverse=True)
+        for _, path in backups[self._config.window.archive_backups:]:
+            path.unlink(missing_ok=True)
+
+    def evict(self, *, force: bool = False) -> EvictResult:
+        if not force and not self.should_evict():
+            return EvictResult(None, 0, (), (), True, "below_threshold", None)
 
         cursor = self._store.get_active_cursor()
         window = self._raw_log.active_window(cursor)
         cut = self.find_boundary(window)
         if cut is None:
-            return EvictResult(None, 0, (), (), True, "no_boundary")
+            return EvictResult(None, 0, (), (), True, "no_boundary", None)
 
         chunk = window[: cut.cut_index]
+        try:
+            backup_path = self._write_backup(chunk)
+        except (OSError, UnicodeError) as exc:
+            raise PagerError(f"cannot write archive backup: {exc}") from exc
+        try:
+            self._prune_backups(backup_path.parent)
+        except OSError as exc:
+            raise PagerError(f"cannot prune archive backups: {exc}") from exc
+
         facts = self._purify(chunk)
         if facts is None:
-            return EvictResult(cut, 0, (), (), True, "purify_failed")
+            return EvictResult(cut, 0, (), (), True, "purify_failed", str(backup_path))
 
         conn = self._store._conn
         if conn is None:
@@ -329,4 +382,4 @@ class MemoryPager:
                 raise
             raise PagerError(f"memory paging transaction failed: {exc}") from exc
 
-        return EvictResult(cut, len(chunk), tuple(inserted), tuple(updated), False, "ok")
+        return EvictResult(cut, len(chunk), tuple(inserted), tuple(updated), False, "ok", str(backup_path))

@@ -35,7 +35,7 @@ models:
   fast_worker_b: ""             # 高频嗅探/灾备（MiniMax-M4）真实 model id —— S6 实测回填
   main_chat_protocol: google   # 主对话协议：google（原生 SDK，默认，支持全模态）| openai（任意 OpenAI 兼容 /chat/completions，此时 endpoints.gemini 必填）
   disable_thinking_kwargs: true # openai 协议下是否传 reasoning_effort="none" + extra_body.thinking.disabled；严格服务商拒绝未知字段时改 false
-  embedding: BAAI/bge-m3        # 本地 CPU，向量维度由 embedder 运行时探测
+  embedding: intfloat/multilingual-e5-large # 本地 CPU，向量维度由 embedder 运行时探测；兼容 fastembed 0.9.1（PLAN R7）
 
 # ---------- 活跃窗口与换页阈值（生产值） ----------
 # 调试期可整体调低（例：1500 / 600），便于 5~8 轮实测换页与召回。
@@ -44,6 +44,7 @@ window:
   evict_target_tokens: 15000    # 目标切出量（保留约 20k 热对话）
   token_estimator: tiktoken     # D1：本地离线估算，禁止为估算发起网络 count_tokens
   tiktoken_encoding: cl100k_base
+  archive_backups: 5            # /evict 归档备份在 memory/archive/ 的滚动保留份数（正整数，保留最新 N 份）
 
 # ---------- 三层漏斗检索 ----------
 retrieval:

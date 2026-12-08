@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pytest
 
+from app import memory_pager
 from app.config import load_config
 from app.embedder import FakeEmbedder
 from app.llm import FakeClient
@@ -37,8 +38,14 @@ def _config(example_yaml_path, tmp_path, *, hard=400, target=150):
     ))
 
 
-def _pager(tmp_path, example_yaml_path, *, responses, hard=400, target=150, vectors=None, clock=None):
+def _pager(
+    tmp_path, example_yaml_path, *, responses, hard=400, target=150, vectors=None, clock=None,
+    archive_backups=None, memory_dir=None,
+):
     cfg = _config(example_yaml_path, tmp_path, hard=hard, target=target)
+    cfg = replace(cfg, paths=replace(cfg.paths, memory_dir=str(tmp_path if memory_dir is None else memory_dir)))
+    if archive_backups is not None:
+        cfg = replace(cfg, window=replace(cfg.window, archive_backups=archive_backups))
     now = [1765121400] if clock is None else clock
     raw = RawLog(tmp_path / "raw_logs.jsonl", clock=lambda: now[0])
     store = Store(tmp_path / "episodic.db", categories=cfg.pager.categories, clock=lambda: now[0])
@@ -331,3 +338,215 @@ def test_no_print_no_third_party_logging():
     source = Path("app/memory_pager.py").read_text(encoding="utf-8")
     assert "print(" not in source
     assert all(name not in source for name in ("loguru", "structlog", "logbook"))
+
+
+def test_force_evict_below_threshold(tmp_path, example_yaml_path, monkeypatch):
+    cfg, now, raw, store, _, _, pager = _pager(tmp_path, example_yaml_path, responses=[_valid_facts()])
+    with store:
+        _append_turns(raw, now, 2)
+        assert 0 < pager.window_tokens() < cfg.window.hard_limit_tokens // 2
+        assert pager.evict().reason == "below_threshold"
+        monkeypatch.setattr(pager, "should_evict", lambda: pytest.fail("force checked the threshold"))
+        result = pager.evict(force=True)
+        assert not result.skipped
+        assert result.evicted_count > 0 and result.cut is not None
+        assert store.get_active_cursor() == result.cut.cut_msg_id
+        assert store.count() > 0
+
+
+def test_automatic_evict_keeps_threshold(tmp_path, example_yaml_path):
+    _, now, raw, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=[_valid_facts()])
+    with store:
+        _append_turns(raw, now, 2)
+        assert not pager.should_evict()
+        result = pager.evict()
+        assert result.skipped and result.reason == "below_threshold"
+        assert result.backup_path is None
+        assert store.get_active_cursor() == store.count() == client.calls == 0
+        assert not (tmp_path / "archive").exists()
+
+
+def test_archive_backup_matches_raw_chunk(tmp_path, example_yaml_path):
+    memory_dir = tmp_path / "archives_home"
+    _, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[_valid_facts()], memory_dir=memory_dir,
+    )
+    with store:
+        raw.append("user", "图片\n说明", media_refs=["a.png"])
+        raw.append("assistant", "看到了|||不错")
+        _append_turns(raw, now, 1)
+        original = raw.read_all()
+        raw_lines = raw.path.read_bytes().splitlines(keepends=True)
+        result = pager.evict(force=True)
+        assert not result.skipped and result.cut is not None
+        assert result.backup_path == str(memory_dir / "archive" / f"raw_logs.{now[0]}.jsonl")
+        path = Path(result.backup_path)
+        assert path.is_absolute()
+        assert path.read_bytes() == b"".join(raw_lines[:result.cut.cut_index])
+        assert [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] == [
+            {"msg_id": m.msg_id, "ts": m.ts, "role": m.role, "text": m.text, "media_refs": list(m.media_refs)}
+            for m in original[:result.cut.cut_index]
+        ]
+
+
+def test_backup_fsync_failure_aborts_before_purification(tmp_path, example_yaml_path, monkeypatch):
+    _, now, raw, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=[_valid_facts()])
+    with store:
+        _append_turns(raw, now, 2)
+
+        def fail_fsync(_fd):
+            raise OSError("injected backup fsync failure")
+
+        monkeypatch.setattr(memory_pager.os, "fsync", fail_fsync)
+        with pytest.raises(PagerError, match="injected backup fsync failure") as error:
+            pager.evict(force=True)
+        assert isinstance(error.value.__cause__, OSError)
+        assert store.get_active_cursor() == store.count() == client.calls == 0
+        assert not list((tmp_path / "archive").iterdir())
+
+
+def test_evict_does_not_modify_raw_log(tmp_path, example_yaml_path):
+    _, now, raw, store, _, _, pager = _pager(tmp_path, example_yaml_path, responses=[_valid_facts()])
+    with store:
+        _append_turns(raw, now, 2)
+        before = raw.path.read_bytes()
+        count = len(raw.read_all())
+        assert not pager.evict(force=True).skipped
+        assert raw.path.read_bytes() == before
+        assert len(raw.read_all()) == count
+
+
+def test_purify_failure_keeps_complete_backup(tmp_path, example_yaml_path):
+    _, now, raw, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=["bad", "bad"])
+    with store:
+        _append_turns(raw, now, 2)
+        original = raw.path.read_bytes().splitlines(keepends=True)
+        result = pager.evict(force=True)
+        assert result.skipped and result.reason == "purify_failed"
+        [backup] = (tmp_path / "archive").iterdir()
+        assert result.cut is not None
+        assert result.backup_path == str(backup)
+        assert store.get_active_cursor() == store.count() == 0
+        assert client.calls == 2
+        assert backup.read_bytes() == b"".join(original[:result.cut.cut_index])
+
+
+@pytest.mark.parametrize(("keep", "timestamps"), [(2, (100, 9, 10)), (3, (100, 1, 20, 9, 10))])
+def test_archive_retention_uses_numeric_timestamps(tmp_path, example_yaml_path, keep, timestamps):
+    _, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=["[]"] * len(timestamps), archive_backups=keep,
+    )
+    with store:
+        _append_turns(raw, now, 2)
+        for ts in timestamps:
+            now[0] = ts
+            store.set_active_cursor(0)
+            assert not pager.evict(force=True).skipped
+        assert {path.name for path in (tmp_path / "archive").iterdir()} == {
+            f"raw_logs.{ts}.jsonl" for ts in sorted(timestamps)[-keep:]
+        }
+
+
+def test_archive_prune_ignores_unrelated_names(tmp_path, example_yaml_path):
+    _, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[_valid_facts()], archive_backups=1,
+    )
+    with store:
+        _append_turns(raw, now, 2)
+        archive = tmp_path / "archive"
+        archive.mkdir()
+        for name in ("notes.txt", "raw_logs.abc.jsonl", "raw_logs.1.jsonl"):
+            (archive / name).write_bytes(b"fixture")
+        assert not pager.evict(force=True).skipped
+        assert not (archive / "raw_logs.1.jsonl").exists()
+        for name in ("notes.txt", "raw_logs.abc.jsonl"):
+            assert (archive / name).read_bytes() == b"fixture"
+
+
+def test_same_timestamp_does_not_overwrite_existing_backup(tmp_path, example_yaml_path):
+    _, now, raw, store, _, client, pager = _pager(
+        tmp_path, example_yaml_path, responses=["bad", "bad", _valid_facts(), _valid_facts()],
+    )
+    with store:
+        for _ in range(2):
+            raw.append("user", "question")
+            raw.append("assistant", "answer")
+        ts = now[0]
+        archive = tmp_path / "archive"
+        first = pager.evict(force=True)
+        assert first.skipped and first.reason == "purify_failed" and first.cut is not None
+        assert store.get_active_cursor() == store.count() == 0
+        assert client.calls == 2
+        backup = archive / f"raw_logs.{ts}.jsonl"
+        assert first.backup_path == str(backup)
+        before = backup.read_bytes()
+        assert before == b"".join(raw.path.read_bytes().splitlines(keepends=True)[:first.cut.cut_index])
+
+        raw.append("user", "question")
+        raw.append("assistant", "answer")
+        second = pager.evict(force=True)
+        second_backup = archive / f"raw_logs.{ts}-1.jsonl"
+        assert not second.skipped and second.cut is not None
+        assert second.backup_path == str(second_backup)
+        second_chunk = b"".join(raw.path.read_bytes().splitlines(keepends=True)[:second.cut.cut_index])
+        assert second_chunk != before
+        assert second_backup.read_bytes() == second_chunk
+        assert backup.read_bytes() == before
+
+        now[0] += 1
+        raw.append("user", "question")
+        raw.append("assistant", "answer")
+        third = pager.evict(force=True)
+        third_backup = archive / f"raw_logs.{ts + 1}.jsonl"
+        assert not third.skipped and third.backup_path == str(third_backup)
+        assert set(archive.iterdir()) == {backup, second_backup, third_backup}
+
+
+def test_same_second_backups_sort_newest_last(tmp_path, example_yaml_path):
+    _, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=["[]"] * 3, archive_backups=2,
+    )
+    archive = tmp_path / "archive"
+    paths = [archive / f"raw_logs.{now[0]}{suffix}.jsonl" for suffix in ("", "-1", "-2")]
+    chunks = []
+    with store:
+        raw.append("user", "question")
+        raw.append("assistant", "answer")
+        for path in paths:
+            raw.append("user", "question")
+            raw.append("assistant", "answer")
+            store.set_active_cursor(0)
+            result = pager.evict(force=True)
+            assert not result.skipped and result.cut is not None
+            assert result.backup_path == str(path)
+            lines = raw.path.read_bytes().splitlines(keepends=True)
+            chunks.append(b"".join(lines[:result.cut.cut_index]))
+
+        assert set(archive.iterdir()) == set(paths[1:])
+        assert len(set(chunks)) == 3
+        assert [path.read_bytes() for path in paths[1:]] == chunks[1:]
+
+
+def test_backup_name_overflow_raises(tmp_path, example_yaml_path, monkeypatch):
+    _, now, raw, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=["[]"])
+    with store:
+        _append_turns(raw, now, 2)
+        original_open = Path.open
+        attempts = []
+
+        def occupied(path, mode="r", *args, **kwargs):
+            if mode == "x":
+                attempts.append(path.name)
+                if len(attempts) > 1001:
+                    pytest.fail("continued trying backup names past suffix -1000")
+                raise FileExistsError(path.name)
+            return original_open(path, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", occupied)
+        with pytest.raises(PagerError, match="all names for timestamp"):
+            pager.evict(force=True)
+        assert attempts == [f"raw_logs.{now[0]}.jsonl"] + [
+            f"raw_logs.{now[0]}-{n}.jsonl" for n in range(1, 1001)
+        ]
+        assert store.get_active_cursor() == store.count() == client.calls == 0
+        assert not list((tmp_path / "archive").iterdir())

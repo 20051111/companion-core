@@ -109,10 +109,12 @@ def format_stats(stats: dict[str, int]) -> str:
 
 def format_evict(result: EvictResult) -> str:
     if result.skipped:
+        if result.backup_path is not None:
+            return f"evict: {result.reason}; backup: {result.backup_path}"
         return f"evict: {result.reason}"
     return (
         f"evict: {result.reason}; evicted_count: {result.evicted_count}; "
-        f"inserted: {len(result.inserted_ids)}; updated: {len(result.updated_ids)}"
+        f"inserted: {len(result.inserted_ids)}; updated: {len(result.updated_ids)}; backup: {result.backup_path}"
     )
 
 
@@ -539,7 +541,7 @@ def run_repl(
                 if command == "/stats":
                     emit(format_stats(core.stats()))
                 elif command == "/evict":
-                    emit(format_evict(core.evict()))
+                    emit(format_evict(core.evict(force=True)))
                 elif command == "/search":
                     emit(format_search(core.search(arguments[0])) if arguments else "用法：/search <关键词>")
                 elif command == "/prompt":
