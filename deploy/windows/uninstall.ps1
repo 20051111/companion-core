@@ -2,7 +2,7 @@
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 
-foreach ($Name in @("CompanionQQBot", "CompanionMemoryBackup")) {
+foreach ($Name in @("CompanionQQBot", "CompanionLLBot", "CompanionMemoryBackup")) {
     $Task = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
     if ($Task) {
         if ($Task.State -eq "Running") { Stop-ScheduledTask -TaskName $Name }
