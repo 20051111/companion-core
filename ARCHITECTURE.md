@@ -56,13 +56,14 @@ companion-core/
     ├── core.py                 # [v0.1] 协议无关核心入口：handle_turn(text, media) -> list[str] + 拆条清洗（S5.21）
     ├── session.py              # [v0.1/S5.18] TurnCoordinator 动态防抖/抢占协调层（v0.3/S9 挂睡眠状态机与 pending_inbox）
     ├── cli_chat.py             # [v0.1] 终端交互外壳 + 本地调试斜杠命令
+    ├── qq_bot.py               # [v0.1.5] QQ 网关入口：load_config → build_core → QQGateway.run()（复用 cli_chat 装配）
     ├── async_worker.py         # [v0.2] 异步代谢、红线拦截与 Git 自动提交
     ├── session_digest.py       # [v0.2/S7] 日结会话摘要与情绪残余（Mood Momentum）结算
     ├── heartbeat.py            # [v0.4/S10] 独立主动唤醒守护进程（APScheduler / Cron）
     ├── signals/                # [v0.4/S10] 真实世界信号适配器（本地天气/跑步/PC 活跃暗线 + RSS/独立音乐源）
     └── adapters/
         ├── __init__.py         # [v0.1.5] 空包标记
-        └── qq_gateway.py       # [v0.1.5] QQ Bot WebSocket / OneBot v11 薄适配器（OneBot 客户端 → TurnCoordinator.submit；on_reply → 逐气泡发送；拆条延迟队列；v0.3 加 S9 睡眠阻塞）
+        └── qq_gateway.py       # [v0.1.5] OneBot v11 正向 WebSocket 薄适配器（协议端 LLBot；OneBot 事件 → TurnCoordinator.submit；on_reply → split_bubbles 逐条按字数延迟发送；管理员只读斜杠命令；v0.3 加 S9 睡眠阻塞）
 ```
 
 ---
@@ -208,8 +209,9 @@ CREATE TABLE memories (
 
 ### v0.1.5：QQ 网关接入与 Windows 服务器部署（S5.25）
 - **定位：** v0.1 底座已经稳定、S6 真机实测通过之后，在动记忆管线（v0.2）之前，先把 **第二个前端** 接上并完成 **首次服务器部署**。目的：让 v0.2 起的所有 Stage 都能在真实长期在线的环境里验证（跨天摘要、睡眠节律等本地不可能测），同时把部署相关工作在本地做完，服务器只做 `git pull` + 重启。
-- **S5.25（QQ 网关薄适配器）：** 新建 `app/adapters/qq_gateway.py` + 入口 `app/qq_bot.py`，经 `TurnCoordinator` 投递（见 §1 前端接入约定）。QQ 侧只放行 **管理员账号** 的 **只读斜杠命令**（`/stats` `/search` `/history` `/prompt`），`/evict` `/exit` 等有副作用的命令 **QQ 侧禁用**（防止群里一条消息就归档记忆）。协议/框架选型与新增依赖由 L1 在派发前定死并写进 PLAN（候选：OneBot v11 via NapCat / Lagrange，或官方 Bot API）。
-- **部署约定（Windows 服务器）：** 记忆数据 `memory/` 在服务器上为生产数据，部署时即建 **独立 Git 仓库** + 计划任务自动 commit（从 v0.2 提前，不等 `async_worker.py`）；`config.yaml` 手动放置、不入库；`window.hard_limit / evict_target` 部署前改回生产值 `35000 / 15000`；服务化用 NSSM / 计划任务包裹 `qq_bot.py`（Linux 才用 systemd）。
+- **S5.25（QQ 网关薄适配器）：** 新建 `app/adapters/qq_gateway.py` + 入口 `app/qq_bot.py`，经 `TurnCoordinator` 投递（见 §1 前端接入约定）。QQ 侧只放行 **管理员账号** 的 **只读斜杠命令**（`/stats` `/search` `/history` `/prompt`），`/evict` `/reset` `/exit` 等有副作用的命令 **QQ 侧禁用**（防止群里一条消息就归档记忆）。**协议选型已定（2026-12-08）**：OneBot v11 正向 WebSocket，协议端 **LLBot（LuckyLillia）** 的 `plugin-onebot11`（NapCat 主仓库 2026-11-12 已停更删源；官方 Bot API 个人开发者不能主动私聊）；唯一依赖 `websockets>=13,<18`（已是 `google-genai` 传递依赖）。字段级协议事实与验收断言见 `PLAN.md` §8 S5.25。
+- **本机联调先于部署（用户拍板）：** S5.25 = 代码 + 单测 + **本机** LLBot 全链路跑通（小号登录协议端、大号当管理员）；Windows 服务器部署拆为 **S5.26**。
+- **部署约定（Windows 服务器，S5.26）：** 记忆数据 `memory/` 在服务器上为生产数据，部署时即建 **独立 Git 仓库** + 计划任务自动 commit（从 v0.2 提前，不等 `async_worker.py`）；`config.yaml` 手动放置、不入库；`window.hard_limit / evict_target` 部署前改回生产值 `35000 / 15000`；服务化用 NSSM / 计划任务包裹 `qq_bot.py`（Linux 才用 systemd）。
 
 ### v0.2：记忆管线升级与异步代谢闭环（S7a / S8）
 - **S7a（KV Cache 保序 + 近况摘要）：** 巩固静态前缀顺序；`SOUL.md`/`USER.md` 不再 `xml_escape`（动态内容仍转义）；动态区落地 `<recent_sessions>`（退出时触发，不依赖状态机）。
