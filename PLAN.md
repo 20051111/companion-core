@@ -217,7 +217,7 @@
 - [x] S5.19 输入行接管（msvcrt）修复打字中途回复顶空行/吞名称
 - [x] S5.20 输入侧接管改默认关闭 + 输出侧原子写下沉回退路径
 - [x] S5.21 输出拆条兜底（`\n{2,}` → `|||` + `.strip()` + 去空，v0.1 收尾补丁）
-- [ ] S5.22 归档备份与 `/evict` 强制执行（先备份 → 移出活跃窗口 → 提纯入库；`window.archive_backups` 默认 5，v0.1 收尾补丁）
+- [x] S5.22 归档备份与 `/evict` 强制执行（先备份 → 移出活跃窗口 → 提纯入库；`window.archive_backups` 默认 5，v0.1 收尾补丁）—— **已完成** `a59dfac`（353 tests green），首次走 worktree 沙箱施工
 - [ ] S6 端到端实测（integration，非 L3）
 - [ ] S7（v0.2）上下文生命周期与动态记忆区三件套（KV Cache 保序 + 睡眠节律日结 & 日内高水位安全阀）
 - [ ] S8（v0.2）双通道原子化向量库与词典自动化（`events` + 豁免衰减 `glossary`）
@@ -278,6 +278,17 @@
 - **L3 施工**：`relay-codex/gpt-6.2-sol --thinking medium`，一次通过，零停手、零返工。派发前探活 `relay-codex` 两次 `UNSTABLE`（45s 超时），按「容灾 ≠ 不稳定兜底」间隔 40s/50s 原通道重试，第 3 次 `ALIVE`，未动订阅。L3 运行期中转站 3 次 5xx 由 SDK `auto_retry` 自愈。
 - **验收**：**331 passed / 0 failed，`py_compile` 退出码 0，`<verify_cmd>` 原文连续 2 轮全绿**（只扩展 `cases`，测试函数数不变）。新增 7 条用例覆盖 5 项断言（`\n|||`、`\n\n` 漏切、`\n\n\n`、段内单换行保留、纯空白片段过滤 ×2）+ 1 条单换行回归守卫（`"a\nb\n\nc"` → `["a\nb", "c"]`）；原 7 条用例含 `"a|||||b"` → `["a","b"]` 原样保留。L2 另跑两组独立探针：① 12 项断言全过；② **退化守卫**——对不含 `\n{2,}` 的 20000 次随机输入，新旧实现输出逐字节一致 0 差异，证明补丁对既有 `|||` 路径零副作用；③ D12 端到端探针 3 组含连续空行回复：`raw_logs.jsonl` 落盘逐字节等于原文、返回值为拆条后、回放路径 `split_bubbles(raw)` 与实时返回值一致。
 - **已知限制**：① 本轮按规约只处理 `\n{2,}`，**不处理 `\r\n`**（SDK 返回文本已是 `\n`；若后续接入的通道返回 CRLF，需另开 Stage 加 `\r?\n{2,}`）；② `\n{2,}` 归一与 `|||` 同时存在时两条路径叠加生效，属预期；③ `app/cli_chat.py` 回放（`:194`）与 `on_reply`（`:482`）复用同一 `split_bubbles`，自动获得本补丁，未改动。
+
+**S5.22 归档备份与 `/evict` 强制执行（`L1-20261208-152500-S5.22b`）—— L2 施工记录（首次沙箱施工）**：
+
+- **范围**：白名单 8 文件全部命中、零越界。`app/memory_pager.py`：`evict(*, force=False)`，`force=True` 跳过 `should_evict()` 门槛；新增 `_write_backup` / `_prune_backups`，`EvictResult` 新增 `backup_path: str | None`（无默认值，所有构造点显式传）。`app/core.py` 只动 `CompanionCore.evict` 方法（透传 `force`），**`handle_turn` 方法与模块级函数一个字节未改**（Diff 中零出现）。`app/cli_chat.py` 只动 `/evict` 一行（`force=True`）+ `format_evict`。`app/config.py` 仅 `WindowCfg` 加 `archive_backups: int`，强校验复用既有「`window.*` 最小 1」口径，未写专门分支。`config.example.yaml`：`models.embedding → intfloat/multilingual-e5-large`（R7 消解）+ `window.archive_backups: 5`。叶子 41 → 42。
+- **归档三步顺序**：① `_write_backup`（`open("x")` 独占创建 + `fsync`；失败 → `PagerError` 且 `unlink` 本次创建的文件，不留半写）→ ② `_prune_backups` → ③ `_purify` → 事务（入库 + 游标推进同事务，D6 不变）。备份**先于**提纯调用，探针以 `client.calls == 0` 证明。提纯失败时备份**保留**并在结果中报告路径。
+- **自动路径与手动路径分离**：`handle_turn`（`core.py:71`）与 `session.py:179` 调 `pager.evict()` 无参 → 默认 `force=False`，**两文件零改动**；测试分开写（`test_force_evict_below_threshold` 用 `monkeypatch should_evict → pytest.fail` 证明 `force` 真的跳过门槛；`test_automatic_evict_keeps_threshold` / `test_handle_turn_does_not_force_evict_below_threshold` 证明门槛仍在）。
+- **L3 施工 3 轮，零停手**（`relay-codex/gpt-6.2-sol`，high → medium → high）：第 1 轮一次通过 351 tests；第 2 轮是 L2 裁决的微调（提纯失败时把备份路径告诉用户，而非隐藏）；第 3 轮修 L2 探针发现的**真实场景缺陷**——`build_core` 用 `time.time()` 秒级时钟，同一秒内第二次 evict 必撞 `open("x")` → `FileExistsError` → 整个 evict 中止（自动换页后紧跟 `/evict`、或 v0.3 QQ 网关连发命令时必现）。裁决：冲突时**追加 `-n` 后缀**（`raw_logs.<ts>-1.jsonl`…上限 1000）而非中止，排序键改 `(ts, n)`。修复后同秒连发 4 次全部 `ok`。另：第 2 轮首派遇中转站 `Our servers are currently overloaded`（SDK auto_retry 3 次均败 → 空响应退出），按「容灾 ≠ 不稳定兜底」在原通道间隔 45s 重试通过，**未动订阅**。
+- **授权改写 1 条旧测试**：`test_slash_commands_never_call_model` 的 `"below_threshold" in output[1]` → `"evict: no_boundary"`（该用例 `make_core()` 无任何消息，强制跳过门槛后 `find_boundary([])` 返回 `None`；L2 派发前核实事实后定死唯一改法，不让 L3 二选一）。其余 5 条断言一字未动。
+- **验收**：**353 passed / 0 failed（331 旧 + 22 新），`py_compile` 退出码 0，沙箱内连续 2 轮 + 主仓库 `git apply` 后再 1 轮全绿**。新增 22 条用例覆盖 PLAN §8 全部 6 条断言：备份**字节级**等价（比要求的「逐行 JSON」更强）、备份失败注入在 `os.fsync` 并断言 `__cause__` 是 `OSError`、滚动保留用**非单调时间戳** `(100, 1, 20, 9, 10)` 验证「按数值排序」、同秒三份排序 `T-2 > T-1 > T`、文件名溢出精确断言 1001 次尝试序列、`archive_backups` 缺失/`0`/`-1`/`"5"`/`5.0`/`True` 六种非法值各自报对应消息。L2 独立探针（真实时钟 + `build_core` 全链路，`tmp_path` 内）：自动路径 3 轮后 `cursor=0`、`raw_logs.jsonl` 6 行字节不变、同秒 4 连发 0.11s 全部成功、默认保留 5 份写 7 剩 5。
+- **沙箱流程（项目 AGENTS §6 首次实跑）**：`git worktree add .worktrees/<RunTag> -b wip/S5.22b` → 沙箱 commit `41cbe1e` → `git diff c80c6b4..HEAD -- <8 白名单>` 生成 571 行补丁 → 主仓库 `git apply --check` 通过 → `git apply` → 主仓库 verify 全绿 → `git add <8 文件>` → `a59dfac`。主仓库 git 历史未动；施工期间主仓库 `app/` 一个字节未变，用户可正常聊天。
+- **已知限制**：① 备份文件名时间戳来自注入的 `clock()`（生产为秒级 `time.time()`），同秒靠 `-n` 后缀区分，**排序以 `(ts, n)` 为准**而非 mtime；② `archive/` 目录内不匹配备份命名的文件（如用户手动放入的笔记）**不会被清理**，属设计意图；③ `_prune_backups` 在提纯之前执行——若提纯失败，被清掉的最旧备份不会恢复（它本就超出了保留份数，不影响正确性）；④ **用户本地 `config.yaml` 需手动补 `window.archive_backups: 5`**（否则 `load_config` 按 S0 契约显式报 `required field missing`，这是强校验的预期行为，不是 bug）；`models.embedding` 用户已自行改为 e5-large，无需再动。
 
 ---
 
