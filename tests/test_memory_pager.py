@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import replace
@@ -40,7 +41,7 @@ def _config(example_yaml_path, tmp_path, *, hard=400, target=150):
 
 def _pager(
     tmp_path, example_yaml_path, *, responses, hard=400, target=150, vectors=None, clock=None,
-    archive_backups=None, memory_dir=None,
+    archive_backups=None, memory_dir=None, purify_instruction=PURIFY_INSTR,
 ):
     cfg = _config(example_yaml_path, tmp_path, hard=hard, target=target)
     cfg = replace(cfg, paths=replace(cfg.paths, memory_dir=str(tmp_path if memory_dir is None else memory_dir)))
@@ -53,7 +54,7 @@ def _pager(
     client = FakeClient(responses)
     pager = MemoryPager(
         raw_log=raw, store=store, embedder=embedder, client=client,
-        config=cfg, clock=lambda: now[0], purify_instruction=PURIFY_INSTR,
+        config=cfg, clock=lambda: now[0], purify_instruction=purify_instruction,
     )
     return cfg, now, raw, store, embedder, client, pager
 
@@ -71,6 +72,14 @@ def _valid_facts(count=1):
         {"fact": f"[2020-01-01] user fact {index}", "category": "fact", "importance": 3}
         for index in range(count)
     ])
+
+
+def _read_archive(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _raw_payloads(raw):
+    return [json.loads(line) for line in raw.path.read_text(encoding="utf-8").splitlines()]
 
 
 def test_hard_alignment_prefix_of_complete_turns(tmp_path, example_yaml_path):
@@ -375,18 +384,29 @@ def test_archive_backup_matches_raw_chunk(tmp_path, example_yaml_path):
         raw.append("user", "图片\n说明", media_refs=["a.png"])
         raw.append("assistant", "看到了|||不错")
         _append_turns(raw, now, 1)
-        original = raw.read_all()
-        raw_lines = raw.path.read_bytes().splitlines(keepends=True)
+        original = _raw_payloads(raw)
         result = pager.evict(force=True)
         assert not result.skipped and result.cut is not None
-        assert result.backup_path == str(memory_dir / "archive" / f"raw_logs.{now[0]}.jsonl")
+        assert result.backup_path == str(memory_dir / "archive" / f"{now[0]}.json")
         path = Path(result.backup_path)
         assert path.is_absolute()
-        assert path.read_bytes() == b"".join(raw_lines[:result.cut.cut_index])
-        assert [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] == [
-            {"msg_id": m.msg_id, "ts": m.ts, "role": m.role, "text": m.text, "media_refs": list(m.media_refs)}
-            for m in original[:result.cut.cut_index]
+        archive = _read_archive(path)
+        assert list(archive) == [
+            "archived_at", "cut_msg_id", "evicted_count", "model", "purify_instruction_sha",
+            "messages", "purify_raw", "facts", "purify_error",
         ]
+        assert archive["messages"] == original[:result.cut.cut_index]
+        assert archive["archived_at"] == now[0]
+        assert archive["cut_msg_id"] == result.cut.cut_msg_id
+        assert archive["evicted_count"] == result.cut.cut_index
+        assert archive["model"] == "fake"
+        assert archive["purify_instruction_sha"] == hashlib.sha256(PURIFY_INSTR.encode("utf-8")).hexdigest()[:12]
+        assert archive["purify_raw"] == _valid_facts()
+        assert archive["purify_error"] is None
+        [fact] = archive["facts"]
+        assert fact["inserted_id"] in result.inserted_ids
+        assert fact["dedup"] == "insert"
+        assert fact["stamped"] == store.get(fact["inserted_id"]).fact_text
 
 
 def test_backup_fsync_failure_aborts_before_purification(tmp_path, example_yaml_path, monkeypatch):
@@ -405,6 +425,41 @@ def test_backup_fsync_failure_aborts_before_purification(tmp_path, example_yaml_
         assert not list((tmp_path / "archive").iterdir())
 
 
+def test_backfill_fsync_failure_keeps_placeholder_and_committed_data(tmp_path, example_yaml_path, monkeypatch):
+    _, now, raw, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=[_valid_facts()])
+    with store:
+        _append_turns(raw, now, 2)
+        original = _raw_payloads(raw)
+        archive_dir = tmp_path / "archive"
+        backup = archive_dir / f"{now[0]}.json"
+        original_fsync = memory_pager.os.fsync
+        calls = 0
+
+        def fail_backfill_fsync(fd):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                assert not backup.exists()
+                assert (archive_dir / f"{backup.name}.tmp").is_file()
+                original_fsync(fd)
+            else:
+                assert store.count() > 0 and store.get_active_cursor() == original[1]["msg_id"]
+                raise OSError("injected backfill fsync failure")
+
+        monkeypatch.setattr(memory_pager.os, "fsync", fail_backfill_fsync)
+        with pytest.raises(PagerError, match="injected backfill fsync failure") as error:
+            pager.evict(force=True)
+        assert isinstance(error.value.__cause__, OSError)
+        assert calls == 2 and client.calls == 1
+        assert store.count() == 1 and store.get_active_cursor() == original[1]["msg_id"]
+        assert set(archive_dir.iterdir()) == {backup}
+        payload = _read_archive(backup)
+        assert payload["messages"] == original[:2]
+        assert payload["purify_raw"] is None
+        assert payload["facts"] == []
+        assert payload["purify_error"] is None
+
+
 def test_evict_does_not_modify_raw_log(tmp_path, example_yaml_path):
     _, now, raw, store, _, _, pager = _pager(tmp_path, example_yaml_path, responses=[_valid_facts()])
     with store:
@@ -420,7 +475,7 @@ def test_purify_failure_keeps_complete_backup(tmp_path, example_yaml_path):
     _, now, raw, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=["bad", "bad"])
     with store:
         _append_turns(raw, now, 2)
-        original = raw.path.read_bytes().splitlines(keepends=True)
+        original = _raw_payloads(raw)
         result = pager.evict(force=True)
         assert result.skipped and result.reason == "purify_failed"
         [backup] = (tmp_path / "archive").iterdir()
@@ -428,7 +483,12 @@ def test_purify_failure_keeps_complete_backup(tmp_path, example_yaml_path):
         assert result.backup_path == str(backup)
         assert store.get_active_cursor() == store.count() == 0
         assert client.calls == 2
-        assert backup.read_bytes() == b"".join(original[:result.cut.cut_index])
+        assert backup.suffix == ".json"
+        archive = _read_archive(backup)
+        assert archive["messages"] == original[:result.cut.cut_index]
+        assert isinstance(archive["purify_error"], str) and archive["purify_error"]
+        assert archive["facts"] == []
+        assert archive["purify_raw"] == "bad"
 
 
 @pytest.mark.parametrize(("keep", "timestamps"), [(2, (100, 9, 10)), (3, (100, 1, 20, 9, 10))])
@@ -438,13 +498,18 @@ def test_archive_retention_uses_numeric_timestamps(tmp_path, example_yaml_path, 
     )
     with store:
         _append_turns(raw, now, 2)
+        archive = tmp_path / "archive"
+        archive.mkdir()
+        legacy = archive / "raw_logs.1.jsonl"
+        legacy.write_bytes(b"legacy fixture")
         for ts in timestamps:
             now[0] = ts
             store.set_active_cursor(0)
             assert not pager.evict(force=True).skipped
-        assert {path.name for path in (tmp_path / "archive").iterdir()} == {
-            f"raw_logs.{ts}.jsonl" for ts in sorted(timestamps)[-keep:]
-        }
+        assert {path.name for path in archive.iterdir()} == {
+            f"{ts}.json" for ts in sorted(timestamps)[-keep:]
+        } | {legacy.name}
+        assert legacy.read_bytes() == b"legacy fixture"
 
 
 def test_archive_prune_ignores_unrelated_names(tmp_path, example_yaml_path):
@@ -455,11 +520,12 @@ def test_archive_prune_ignores_unrelated_names(tmp_path, example_yaml_path):
         _append_turns(raw, now, 2)
         archive = tmp_path / "archive"
         archive.mkdir()
-        for name in ("notes.txt", "raw_logs.abc.jsonl", "raw_logs.1.jsonl"):
+        unrelated = ("notes.txt", "abc.json", "1.jsonl", "raw_logs.1.jsonl")
+        for name in unrelated:
             (archive / name).write_bytes(b"fixture")
         assert not pager.evict(force=True).skipped
-        assert not (archive / "raw_logs.1.jsonl").exists()
-        for name in ("notes.txt", "raw_logs.abc.jsonl"):
+        assert {path.name for path in archive.iterdir()} == {*unrelated, f"{now[0]}.json"}
+        for name in unrelated:
             assert (archive / name).read_bytes() == b"fixture"
 
 
@@ -477,27 +543,28 @@ def test_same_timestamp_does_not_overwrite_existing_backup(tmp_path, example_yam
         assert first.skipped and first.reason == "purify_failed" and first.cut is not None
         assert store.get_active_cursor() == store.count() == 0
         assert client.calls == 2
-        backup = archive / f"raw_logs.{ts}.jsonl"
+        backup = archive / f"{ts}.json"
         assert first.backup_path == str(backup)
         before = backup.read_bytes()
-        assert before == b"".join(raw.path.read_bytes().splitlines(keepends=True)[:first.cut.cut_index])
+        first_chunk = json.loads(before)["messages"]
+        assert first_chunk == _raw_payloads(raw)[:first.cut.cut_index]
 
         raw.append("user", "question")
         raw.append("assistant", "answer")
         second = pager.evict(force=True)
-        second_backup = archive / f"raw_logs.{ts}-1.jsonl"
+        second_backup = archive / f"{ts}-1.json"
         assert not second.skipped and second.cut is not None
         assert second.backup_path == str(second_backup)
-        second_chunk = b"".join(raw.path.read_bytes().splitlines(keepends=True)[:second.cut.cut_index])
-        assert second_chunk != before
-        assert second_backup.read_bytes() == second_chunk
+        second_chunk = _raw_payloads(raw)[:second.cut.cut_index]
+        assert second_chunk != first_chunk
+        assert _read_archive(second_backup)["messages"] == second_chunk
         assert backup.read_bytes() == before
 
         now[0] += 1
         raw.append("user", "question")
         raw.append("assistant", "answer")
         third = pager.evict(force=True)
-        third_backup = archive / f"raw_logs.{ts + 1}.jsonl"
+        third_backup = archive / f"{ts + 1}.json"
         assert not third.skipped and third.backup_path == str(third_backup)
         assert set(archive.iterdir()) == {backup, second_backup, third_backup}
 
@@ -507,7 +574,7 @@ def test_same_second_backups_sort_newest_last(tmp_path, example_yaml_path):
         tmp_path, example_yaml_path, responses=["[]"] * 3, archive_backups=2,
     )
     archive = tmp_path / "archive"
-    paths = [archive / f"raw_logs.{now[0]}{suffix}.jsonl" for suffix in ("", "-1", "-2")]
+    paths = [archive / f"{now[0]}{suffix}.json" for suffix in ("", "-1", "-2")]
     chunks = []
     with store:
         raw.append("user", "question")
@@ -519,12 +586,11 @@ def test_same_second_backups_sort_newest_last(tmp_path, example_yaml_path):
             result = pager.evict(force=True)
             assert not result.skipped and result.cut is not None
             assert result.backup_path == str(path)
-            lines = raw.path.read_bytes().splitlines(keepends=True)
-            chunks.append(b"".join(lines[:result.cut.cut_index]))
+            chunks.append(_raw_payloads(raw)[:result.cut.cut_index])
 
         assert set(archive.iterdir()) == set(paths[1:])
-        assert len(set(chunks)) == 3
-        assert [path.read_bytes() for path in paths[1:]] == chunks[1:]
+        assert len({json.dumps(chunk) for chunk in chunks}) == 3
+        assert [_read_archive(path)["messages"] for path in paths[1:]] == chunks[1:]
 
 
 def test_backup_name_overflow_raises(tmp_path, example_yaml_path, monkeypatch):
@@ -536,7 +602,8 @@ def test_backup_name_overflow_raises(tmp_path, example_yaml_path, monkeypatch):
 
         def occupied(path, mode="r", *args, **kwargs):
             if mode == "x":
-                attempts.append(path.name)
+                assert path.name.endswith(".json.tmp")
+                attempts.append(path.name.removesuffix(".tmp"))
                 if len(attempts) > 1001:
                     pytest.fail("continued trying backup names past suffix -1000")
                 raise FileExistsError(path.name)
@@ -545,8 +612,220 @@ def test_backup_name_overflow_raises(tmp_path, example_yaml_path, monkeypatch):
         monkeypatch.setattr(Path, "open", occupied)
         with pytest.raises(PagerError, match="all names for timestamp"):
             pager.evict(force=True)
-        assert attempts == [f"raw_logs.{now[0]}.jsonl"] + [
-            f"raw_logs.{now[0]}-{n}.jsonl" for n in range(1, 1001)
+        assert attempts == [f"{now[0]}.json"] + [
+            f"{now[0]}-{n}.json" for n in range(1, 1001)
         ]
         assert store.get_active_cursor() == store.count() == client.calls == 0
         assert not list((tmp_path / "archive").iterdir())
+
+
+def test_archive_pairs_raw_response_with_inserted_facts(tmp_path, example_yaml_path):
+    response = " \n" + json.dumps([
+        {"fact": "[2020-01-01] 火星项目", "category": "fact", "importance": 4},
+        {"fact": "[2021-03-12] 睡前读书", "category": "lesson", "importance": 2},
+    ], indent=2, ensure_ascii=False) + "\r\n "
+    _, now, raw, store, embedder, client, pager = _pager(
+        tmp_path, example_yaml_path, responses=["not json", response],
+    )
+    with store:
+        _append_turns(raw, now, 2)
+        original = _raw_payloads(raw)
+        for text, vector in zip(("火星项目", "睡前读书"), np.eye(8, dtype=np.float32)):
+            embedder._vectors[pager._stamp_date(text, original[0]["ts"])] = vector
+        result = pager.evict(force=True)
+        assert not result.skipped and result.cut is not None
+        assert client.calls == 2
+        archive = _read_archive(result.backup_path)
+        assert archive["purify_raw"].encode("utf-8") == response.encode("utf-8")
+        assert archive["purify_error"] is None
+        assert archive["messages"] == original[:result.cut.cut_index]
+        assert archive["archived_at"] == now[0]
+        assert len(archive["facts"]) == 2
+        assert tuple(fact["inserted_id"] for fact in archive["facts"]) == result.inserted_ids
+        assert len(set(result.inserted_ids)) == 2
+        for record, entry in zip(archive["facts"], json.loads(response), strict=True):
+            memory = store.get(record["inserted_id"])
+            assert record == {
+                "fact": entry["fact"].split("] ", 1)[1], "category": entry["category"],
+                "importance": entry["importance"], "stamped": memory.fact_text,
+                "inserted_id": memory.id, "dedup": "insert",
+            }
+            assert (memory.category, memory.importance) == (record["category"], record["importance"])
+
+
+def test_archive_update_dedup_records_existing_id(tmp_path, example_yaml_path):
+    base = np.eye(8, dtype=np.float32)[0]
+    _, now, raw, store, embedder, _, pager = _pager(
+        tmp_path, example_yaml_path,
+        responses=[json.dumps([{"fact": "covered", "category": "fact", "importance": 3}])],
+    )
+    with store:
+        existing = store.insert("old", base, created_at=123)
+        _append_turns(raw, now, 2)
+        stamp = pager._stamp_date("covered", raw.read_all()[0].ts)
+        embedder._vectors[stamp] = base
+        result = pager.evict(force=True)
+        assert result.updated_ids == (existing,)
+        assert result.inserted_ids == ()
+        assert store.count() == 1
+        assert _read_archive(result.backup_path)["facts"] == [{
+            "fact": "covered", "category": "fact", "importance": 3, "stamped": store.get(existing).fact_text,
+            "inserted_id": existing, "dedup": "update",
+        }]
+        assert store.get(existing).fact_text == stamp
+
+
+def test_purify_instruction_sha_tracks_instruction(tmp_path, example_yaml_path):
+    fingerprints = []
+    for index, instruction in enumerate((PURIFY_INSTR, "修订后的提纯指令", PURIFY_INSTR)):
+        _, now, raw, store, _, _, pager = _pager(
+            tmp_path / str(index), example_yaml_path, responses=["[]"], purify_instruction=instruction,
+        )
+        with store:
+            _append_turns(raw, now, 2)
+            archive = _read_archive(pager.evict(force=True).backup_path)
+            fingerprints.append(archive["purify_instruction_sha"])
+            assert fingerprints[-1] == hashlib.sha256(instruction.encode("utf-8")).hexdigest()[:12]
+    assert fingerprints[0] == fingerprints[2] != fingerprints[1]
+
+
+def test_archive_placeholder_written_before_purify_call(tmp_path, example_yaml_path, monkeypatch):
+    _, now, raw, store, _, client, pager = _pager(
+        tmp_path, example_yaml_path, responses=[_valid_facts()], archive_backups=1,
+    )
+    with store:
+        _append_turns(raw, now, 2)
+        original = _raw_payloads(raw)
+        archive_dir = tmp_path / "archive"
+        archive_dir.mkdir()
+        (archive_dir / "1.json").write_text("{}", encoding="utf-8")
+        backup = archive_dir / f"{now[0]}.json"
+        purify = pager._purify
+        seen = []
+
+        def inspect_placeholder(chunk):
+            assert set(archive_dir.iterdir()) == {backup}
+            payload = _read_archive(backup)
+            assert payload["messages"] == original[:len(chunk)]
+            assert payload["purify_raw"] is None
+            assert payload["facts"] == []
+            assert payload["purify_error"] is None
+            assert store.count() == store.get_active_cursor() == client.calls == 0
+            seen.append(backup)
+            return purify(chunk)
+
+        monkeypatch.setattr(pager, "_purify", inspect_placeholder)
+        result = pager.evict(force=True)
+        assert not result.skipped and seen == [Path(result.backup_path)]
+
+
+def test_legacy_jsonl_backups_are_untouched(tmp_path, example_yaml_path):
+    _, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=["[]", "[]"], archive_backups=1,
+    )
+    with store:
+        archive = tmp_path / "archive"
+        archive.mkdir()
+        legacy = {archive / f"raw_logs.{part}.jsonl": part.encode() for part in ("100", "200", "abc")}
+        for path, contents in legacy.items():
+            path.write_bytes(contents)
+        _append_turns(raw, now, 2)
+        first = pager.evict(force=True)
+        _append_turns(raw, now, 1)
+        second = pager.evict(force=True)
+        assert not first.skipped and not second.skipped and first.backup_path != second.backup_path
+        assert set(archive.iterdir()) == {*legacy, Path(second.backup_path)}
+        assert {path: path.read_bytes() for path in legacy} == legacy
+
+
+@pytest.mark.parametrize("keep", [2, 1])
+def test_clock_rollback_keeps_current_archive_within_limit(tmp_path, example_yaml_path, keep):
+    response = _valid_facts()
+    _, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=["[]", "[]", response], archive_backups=keep,
+    )
+    with store:
+        _append_turns(raw, now, 2)
+        archive_dir = tmp_path / "archive"
+        for ts in (200, 201):
+            now[0] = ts
+            store.set_active_cursor(0)
+            assert not pager.evict(force=True).skipped
+        assert {path.name for path in archive_dir.iterdir()} == ({"201.json", "200.json"} if keep == 2 else {"201.json"})
+
+        now[0] = 50
+        store.set_active_cursor(0)
+        result = pager.evict(force=True)
+        assert not result.skipped and result.cut is not None
+        assert {path.name for path in archive_dir.iterdir()} == ({"201.json", "50.json"} if keep == 2 else {"50.json"})
+        assert result.backup_path == str(archive_dir / "50.json")
+        archive = _read_archive(result.backup_path)
+        assert archive["archived_at"] == 50
+        assert archive["purify_raw"] == response and archive["purify_error"] is None
+        assert archive["messages"] == _raw_payloads(raw)[:result.cut.cut_index]
+        [record] = archive["facts"]
+        assert result.inserted_ids == (record["inserted_id"],)
+        assert record["dedup"] == "insert"
+        assert record["stamped"] == store.get(record["inserted_id"]).fact_text
+
+
+def test_purify_call_exception_records_error_and_null_raw(tmp_path, example_yaml_path, monkeypatch):
+    cfg, now, raw, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=[_valid_facts()])
+    with store:
+        _append_turns(raw, now, 2)
+
+        def fail_chat(**kwargs):
+            client.calls += 1
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(client, "chat", fail_chat)
+        result = pager.evict(force=True)
+        assert result.skipped and result.reason == "purify_failed"
+        assert client.calls == 1 + cfg.pager.purify_max_retries
+        archive = _read_archive(result.backup_path)
+        assert archive["purify_error"] == "RuntimeError: boom"
+        assert archive["purify_raw"] is None
+        assert archive["facts"] == []
+        assert store.count() == store.get_active_cursor() == 0
+
+
+def test_transaction_rollback_leaves_no_facts_in_archive(tmp_path, example_yaml_path, monkeypatch):
+    _, now, raw, store, embedder, _, pager = _pager(tmp_path, example_yaml_path, responses=[_valid_facts(2)])
+    with store:
+        _append_turns(raw, now, 2)
+        embed = embedder.embed
+        fact_calls = 0
+
+        def failing(texts):
+            nonlocal fact_calls
+            if texts and texts[0].startswith("["):
+                fact_calls += 1
+                if fact_calls == 2:
+                    raise RuntimeError("injected")
+            return embed(texts)
+
+        monkeypatch.setattr(embedder, "embed", failing)
+        with pytest.raises(PagerError, match="injected"):
+            pager.evict(force=True)
+        assert store.count() == store.get_active_cursor() == 0
+        [backup] = (tmp_path / "archive").iterdir()
+        archive = _read_archive(backup)
+        assert archive["messages"] == _raw_payloads(raw)[:2]
+        assert archive["facts"] == []
+        assert archive["purify_raw"] is None
+        assert archive["purify_error"] is None
+
+
+def test_model_field_prefers_client_model_attribute(tmp_path, example_yaml_path):
+    _, now, raw, store, _, _, pager = _pager(tmp_path, example_yaml_path, responses=["[]"])
+    with store:
+        _append_turns(raw, now, 2)
+        pager._client = FakeClient(["[]"], name="glm-x")
+        first = pager.evict(force=True)
+        assert _read_archive(first.backup_path)["model"] == "glm-x"
+        _append_turns(raw, now, 1)
+        client = FakeClient(["[]"], name="glm-x")
+        client.model = "m"
+        pager._client = client
+        second = pager.evict(force=True)
+        assert _read_archive(second.backup_path)["model"] == "m"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -88,7 +89,7 @@ class EvictResult:
 
 
 _REDATED_FACT = re.compile(r"^\[\d{4}-\d{2}-\d{2}\]\s*")
-_BACKUP_NAME = re.compile(r"raw_logs\.(\d+)(?:-(\d+))?\.jsonl")
+_ARCHIVE_NAME = re.compile(r"(\d+)(?:-(\d+))?\.json")
 
 
 def boundary_score(dt_seconds: float, cosine_adj: float, *, gap_cap_seconds: int) -> float:
@@ -125,6 +126,9 @@ class MemoryPager:
         self._config = config
         self._clock = clock
         self._purify_instruction = purify_instruction
+        self._purify_instruction_sha = hashlib.sha256(purify_instruction.encode("utf-8")).hexdigest()[:12]
+        self._last_purify_raw: str | None = None
+        self._last_purify_error: str | None = None
         self._estimator = TokenEstimator(
             token_estimator=config.window.token_estimator,
             tiktoken_encoding=config.window.tiktoken_encoding,
@@ -208,10 +212,12 @@ class MemoryPager:
             cut_msg_id=messages[cut_index - 1].msg_id,
         )
 
-    def _purify(self, chunk: list[RawMessage]) -> list[dict[str, Any]] | None:
+    def _purify(self, chunk: list[RawMessage]) -> tuple[list[dict[str, Any]], str | None] | None:
         serialized = "\n".join(f"[{message.role}] {message.text}" for message in chunk)
         attempts = 1 + self._config.pager.purify_max_retries
+        self._last_purify_raw = self._last_purify_error = None
         for _ in range(attempts):
+            response = None
             try:
                 response = self._client.chat(
                     system_instruction=self._purify_instruction,
@@ -238,11 +244,14 @@ class MemoryPager:
                     if isinstance(importance, bool) or not isinstance(importance, int) or not 1 <= importance <= 5:
                         raise ValueError("importance must be an integer from 1 to 5")
                     normalized.append({"fact": fact, "category": category, "importance": importance})
-                return normalized
-            except (json.JSONDecodeError, TypeError, ValueError, KeyError) as exc:
-                logger.warning("memory purification attempt failed: %s", exc)
+                return normalized, response
             except Exception as exc:
-                logger.warning("memory purification call failed: %s", exc)
+                if isinstance(exc, (json.JSONDecodeError, TypeError, ValueError, KeyError)):
+                    logger.warning("memory purification attempt failed: %s", exc)
+                else:
+                    logger.warning("memory purification call failed: %s", exc)
+                self._last_purify_raw = response
+                self._last_purify_error = f"{type(exc).__name__}: {exc}"
         return None
 
     def _stamp_date(self, fact: str, ts: int) -> str:
@@ -270,45 +279,86 @@ class MemoryPager:
         )
         return identifier
 
-    def _write_backup(self, chunk: list[RawMessage]) -> Path:
+    @staticmethod
+    def _atomic_write_json(path: Path, payload: dict[str, Any], *, replace_existing: bool) -> bool:
+        tmp = path.with_name(path.name + ".tmp")
+        if not replace_existing and os.path.lexists(path):
+            return False
+        try:
+            handle = tmp.open("x", encoding="utf-8", newline="\n")
+        except FileExistsError:
+            if not replace_existing:
+                return False
+            raise
+
+        published = False
+        try:
+            with handle:
+                # Recheck under the exclusive temp name in case another writer just published.
+                if not replace_existing and os.path.lexists(path):
+                    return False
+                json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, path)
+            published = True
+            return True
+        finally:
+            if not published:
+                tmp.unlink(missing_ok=True)
+
+    def _write_backup(self, chunk: list[RawMessage], *, cut_msg_id: int) -> Path:
         archive = Path(self._config.paths.memory_dir).absolute() / "archive"
         archive.mkdir(parents=True, exist_ok=True)
         timestamp = self._clock()
+        payload = {
+            "archived_at": timestamp,
+            "cut_msg_id": cut_msg_id,
+            "evicted_count": len(chunk),
+            "model": getattr(self._client, "model", None) or getattr(self._client, "name", None) or "unknown",
+            "purify_instruction_sha": self._purify_instruction_sha,
+            "messages": [
+                {"msg_id": message.msg_id, "ts": message.ts, "role": message.role,
+                 "text": message.text, "media_refs": list(message.media_refs)}
+                for message in chunk
+            ],
+            "purify_raw": None,
+            "facts": [],
+            "purify_error": None,
+        }
         for n in range(1001):  # Try the unsuffixed name, then -1 through -1000.
             suffix = f"-{n}" if n else ""
-            path = archive / f"raw_logs.{timestamp}{suffix}.jsonl"
-            try:
-                handle = path.open("x", encoding="utf-8", newline="\n")
-            except FileExistsError:
-                continue
-            break
-        else:
-            raise PagerError(f"cannot write archive backup: all names for timestamp {timestamp} are in use")
+            path = archive / f"{timestamp}{suffix}.json"
+            if self._atomic_write_json(path, payload, replace_existing=False):
+                return path
+        raise PagerError(f"cannot write archive backup: all names for timestamp {timestamp} are in use")
 
+    def _backfill(
+        self, path: Path, *, purify_raw: str | None, facts: list[dict[str, Any]], purify_error: str | None,
+    ) -> None:
         try:
-            with handle:
-                for message in chunk:
-                    payload = {
-                        "msg_id": message.msg_id, "ts": message.ts, "role": message.role,
-                        "text": message.text, "media_refs": list(message.media_refs),
-                    }
-                    handle.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-        except (OSError, UnicodeError):
-            path.unlink(missing_ok=True)
-            raise
-        return path
+            with path.open("r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+            payload.update(purify_raw=purify_raw, facts=facts, purify_error=purify_error)
+            self._atomic_write_json(path, payload, replace_existing=True)
+        except (OSError, UnicodeError) as exc:
+            raise PagerError(f"cannot backfill archive backup: {exc}") from exc
 
-    def _prune_backups(self, archive: Path) -> None:
+    def _prune_backups(self, archive: Path, *, keep_path: Path) -> None:
         backups = []
         for path in archive.iterdir():
-            match = _BACKUP_NAME.fullmatch(path.name)
+            match = _ARCHIVE_NAME.fullmatch(path.name)
             if match and path.is_file():
                 backups.append(((int(match[1]), int(match[2] or 0)), path))
         backups.sort(key=lambda item: item[0], reverse=True)
-        for _, path in backups[self._config.window.archive_backups:]:
-            path.unlink(missing_ok=True)
+        kept = [path for _, path in backups[:self._config.window.archive_backups]]
+        if keep_path not in kept:
+            kept[-1] = keep_path  # Keep this eviction's archive even if the clock went backwards.
+        keep = set(kept)
+        for _, path in backups:
+            if path not in keep:
+                path.unlink(missing_ok=True)
 
     def evict(self, *, force: bool = False) -> EvictResult:
         if not force and not self.should_evict():
@@ -322,23 +372,28 @@ class MemoryPager:
 
         chunk = window[: cut.cut_index]
         try:
-            backup_path = self._write_backup(chunk)
+            backup_path = self._write_backup(chunk, cut_msg_id=cut.cut_msg_id)
         except (OSError, UnicodeError) as exc:
             raise PagerError(f"cannot write archive backup: {exc}") from exc
         try:
-            self._prune_backups(backup_path.parent)
+            self._prune_backups(backup_path.parent, keep_path=backup_path)
         except OSError as exc:
             raise PagerError(f"cannot prune archive backups: {exc}") from exc
 
-        facts = self._purify(chunk)
-        if facts is None:
+        purified = self._purify(chunk)
+        if purified is None:
+            self._backfill(
+                backup_path, purify_raw=self._last_purify_raw, facts=[], purify_error=self._last_purify_error,
+            )
             return EvictResult(cut, 0, (), (), True, "purify_failed", str(backup_path))
+        facts, response = purified
 
         conn = self._store._conn
         if conn is None:
             raise PagerError("store is closed")
         inserted: list[str] = []
         updated: list[str] = []
+        fact_records: list[dict[str, Any]] = []
         fact_ts = next((message.ts for message in reversed(chunk) if message.role == "user"), chunk[-1].ts)
         try:
             conn.execute("BEGIN")
@@ -359,18 +414,21 @@ class MemoryPager:
                         (text, vector.tobytes(), self._clock(), best_memory.id),
                     ).rowcount != 1:
                         raise PagerError(f"memory not found: {best_memory.id}")
-                    updated.append(best_memory.id)
+                    identifier = best_memory.id
+                    updated.append(identifier)
+                    dedup = "update"
                 else:
-                    inserted.append(
-                        self._insert_sql(
-                            conn,
-                            fact_text=text,
-                            embedding=vector,
-                            category=fact["category"],
-                            importance=fact["importance"],
-                            created_at=fact_ts,
-                        )
+                    identifier = self._insert_sql(
+                        conn,
+                        fact_text=text,
+                        embedding=vector,
+                        category=fact["category"],
+                        importance=fact["importance"],
+                        created_at=fact_ts,
                     )
+                    inserted.append(identifier)
+                    dedup = "insert"
+                fact_records.append({**fact, "stamped": text, "inserted_id": identifier, "dedup": dedup})
             conn.execute(
                 "INSERT OR REPLACE INTO system_state (key, value) VALUES ('active_cursor_id', ?)",
                 (str(cut.cut_msg_id),),
@@ -382,4 +440,5 @@ class MemoryPager:
                 raise
             raise PagerError(f"memory paging transaction failed: {exc}") from exc
 
+        self._backfill(backup_path, purify_raw=response, facts=fact_records, purify_error=None)
         return EvictResult(cut, len(chunk), tuple(inserted), tuple(updated), False, "ok", str(backup_path))

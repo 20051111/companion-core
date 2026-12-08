@@ -1,6 +1,7 @@
 """Offline Stage 5 acceptance tests for the conversation core and CLI."""
 
 import ast
+import hashlib
 import inspect
 import io
 import json
@@ -466,6 +467,23 @@ def test_handle_turn_does_not_force_evict_below_threshold(make_core):
     assert core.stats()["active_cursor_id"] == 0
     assert core.store.count() == 0
     assert core.purify_client.calls == 0
+
+
+def test_evict_archive_pairs_cli_purify_instruction_sha(make_core):
+    from pathlib import Path
+
+    facts = [{"fact": "用户在开发火星项目", "category": "fact", "importance": 4}]
+    core = make_core(purify_replies=(json.dumps(facts),))
+    _seed_evict_boundary(core)
+    result = core.evict(force=True)
+    [archive_path] = [p for p in Path(core.config.paths.memory_dir, "archive").iterdir() if p.suffix == ".json"]
+    archive = json.loads(archive_path.read_text(encoding="utf-8"))
+    assert archive["purify_instruction_sha"] == hashlib.sha256(cli_chat.PURIFY_INSTRUCTION.encode("utf-8")).hexdigest()[:12]
+    assert archive["purify_raw"] == json.dumps(facts)
+    assert archive["model"] == "fake"
+    assert archive["cut_msg_id"] == result.cut.cut_msg_id
+    assert [f["inserted_id"] for f in archive["facts"]] == list(result.inserted_ids)
+    assert all(f["dedup"] == "insert" for f in archive["facts"])
 
 
 def test_history_returns_recent_messages_oldest_first(make_core):
