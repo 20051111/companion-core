@@ -49,7 +49,7 @@ window:
 # ---------- 三层漏斗检索 ----------
 retrieval:
   noise_gate_max_len: 4         # 兼容保留（S5.24 起不再参与比较）：噪音门改为「只拦纯语气词」，含 CJK 的短词（如“火星”）不再被跳过
-  sim_threshold: 0.55           # 双通道硬门槛（宁缺毋滥）
+  sim_threshold: 0.58           # 双通道硬门槛（宁缺毋滥）
   top_k_recent: 3               # 近期通道名额
   top_k_far: 2                  # 远期拼图通道名额
   anchor_threshold: 0.62        # 内存锚点意图路由触发阈值
