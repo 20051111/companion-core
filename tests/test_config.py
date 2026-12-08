@@ -61,13 +61,13 @@ def _mutate(example_yaml_path, tmp_path):
     return load_mutated
 
 
-def test_template_has_exactly_41_leaves(example_yaml_path):
+def test_template_has_exactly_42_leaves(example_yaml_path):
     template = _load_template_yaml(example_yaml_path)
     assert set(template) == {
         "paths", "api_keys", "endpoints", "models", "window", "retrieval", "pager", "logging", "timezone",
     }
     leaves = dict(_leaves(template))
-    assert len(leaves) == 41
+    assert len(leaves) == 42
     assert {path for path, value in leaves.items() if isinstance(value, list)} == {
         "retrieval.anchor_phrases.recall", "retrieval.anchor_phrases.decision", "pager.categories",
     }
@@ -77,7 +77,7 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
     template_leaves = dict(_leaves(_load_template_yaml(example_yaml_path)))
     declared = list(iter_leaf_fields())
     dataclass_leaves = dict(declared)
-    assert len(declared) == 41
+    assert len(declared) == 42
     assert template_leaves.keys() == dataclass_leaves.keys()
     assert list(dataclass_leaves) == list(template_leaves)
     for path, value in template_leaves.items():
@@ -104,11 +104,12 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "models.fast_worker_b": "",
         "models.main_chat_protocol": "google",
         "models.disable_thinking_kwargs": True,
-        "models.embedding": "BAAI/bge-m3",
+        "models.embedding": "intfloat/multilingual-e5-large",
         "window.hard_limit_tokens": 35000,
         "window.evict_target_tokens": 15000,
         "window.token_estimator": "tiktoken",
         "window.tiktoken_encoding": "cl100k_base",
+        "window.archive_backups": 5,
         "retrieval.noise_gate_max_len": 4,
         "retrieval.sim_threshold": 0.55,
         "retrieval.top_k_recent": 3,
@@ -133,10 +134,30 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "logging.file": "",
         "timezone": "Asia/Shanghai",
     }
-    assert len(expected) == 41
+    assert len(expected) == 42
     for path, value in expected.items():
         assert _get(cfg, path) == value, path
     assert isinstance(cfg.window.hard_limit_tokens, int)
+
+
+@pytest.mark.parametrize(("value", "message"), [
+    (_DELETE, "required field missing"),
+    (0, "must be at least 1"),
+    (-1, "must be at least 1"),
+    ("5", "expected an integer"),
+    (5.0, "expected an integer"),
+    (True, "expected an integer"),
+])
+def test_archive_backups_validation(_mutate, value, message):
+    with pytest.raises(ConfigError, match=rf"^window\.archive_backups: {message}$"):
+        _mutate("window.archive_backups", value)
+
+
+def test_template_embedding_is_supported_by_fastembed(example_yaml_path):
+    text = example_yaml_path.read_text(encoding="utf-8")
+    assert "intfloat/multilingual-e5-large" in text
+    assert "bge-m3" not in text.lower()
+    assert "baai" not in text.lower()
 
 
 def test_weights_sum_to_one(example_yaml_path):

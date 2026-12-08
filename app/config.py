@@ -52,6 +52,7 @@ class WindowCfg:
     evict_target_tokens: int
     token_estimator: str
     tiktoken_encoding: str
+    archive_backups: int
 
 
 @dataclass(frozen=True, slots=True)

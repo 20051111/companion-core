@@ -134,10 +134,10 @@ class CompanionCore:
         except (RawLogError, StoreError, PagerError) as exc:
             raise CoreError(str(exc)) from exc
 
-    def evict(self) -> EvictResult:
-        """Run one paging attempt using the configured threshold."""
+    def evict(self, *, force: bool = False) -> EvictResult:
+        """Run one paging attempt, optionally bypassing the token threshold."""
         try:
-            return self.pager.evict()
+            return self.pager.evict(force=force)
         except (RawLogError, StoreError, PagerError) as exc:
             raise CoreError(str(exc)) from exc
 

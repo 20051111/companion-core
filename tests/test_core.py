@@ -421,11 +421,51 @@ def test_slash_commands_never_call_model(make_core):
     cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append, base_window=0.0)
     assert core.client.calls == core.purify_client.calls == 0
     assert len(output) == 4
-    assert "below_threshold" in output[1]
+    assert "evict: no_boundary" in output[1]
     assert "测试记忆" in output[2] and "cosine=1.000" in output[2]
     for tag in ("soul", "user_profile", "recalled_memories", "turn_context"):
         assert f"<{tag}>" in output[3]
     assert core.raw_log.read_all() == []
+
+
+def _seed_evict_boundary(core):
+    for role, text in (("user", "昨天去哪了？"), ("assistant", "去了图书馆。"),
+                       ("user", "今天呢？"), ("assistant", "在家读书。")):
+        core.raw_log.append(role, text)
+
+
+def test_core_evict_forwards_force_below_threshold(make_core):
+    core = make_core(full_window=False)
+    _seed_evict_boundary(core)
+    assert core.evict().reason == "below_threshold"
+    result = core.evict(force=True)
+    assert not result.skipped and result.evicted_count > 0
+    assert core.store.get_active_cursor() == result.cut.cut_msg_id
+    assert str(inspect.signature(core.handle_turn)) == "(text: str, media: list | None = None) -> list[str]"
+
+
+def test_evict_command_forces_below_threshold(make_core):
+    facts = [{"fact": "用户昨天去了图书馆", "category": "fact", "importance": 3}]
+    core = make_core(purify_replies=(json.dumps(facts),))
+    _seed_evict_boundary(core)
+    assert not core.pager.should_evict()
+    lines = iter(["/evict", "/exit"])
+    output = []
+    cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append, base_window=0.0)
+    [line] = output
+    assert "evicted_count:" in line and "; backup: " in line
+    assert core.purify_client.calls == 1
+    assert core.client.calls == 0
+    assert core.store.count() == len(facts)
+
+
+def test_handle_turn_does_not_force_evict_below_threshold(make_core):
+    core = make_core(full_window=False)
+    _seed_evict_boundary(core)
+    core.handle_turn("x")
+    assert core.stats()["active_cursor_id"] == 0
+    assert core.store.count() == 0
+    assert core.purify_client.calls == 0
 
 
 def test_history_returns_recent_messages_oldest_first(make_core):
