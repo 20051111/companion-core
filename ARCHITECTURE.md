@@ -108,8 +108,9 @@ CREATE TABLE memories (
 );
 ```
 **v0.2（S7 / S8）与 v0.3（S9）Schema 演进约定**：
-- **双通道记忆扩展（S8）**：在 `memories`（或拆分 `glossary_entries`）中区分 `events`（一次性情景事实，附 `chunk_id` + 精确 `ts`，检索叠时间衰减，支持按时间邻域回捞）与 `glossary`（私有词条/别名/定义，走 Upsert 覆写并**标记豁免时间衰减**；入库文本采用 `词条 + 别名 + 定义` 前缀拼接，预留 SQLite FTS5 / BM25 做 Hybrid Search）。
-- **情绪残余（S7）**：在 `system_state` 或独立表记录 `mood_momentum`（当晚结算情绪状态、强度与衰减截止时间戳）。
+- **双通道记忆扩展（S8，L1 已定死：同表加列、不拆表）**：`memories` 新增 `channel TEXT NOT NULL DEFAULT 'event'`（`event` | `glossary`）、`chunk_id TEXT`、`ts INTEGER`（提纯阶段「相对时间绝对化」产出的精确事件时间戳）、`aliases TEXT NOT NULL DEFAULT '[]'`（JSON 数组，glossary 专用）。迁移：现有行自动落 `event`/`[]`，启动时按 `PRAGMA table_info` 缺列则 `ALTER TABLE ADD COLUMN`（幂等）。`event` 走时间衰减 + 按 `chunk_id`/`|Δts|` 邻域回捞；`glossary` 走 Upsert（`term` 精确或 cosine > 0.88）并**豁免时间衰减**，入库文本 `词条 + 别名列表 + 定义` 拼接；预留 FTS5 / BM25 列（本轮不实现）。
+- **近况摘要（S7a）**：`memory/session_summaries.jsonl` 滚动 3 条，退出时触发，不依赖状态机；动态尾部 `<recent_sessions>` 注入。
+- **情绪残余（S7b，S9 之后）**：在 `system_state` 或独立表记录 `mood_momentum`（当晚结算情绪状态、强度与衰减截止时间戳）。
 - **睡眠状态机队列（S9）**：记录全局 `presence_state`（`AWAKE` / `SLEEPING`、`wake_at`）及 `pending_inbox` 未读阻塞队列。
 
 ---
@@ -124,7 +125,7 @@ CREATE TABLE memories (
    - **近期通道（3 个名额）：**
      $$\text{Score} = 0.65 \cdot \text{CosineSim} + 0.20 \cdot \exp\left(-\frac{\Delta t}{30\text{ days} \times (1 + 0.2 \cdot \text{access\_count})}\right) + 0.15 \cdot \frac{\text{importance}}{5}$$
    - **远期拼图通道（2 个名额）：** 关闭时间衰减，仅按纯 `CosineSim` 排序，专门打捞数月前的远期伏笔。
-3. **第三层：内存锚点意图路由**
+3. **第三层：内存锚点意图路由**（**v0.2 / S8 决策：保留不废**——锚点与向量召回互补，「上次那事怎么样了」这类无关键词查询向量天然弱，锚点放宽阈值正是补这个；S6 实测无问题）
    启动时预加载两组特征短句向量常驻内存，与 `user_vec` 点积匹配（`CosineSim >= 0.62` 触发）：
    - **回溯锚点**（如“上次那事怎么样了”“记得我之前提过吗”）：阈值放宽至 `0.45`，召回上限扩至 Top-8。
    - **决策/纠结锚点**（如“拿不准怎么选”“很纠结要不要做”）：额外执行一次 `WHERE category IN ('principle', 'lesson')` 定向查询。
@@ -132,10 +133,11 @@ CREATE TABLE memories (
 ### 5.2 XML 语义边界与 Prompt Cache 锁死拼装
 固定拼装顺序为 **`静态前缀（SOUL.md + USER.md）→ 动态记忆区 → 当日对话流水`**（动态内容严禁放最开头，避免每轮击穿 KV Cache）：
 1. **`system_instruction`（静态置顶，字节锁死吃满 Cache）：**
-   包裹 `<soul>`（`SOUL.md`）与 `<user_profile>`（`USER.md`）。
+   包裹 `<soul>`（`SOUL.md`）与 `<user_profile>`（`USER.md`）。**v0.2 / S7a 起对这两个可信静态文件不再 `xml_escape`**（用户手写、可信；避免 `<examples>` 等标签变成 `&lt;`）；**动态内容（召回记忆、近况摘要、`<turn_context>`、用户输入）仍必须转义**。
 2. **动态记忆区与上下文挂载（尾部/非前缀区）：**
    - v0.1：在最新一条用户消息前紧贴拼接 `<recalled_memories>`（本轮召回记忆，未命中留空）与 `<turn_context>`（当前精确时间戳 + 单行格式微锚点）。
-   - v0.2（S7）升级为**动态记忆区三件套**：`<recalled_memories>`（`events` + 豁免衰减 `glossary` 单通道注入，废除外置关键词触发器）+ `<recent_sessions>`（最近 1～3 次会话摘要）+ `<mood_momentum>`（昨日结算的情绪残余与衰减状态）。
+   - v0.2（S7a / S8）：`<recalled_memories>` 升级为 `events` + 豁免衰减 `glossary` 双通道注入（锚点路由保留）；新增 `<recent_sessions>`（最近 1～3 次会话摘要，退出时触发）。
+   - v0.3（S7b，S9 之后）：新增 `<mood_momentum>`（昨日结算的情绪残余与衰减状态）。
 3. **`History[1..N-1]`（当日对话流水 / 活跃窗口）：**
    从 `raw_logs.jsonl` 读取 `msg_id > active_cursor_id` 的原始对话（v0.2 起按睡眠节律日结清空，日内超 120 条触发安全阀折叠）。
 
@@ -162,10 +164,12 @@ CREATE TABLE memories (
     $$\text{BoundaryScore}(i) = 0.5 \cdot \min\left(\frac{\Delta t_i}{30\text{ min}}, 1.0\right) + 0.5 \cdot \big(1 - \text{CosineSim}(V_i, V_{i+1})\big)$$
 - **提纯入库与去重覆盖：** 切出章节交 **GLM-5.4** 提炼为带 `[YYYY-MM-DD]` 的原子事实，`CosineSim > 0.88` 覆盖更新，完成后推进 `active_cursor_id`。
 
-### 6.2 v0.2 演进（S7 / S8）：睡眠节律日结 + 双通道原子化落盘
-- **按“睡眠节律”切分上下文（S7）：**
-  - 废弃固定条数滑动窗口，改为每晚进入 `SLEEPING` 且静默后触发日结归档：一次性完成**长期记忆提炼 + 昨日摘要生成 + 情绪残余结算 + 推进游标清空当日流水**。
-  - 加设**日内高水位安全阀**（如单日超 120 条时折叠前半天流水，防止上下文过长稀释人设注意力）。
+### 6.2 v0.2 演进（S7a / S8）与 v0.3 演进（S9 → S7b）：近况摘要 + 双通道原子化 + 睡眠日结
+- **近况连续性摘要（S7a，v0.2，不依赖状态机）：**
+  - 会话退出时（`/exit` / EOF / Ctrl-C）由 GLM-5.4 生成本次会话短摘要，滚动保留 3 条，拼入动态尾部 `<recent_sessions>`；user 消息 < 3 不生成；`COMPANION_SESSION_DIGEST=0` 可关。
+- **按“睡眠节律”切分上下文（S7b，v0.3，**必须在 S9 之后**）：**
+  - 进入 `SLEEPING` 且静默后触发日结归档：一次性完成**长期记忆提炼 + 昨日摘要生成 + 情绪残余结算 + 推进游标清空当日流水**；S7a 的退出触发保留为兜底。
+  - 加设**日内高水位安全阀**（如单日超 120 条时折叠前半天流水，不删行，防稀释人设注意力）。
 - **单次原子化 LLM 双通道分流（S8）：**
   - 后台原子化 LLM（GLM-5.4，关 Thinking）在完成去噪、指代消解和相对时间绝对化的同时，输出结构化 JSON，拆为两类落盘：
     - `events`（一次性情景事实）：直接追加写入，元数据附带 `chunk_id` 与精确时间戳 `ts`，需要还原完整背景时按时间邻域回捞相邻事实；同主题正反观点的时效判定交由主模型结合时间戳处理。
@@ -188,9 +192,9 @@ CREATE TABLE memories (
 - **已完成（S0–S5.20）：** `handle_turn` + `35k/15k` 换页 + GLM-5.4 提纯 + 三层漏斗检索 + XML 缓存锁死拼装 + 动态防抖/抢占协调层（`TurnCoordinator`）+ 终端原子输出与本地斜杠命令（`/stats`、`/evict`、`/search`、`/prompt`、`/history`）。
 - **收尾补丁（S5.21）：** 输出拆条兜底（`\n{2,}` → `|||` + `.strip()` + 去空），在 **S6 端到端实测**前落地。
 
-### v0.2：记忆管线升级与异步代谢闭环（S7 / S8）
-- **S7（上下文生命周期与动态三件套）：** 巩固 KV Cache 静态前缀顺序；动态区落地 `<recalled_memories>` + `<recent_sessions>` + `<mood_momentum>`；废弃滑动窗口，改为睡眠节律日结归档 + 日内 120 条高水位安全阀。
-- **S8（双通道原子化向量库与词典自动化）：** 废除外置关键词触发器，单次原子化 LLM 分流落盘 `events`（追加 + `chunk_id`/`ts` 邻域回捞）与 `glossary`（Upsert + 豁免衰减 + 前缀拼接），预留 SQLite FTS5 / BM25 Hybrid Search。
+### v0.2：记忆管线升级与异步代谢闭环（S7a / S8）
+- **S7a（KV Cache 保序 + 近况摘要）：** 巩固静态前缀顺序；`SOUL.md`/`USER.md` 不再 `xml_escape`（动态内容仍转义）；动态区落地 `<recent_sessions>`（退出时触发，不依赖状态机）。
+- **S8（双通道原子化向量库；**锚点路由保留**）：** 单次原子化 LLM 分流落盘 `events`（追加 + `chunk_id`/`ts` 邻域回捞）与 `glossary`（Upsert + 豁免衰减 + 前缀拼接），同表加 `channel` 列，预留 SQLite FTS5 / BM25 Hybrid Search。
 - 同步补齐 `memory/` 独立 Git 保护、MiniMax-M4 红线拦截与主链路 Auto-Fallback。
 
 ### v0.3：睡眠状态机网关、QQ 接入与全模态拟人层（S9）
