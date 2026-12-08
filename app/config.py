@@ -5,6 +5,7 @@ and out-of-range values raise ConfigError; no defaults or environment fallbacks
 are applied.
 """
 
+import math
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
@@ -95,6 +96,20 @@ class LoggingCfg:
 
 
 @dataclass(frozen=True, slots=True)
+class QQCfg:
+    enabled: bool
+    admin_user_ids: tuple[int, ...]
+    allow_private: bool
+    allow_group_ids: tuple[int, ...]
+    debounce_window: float
+    onebot_ws_url: str
+    onebot_access_token: str
+    reply_delay_base: float
+    reply_delay_per_char: float
+    reply_delay_max: float
+
+
+@dataclass(frozen=True, slots=True)
 class Config:
     paths: PathsCfg
     api_keys: ApiKeysCfg
@@ -105,6 +120,7 @@ class Config:
     pager: PagerCfg
     logging: LoggingCfg
     timezone: str
+    qq: QQCfg
 
 
 def find_repo_root(start: Path | None = None) -> Path:
@@ -165,6 +181,11 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
         if path in {"models.embedding", "window.token_estimator", "window.tiktoken_encoding", "timezone"}:
             if not value.strip():
                 raise ConfigError(f"{path}: expected a non-empty string")
+        if path == "qq.onebot_ws_url":
+            if not value.strip():
+                raise ConfigError(f"{path}: expected a non-empty string")
+            if not value.startswith(("ws://", "wss://")):
+                raise ConfigError(f"{path}: must start with ws:// or wss://")
         if path == "models.main_chat_protocol" and value not in ("google", "openai"):
             raise ConfigError(f"{path}: must be 'google' or 'openai'")
         if path == "logging.level":
@@ -196,9 +217,27 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
     if kind is float:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ConfigError(f"{path}: expected a number")
+        if path in {
+            "qq.debounce_window", "qq.reply_delay_base", "qq.reply_delay_per_char", "qq.reply_delay_max",
+        }:
+            try:
+                number = float(value)
+            except OverflowError as exc:
+                raise ConfigError(f"{path}: must be a finite number >= 0") from exc
+            if not math.isfinite(number) or number < 0:
+                raise ConfigError(f"{path}: must be a finite number >= 0")
+            return number
         if not 0.0 <= value <= 1.0:
             raise ConfigError(f"{path}: must be in [0, 1]")
         return float(value)
+
+    if path in {"qq.admin_user_ids", "qq.allow_group_ids"}:
+        if not isinstance(value, list):
+            raise ConfigError(f"{path}: expected a list of integers")
+        for index, item in enumerate(value):
+            if not isinstance(item, int) or isinstance(item, bool):
+                raise ConfigError(f"{path}[{index}]: expected an integer")
+        return tuple(value)
 
     if kind == tuple[str, ...]:
         if not isinstance(value, list) or not value:

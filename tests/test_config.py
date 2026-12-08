@@ -1,6 +1,7 @@
 """Stage 0 acceptance tests for the config contract and isolation baseline."""
 
 import ast
+import re
 import socket
 import subprocess
 from copy import deepcopy
@@ -61,15 +62,16 @@ def _mutate(example_yaml_path, tmp_path):
     return load_mutated
 
 
-def test_template_has_exactly_42_leaves(example_yaml_path):
+def test_template_has_exactly_52_leaves(example_yaml_path):
     template = _load_template_yaml(example_yaml_path)
     assert set(template) == {
-        "paths", "api_keys", "endpoints", "models", "window", "retrieval", "pager", "logging", "timezone",
+        "paths", "api_keys", "endpoints", "models", "window", "retrieval", "pager", "logging", "timezone", "qq",
     }
     leaves = dict(_leaves(template))
-    assert len(leaves) == 42
+    assert len(leaves) == 52
     assert {path for path, value in leaves.items() if isinstance(value, list)} == {
         "retrieval.anchor_phrases.recall", "retrieval.anchor_phrases.decision", "pager.categories",
+        "qq.admin_user_ids", "qq.allow_group_ids",
     }
 
 
@@ -77,11 +79,15 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
     template_leaves = dict(_leaves(_load_template_yaml(example_yaml_path)))
     declared = list(iter_leaf_fields())
     dataclass_leaves = dict(declared)
-    assert len(declared) == 42
+    assert len(declared) == 52
     assert template_leaves.keys() == dataclass_leaves.keys()
     assert list(dataclass_leaves) == list(template_leaves)
     for path, value in template_leaves.items():
-        assert dataclass_leaves[path] == (tuple[str, ...] if isinstance(value, list) else type(value))
+        if path in {"qq.admin_user_ids", "qq.allow_group_ids"}:
+            expected_type = tuple[int, ...]
+        else:
+            expected_type = tuple[str, ...] if isinstance(value, list) else type(value)
+        assert dataclass_leaves[path] == expected_type, path
     with pytest.raises(ConfigError, match=r"pager\.extra.*unknown"):
         _mutate("pager.extra", 1)
 
@@ -133,8 +139,18 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "logging.format": "%(asctime)s %(levelname)s %(name)s %(message)s",
         "logging.file": "",
         "timezone": "Asia/Shanghai",
+        "qq.enabled": False,
+        "qq.admin_user_ids": (),
+        "qq.allow_private": True,
+        "qq.allow_group_ids": (),
+        "qq.debounce_window": 2.0,
+        "qq.onebot_ws_url": "ws://127.0.0.1:3001",
+        "qq.onebot_access_token": "",
+        "qq.reply_delay_base": 0.6,
+        "qq.reply_delay_per_char": 0.04,
+        "qq.reply_delay_max": 4.0,
     }
-    assert len(expected) == 42
+    assert len(expected) == 52
     for path, value in expected.items():
         assert _get(cfg, path) == value, path
     assert isinstance(cfg.window.hard_limit_tokens, int)
@@ -151,6 +167,84 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
 def test_archive_backups_validation(_mutate, value, message):
     with pytest.raises(ConfigError, match=rf"^window\.archive_backups: {message}$"):
         _mutate("window.archive_backups", value)
+
+
+@pytest.mark.parametrize(("value", "message"), [
+    ("", "expected a non-empty string"),
+    ("   ", "expected a non-empty string"),
+    ("http://x", "must start with ws:// or wss://"),
+    ("WS://x", "must start with ws:// or wss://"),
+    (5, "expected a string"),
+])
+def test_qq_onebot_ws_url_validation(_mutate, value, message):
+    with pytest.raises(ConfigError, match=rf"^qq\.onebot_ws_url: {message}$"):
+        _mutate("qq.onebot_ws_url", value)
+
+
+def test_qq_secure_websocket_url_is_accepted(_mutate):
+    assert _mutate("qq.onebot_ws_url", "wss://x").qq.onebot_ws_url == "wss://x"
+
+
+@pytest.mark.parametrize("path", [
+    "qq.debounce_window", "qq.reply_delay_base", "qq.reply_delay_per_char", "qq.reply_delay_max",
+])
+@pytest.mark.parametrize(("value", "message"), [
+    (-0.1, "must be a finite number >= 0"),
+    ("0.04", "expected a number"),
+    (float("nan"), "must be a finite number >= 0"),
+    (float("inf"), "must be a finite number >= 0"),
+    (True, "expected a number"),
+    pytest.param(10**400, "must be a finite number >= 0", id="float-overflow"),
+])
+def test_qq_numeric_validation(_mutate, path, value, message):
+    with pytest.raises(ConfigError, match=rf"^{re.escape(path)}: {message}$"):
+        _mutate(path, value)
+
+
+@pytest.mark.parametrize("path", ["qq.admin_user_ids", "qq.allow_group_ids"])
+@pytest.mark.parametrize(("value", "suffix"), [
+    ([1, "2"], "[1]: expected an integer"),
+    ([True], "[0]: expected an integer"),
+    ([1.0], "[0]: expected an integer"),
+    ("1", ": expected a list of integers"),
+])
+def test_qq_id_list_validation(_mutate, path, value, suffix):
+    with pytest.raises(ConfigError, match=rf"^{re.escape(path + suffix)}$"):
+        _mutate(path, value)
+
+
+@pytest.mark.parametrize("path", ["qq.admin_user_ids", "qq.allow_group_ids"])
+@pytest.mark.parametrize("value", [[], [10001, 10002]])
+def test_qq_id_lists_are_converted_to_tuples(_mutate, path, value):
+    assert _get(_mutate(path, value), path) == tuple(value)
+
+
+@pytest.mark.parametrize("path", ["qq.enabled", "qq.allow_private"])
+def test_qq_booleans_reject_strings(_mutate, path):
+    with pytest.raises(ConfigError, match=rf"^{re.escape(path)}: expected a boolean$"):
+        _mutate(path, "false")
+
+
+@pytest.mark.parametrize("path", ["qq.enabled", "qq.allow_private"])
+@pytest.mark.parametrize("value", [True, False])
+def test_qq_booleans_are_accepted(_mutate, path, value):
+    assert _get(_mutate(path, value), path) is value
+
+
+@pytest.mark.parametrize("value", ["", "s3cret"])
+def test_qq_access_token_accepts_strings(_mutate, value):
+    assert _mutate("qq.onebot_access_token", value).qq.onebot_access_token == value
+
+
+def test_qq_access_token_rejects_non_string(_mutate):
+    with pytest.raises(ConfigError, match=r"^qq\.onebot_access_token: expected a string$"):
+        _mutate("qq.onebot_access_token", 5)
+
+
+@pytest.mark.parametrize("value", [0, 3])
+def test_qq_debounce_window_accepts_integer_as_float(_mutate, value):
+    window = _mutate("qq.debounce_window", value).qq.debounce_window
+    assert window == float(value) and type(window) is float
 
 
 def test_template_embedding_is_supported_by_fastembed(example_yaml_path):
@@ -324,7 +418,7 @@ def test_config_is_frozen(example_yaml_path):
     cfg = _load_example(example_yaml_path)
     for obj, field in [
         (cfg.paths, "memory_dir"), (cfg, "timezone"),
-        (cfg.retrieval, "top_k_recent"), (cfg.retrieval.anchor_phrases, "recall"),
+        (cfg.retrieval, "top_k_recent"), (cfg.retrieval.anchor_phrases, "recall"), (cfg.qq, "enabled"),
     ]:
         with pytest.raises(FrozenInstanceError):
             setattr(obj, field, getattr(obj, field))

@@ -23,5 +23,8 @@ fastembed>=0.4.0
 # 窗口 Token 阈值本地估算（离线，仅用于 35k/15k 切块判断）
 tiktoken>=0.7.0
 
+# QQ 网关（S5.25）：LLBot OneBot v11 正向 WebSocket 客户端（已是 google-genai 的传递依赖，显式声明）
+websockets>=13,<18
+
 # 测试
 pytest>=8.0.0

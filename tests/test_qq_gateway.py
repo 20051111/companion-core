@@ -1,0 +1,675 @@
+"""Offline acceptance tests for the LLBot OneBot v11 QQ gateway."""
+
+import hashlib
+import json
+import os
+import queue
+import random
+import re
+import shutil
+import subprocess
+import sys
+import threading
+from concurrent.futures import Future
+from contextlib import ExitStack, contextmanager
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK, InvalidStatus
+
+from app import qq_bot
+from app.adapters.qq_gateway import QQGateway
+from app.cli_chat import PURIFY_INSTRUCTION
+from app.config import ConfigError, load_config
+from app.context_builder import ContextBuilder
+from app.core import CompanionCore, CoreError
+from app.embedder import FakeEmbedder
+from app.llm import FakeClient
+from app.memory_pager import MemoryPager
+from app.rawlog import RawLog
+from app.retrieval import Retriever
+from app.store import Store
+
+
+def _clock():
+    return 1765121400
+
+
+def _background(action):
+    result = Future()
+
+    def run():
+        try:
+            result.set_result(action())
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    threading.Thread(target=run, daemon=True).start()
+    return result
+
+
+def _wait_for(action):
+    return _background(action).result(timeout=5)
+
+
+@pytest.fixture
+def make_core(tmp_path, example_yaml_path):
+    with ExitStack() as stack:
+        def build(replies=("ok",), *, admin=(1,), allow_private=True, allow_group_ids=(),
+                  debounce_window=0.05, **cfg_overrides):
+            profiles = tmp_path / "profiles"
+            profiles.mkdir()
+            (profiles / "SOUL.md").write_text("静态角色", encoding="utf-8")
+            (profiles / "USER.md").write_text("静态档案", encoding="utf-8")
+            cfg = load_config(example_yaml_path, repo_root=tmp_path)
+            qq = replace(
+                cfg.qq, admin_user_ids=admin, allow_private=allow_private,
+                allow_group_ids=allow_group_ids, debounce_window=debounce_window, **cfg_overrides,
+            )
+            cfg = replace(cfg, qq=qq, paths=replace(cfg.paths, memory_dir=str(profiles)))
+            log = RawLog(profiles / "raw_logs.jsonl", clock=_clock)
+            store = stack.enter_context(Store(cfg.paths.db_path, categories=cfg.pager.categories, clock=_clock))
+            embedder = FakeEmbedder(8)
+            retriever = Retriever(store=store, embedder=embedder, retrieval_cfg=cfg.retrieval, clock=_clock)
+            builder = ContextBuilder(
+                raw_log=log, store=store, retriever=retriever, memory_dir=profiles,
+                timezone_name=cfg.timezone, clock=_clock,
+            )
+            purify = FakeClient(["[]"])
+            pager = MemoryPager(
+                raw_log=log, store=store, embedder=embedder, client=purify,
+                config=cfg, clock=_clock, purify_instruction=PURIFY_INSTRUCTION,
+            )
+            return CompanionCore(
+                config=cfg, raw_log=log, store=store, retriever=retriever, context_builder=builder,
+                client=FakeClient(replies), pager=pager, purify_client=purify, clock=_clock,
+            )
+
+        yield build
+
+
+class FakeWS:
+    def __init__(self, recv_queue=()):
+        self.sent: list[str] = []
+        self.recv_queue = queue.Queue()
+        for item in recv_queue:
+            self.recv_queue.put(item)
+        self.closed = False
+
+    def recv(self):
+        try:
+            item = self.recv_queue.get(timeout=5)
+        except queue.Empty:
+            raise ConnectionClosedOK(None, None) from None
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def send(self, text):
+        self.sent.append(text)
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.recv_queue.put(ConnectionClosedOK(None, None))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+
+class RecordingSleep:
+    def __init__(self):
+        self.calls: list[float] = []
+
+    def __call__(self, value):
+        self.calls.append(value)
+
+
+def _unexpected(*args, **kwargs):
+    pytest.fail("unexpected WebSocket connection or download")
+
+
+@pytest.fixture
+def attach():
+    with ExitStack() as stack:
+        def build(core, *, ws=None, sleep=None, ws_factory=_unexpected, downloader=_unexpected):
+            ws = ws if ws is not None else FakeWS()
+            sleep = sleep if sleep is not None else RecordingSleep()
+            gateway = QQGateway(
+                core, core.config, sleep=sleep, rng=random.Random(1234),
+                ws_factory=ws_factory, downloader=downloader,
+            )
+            gateway._ws = ws
+            stack.callback(_wait_for, gateway.stop)
+            return gateway, ws, sleep
+
+        yield build
+
+
+def _event(user_id=1, text="你好", *, message_type="private", group_id=None):
+    event = {
+        "post_type": "message", "message_type": message_type, "user_id": user_id,
+        "message": [{"type": "text", "data": {"text": text}}],
+    }
+    if group_id is not None:
+        event["group_id"] = group_id
+    return event
+
+
+def _receive(gateway, event):
+    gateway.handle_event(json.dumps(event))
+
+
+def _actions(ws):
+    return [json.loads(item) for item in ws.sent]
+
+
+def _replies(ws):
+    return [item["params"]["message"] for item in _actions(ws)]
+
+
+def test_private_delivery_bubbles_and_delay(make_core, attach, monkeypatch):
+    core = make_core(("a|||bb|||ccc",), admin=(234567890,))
+    order = []
+    gateway, ws, _ = attach(core, sleep=lambda delay: order.append(("sleep", delay)))
+    send = ws.send
+
+    def record_send(payload):
+        order.append(("send", json.loads(payload)["params"]["message"]))
+        send(payload)
+
+    monkeypatch.setattr(ws, "send", record_send)
+    _receive(gateway, _event(234567890, " 你好 "))
+    _wait_for(gateway.coordinator.barrier)
+
+    assert gateway.config is core.config
+    assert [item.text for item in core.history() if item.role == "user"] == ["你好"]
+    actions = _actions(ws)
+    assert [item["action"] for item in actions] == ["send_private_msg"] * 3
+    assert [item["params"] for item in actions] == [
+        {"user_id": 234567890, "message": bubble} for bubble in ("a", "bb", "ccc")
+    ]
+    echoes = [item["echo"] for item in actions]
+    assert all(echoes) and len(set(echoes)) == 3
+    rng = random.Random(1234)
+    second, third = [min(4.0, 0.6 + length * 0.04) * (1 + (rng.random() - 0.5) * 0.4) for length in (2, 3)]
+    assert order == [
+        ("send", "a"), ("sleep", pytest.approx(second)), ("send", "bb"),
+        ("sleep", pytest.approx(third)), ("send", "ccc"),
+    ]
+
+
+@pytest.mark.parametrize(("options", "event", "expected"), [
+    ({}, _event(2), None),
+    ({}, _event(1, message_type="group", group_id=99), None),
+    ({"allow_private": False}, _event(1), None),
+    ({"admin": ()}, _event(42), {"user_id": 42, "message": "ok"}),
+    ({}, _event(1), {"user_id": 1, "message": "ok"}),
+    ({"allow_group_ids": (99,)}, _event(42, message_type="group", group_id=99),
+     {"group_id": 99, "message": "ok"}),
+])
+def test_allowlist_and_group_routing(make_core, attach, options, event, expected):
+    core = make_core(**options)
+    gateway, ws, _ = attach(core)
+    _receive(gateway, event)
+    _wait_for(gateway.coordinator.barrier)
+
+    actions = _actions(ws)
+    if expected is None:
+        assert actions == []
+        assert core.history() == []
+        assert core.client.calls == 0
+    else:
+        assert core.client.calls == 1
+        assert [item.text for item in core.history() if item.role == "user"] == ["你好"]
+        assert len(actions) == 1
+        assert actions[0]["action"] == ("send_group_msg" if "group_id" in expected else "send_private_msg")
+        assert actions[0]["params"] == expected
+
+
+def test_admin_commands_barrier_precedes_send(make_core, attach, monkeypatch):
+    core = make_core()
+    gateway, ws, _ = attach(core)
+    order = []
+    barrier, send = gateway.coordinator.barrier, ws.send
+
+    def record_barrier():
+        order.append("barrier")
+        barrier()
+
+    def record_send(payload):
+        order.append("send")
+        send(payload)
+
+    monkeypatch.setattr(gateway.coordinator, "barrier", record_barrier)
+    monkeypatch.setattr(ws, "send", record_send)
+    monkeypatch.setattr(core, "evict", lambda: pytest.fail("/evict must never call core.evict"))
+    _wait_for(lambda: _receive(gateway, _event(text="/stats")))
+    assert order == ["barrier", "send"]
+    assert all(field in _replies(ws)[0] for field in ("window_tokens:", "active_cursor_id:", "memory_count:"))
+    for command in ("/evict", "/reset", "/stop", "/exit", "/quit"):
+        _wait_for(lambda: _receive(gateway, _event(text=command)))
+        assert "QQ 侧不支持该命令" in _replies(ws)[-1]
+    assert core.client.calls == 0
+    assert core.history() == []
+
+
+@pytest.mark.parametrize(("options", "event"), [
+    ({"admin": ()}, _event(2, "/stats")),
+    ({"allow_group_ids": (99,)}, _event(2, "/stats", message_type="group", group_id=99)),
+])
+def test_non_admin_command_is_normal_chat(make_core, attach, options, event):
+    core = make_core(**options)
+    gateway, ws, _ = attach(core)
+    _receive(gateway, event)
+    _wait_for(gateway.coordinator.barrier)
+    assert [item.text for item in core.history() if item.role == "user"] == ["/stats"]
+    assert _replies(ws) == ["ok"]
+
+
+def test_command_formats_and_history_cap(make_core, attach, monkeypatch):
+    core = make_core()
+    gateway, ws, _ = attach(core)
+    core.ingest_user("history sample")
+    limits = []
+    history = core.history
+
+    def record_history(limit):
+        limits.append(limit)
+        return history(limit)
+
+    monkeypatch.setattr(core, "history", record_history)
+    cases = {
+        "/search": "用法：/search <关键词>",
+        "/search 关键词": "未召回记忆",
+        "/history nope": "用法：/history [正整数]，默认 20",
+        "/history 0": "用法：/history [正整数]，默认 20",
+        "/history 5": "history sample",
+        "/history 1000": "history sample",
+        "/history": "history sample",
+        "/prompt": "system_instruction:",
+        "/unknown args": "未知命令：/unknown",
+    }
+    for command, expected in cases.items():
+        _wait_for(lambda: _receive(gateway, _event(text=command)))
+        assert expected in _replies(ws)[-1]
+    assert limits == [5, 500, 20]
+    assert core.client.calls == 0
+
+
+def test_command_error_details_stay_in_logs(make_core, attach, monkeypatch, caplog):
+    core = make_core(allow_group_ids=(99,))
+    gateway, ws, _ = attach(core)
+
+    def fail_stats():
+        raise CoreError("private diagnostic")
+
+    monkeypatch.setattr(core, "stats", fail_stats)
+    _wait_for(lambda: _receive(gateway, _event(1, "/stats", message_type="group", group_id=99)))
+    assert "private diagnostic" in caplog.text
+    assert _replies(ws) == ["刚才出了点问题，稍后再试"]
+    assert _actions(ws)[0]["params"]["group_id"] == 99
+
+
+def test_error_isolated_and_next_turn_works(make_core, attach):
+    class FailingOnceClient(FakeClient):
+        failed = False
+
+        def chat(self, **kwargs):
+            if not self.failed:
+                self.failed = True
+                raise RuntimeError("boom")
+            return super().chat(**kwargs)
+
+    core = make_core()
+    core.client = FailingOnceClient(("next",))
+    gateway, ws, _ = attach(core)
+    _receive(gateway, _event(text="first"))
+    _wait_for(gateway.coordinator.barrier)
+    assert _replies(ws) == ["刚才出了点问题，稍后再试"]
+    _receive(gateway, _event(text="second"))
+    _wait_for(gateway.coordinator.barrier)
+    assert _replies(ws) == ["刚才出了点问题，稍后再试", "next"]
+
+
+def test_send_error_does_not_prevent_following_bubble(make_core, attach, monkeypatch):
+    core = make_core(("first|||second",))
+    gateway, ws, sleep = attach(core)
+    send = ws.send
+
+    def flaky_send(payload):
+        if json.loads(payload)["params"]["message"] == "first":
+            raise OSError("send failed")
+        send(payload)
+
+    monkeypatch.setattr(ws, "send", flaky_send)
+    _receive(gateway, _event())
+    _wait_for(gateway.coordinator.barrier)
+    assert _replies(ws) == ["second"]
+    assert len(sleep.calls) == 1
+
+
+@pytest.mark.parametrize("next_user", [1, 2])
+def test_message_queued_during_reply_keeps_its_destination(make_core, attach, monkeypatch, next_user):
+    core = make_core(("first|||second", "next"), admin=())
+    sending, release, intake = threading.Event(), threading.Event(), threading.Event()
+
+    def pause(delay):
+        sending.set()
+        assert release.wait(5)
+
+    gateway, ws, _ = attach(core, sleep=pause)
+    barrier, submit = gateway.coordinator.barrier, gateway.coordinator.submit
+
+    def record_intake(text, media):
+        submit(text, media)
+        intake.set()
+
+    def record_switch():
+        intake.set()
+        barrier()
+
+    _receive(gateway, _event(text="start"))
+    gateway.coordinator.flush()
+    try:
+        assert sending.wait(5)
+        monkeypatch.setattr(gateway.coordinator, "submit", record_intake)
+        monkeypatch.setattr(gateway.coordinator, "barrier", record_switch)
+        later = _background(lambda: _receive(gateway, _event(next_user, "later")))
+        assert intake.wait(5)
+    finally:
+        release.set()
+    later.result(timeout=5)
+    _wait_for(barrier)
+    assert [(action["params"]["user_id"], action["params"]["message"]) for action in _actions(ws)] == [
+        (1, "first"), (1, "second"), (next_user, "next"),
+    ]
+
+
+def test_media_download_writes_relative_ref(make_core, attach, tmp_path):
+    content = b"\xff\xd8\xff\xe0fake"
+    downloads = []
+
+    def download(url):
+        downloads.append(url)
+        return content
+
+    core = make_core()
+    gateway, _, _ = attach(core, downloader=download)
+    url = "https://example.invalid/a.jpg?query=unused"
+    event = _event(text="部分一")
+    event["message"].extend([
+        {"type": "image", "data": {"url": url}},
+        {"type": "text", "data": {"text": "部分二"}},
+    ])
+    _receive(gateway, event)
+    _wait_for(gateway.coordinator.barrier)
+    assert downloads == [url]
+    user = core.history()[0]
+    assert user.text == "部分一部分二"
+    (path,) = user.media_refs
+    prefix = hashlib.sha256(content).hexdigest()[:12]
+    assert re.fullmatch(rf"profiles/media/\d{{4}}-\d{{2}}-\d{{2}}/{prefix}\.jpg", path)
+    assert "data:" not in path and "base64," not in path
+    assert (tmp_path / Path(path)).read_bytes() == content
+
+
+def test_media_failure_or_missing_url_does_not_block_text(make_core, attach):
+    downloads = []
+
+    def fail(url):
+        downloads.append(url)
+        raise OSError("cannot fetch image")
+
+    core = make_core()
+    gateway, ws, _ = attach(core, downloader=fail)
+    url = "https://example.invalid/image"
+    event = _event(text="caption")
+    event["message"].extend([
+        {"type": "image", "data": {"file": "missing-url"}},
+        {"type": "image", "data": {"url": url}},
+    ])
+    _receive(gateway, event)
+    _wait_for(gateway.coordinator.barrier)
+    assert downloads == [url]
+    assert core.history()[0].text == "caption"
+    assert core.history()[0].media_refs == ()
+    assert _replies(ws) == ["ok"]
+
+
+def test_media_only_is_accepted_and_encoded_text_is_dropped(make_core, attach):
+    core = make_core()
+    gateway, ws, _ = attach(core, downloader=lambda _: b"\x89PNGfake")
+    event = _event(text="data:image/png;base64,AAAA")
+    event["message"].append({"type": "image", "data": {"url": "https://example.invalid/img"}})
+    _receive(gateway, event)
+    _wait_for(gateway.coordinator.barrier)
+    assert core.history()[0].text == ""
+    assert core.history()[0].media_refs[0].endswith(".png")
+    assert _replies(ws) == ["ok"]
+
+
+def test_ignored_events_and_heartbeat(make_core, attach):
+    core = make_core()
+    gateway, ws, _ = attach(core)
+    before = gateway.last_heartbeat
+    for post_type in ("message_sent", "notice", "request", "meta_event"):
+        event = _event()
+        event.update(post_type=post_type, meta_event_type="heartbeat")
+        _receive(gateway, event)
+    _wait_for(gateway.coordinator.barrier)
+    assert before is None and gateway.last_heartbeat is not None
+    assert core.history() == []
+    assert ws.sent == []
+
+
+def test_invalid_frames_are_ignored_and_string_messages_are_not_parsed(make_core, attach):
+    core = make_core()
+    gateway, ws, _ = attach(core)
+    gateway.handle_event("not json")
+    gateway.handle_event("[]")
+    for event in (_event(True), _event(1.5), _event(message_type=[]), _event(message_type="group"), _event(text=" ")):
+        _receive(gateway, event)
+    _wait_for(gateway.coordinator.barrier)
+    assert core.history() == []
+    assert ws.sent == []
+    _receive(gateway, dict(_event(), message="[CQ:image,file=x] hi"))
+    _wait_for(gateway.coordinator.barrier)
+    assert core.history()[0].text == "[CQ:image,file=x] hi"
+
+
+def test_reconnect_after_factory_failure_and_peer_disconnect(make_core, attach, monkeypatch):
+    replied = threading.Event()
+    disconnected = FakeWS([ConnectionClosedError(None, None)])
+    healthy = FakeWS([json.dumps(_event())])
+    send = healthy.send
+
+    def record_reply(payload):
+        send(payload)
+        replied.set()
+
+    monkeypatch.setattr(healthy, "send", record_reply)
+    attempts = []
+
+    def factory():
+        attempts.append(True)
+        if len(attempts) in (1, 3):
+            raise ConnectionClosedError(None, None)
+        return disconnected if len(attempts) == 2 else healthy
+
+    gateway, _, sleep = attach(make_core(), ws_factory=factory)
+    run = _background(gateway.run)
+    assert replied.wait(5)
+    _wait_for(gateway.stop)
+    assert run.result(timeout=5) == 0
+    assert _wait_for(gateway.run) == 0
+    assert len(attempts) == 4
+    assert disconnected.closed and healthy.closed
+    assert _replies(healthy) == ["ok"]
+    assert sleep.calls == [1.0, 1.0]
+
+
+def test_reconnect_backoff_is_capped(make_core, attach):
+    sleep = RecordingSleep()
+
+    def factory():
+        raise OSError("offline")
+
+    def stop_after_seven(delay):
+        sleep(delay)
+        if len(sleep.calls) == 7:
+            gateway.stop()
+
+    gateway, _, _ = attach(make_core(), sleep=stop_after_seven, ws_factory=factory)
+    assert _wait_for(gateway.run) == 0
+    assert sleep.calls == [1, 2, 4, 8, 16, 32, 60]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_auth_rejection_does_not_retry(make_core, attach, status):
+    def factory():
+        raise InvalidStatus(SimpleNamespace(status_code=status))
+
+    gateway, _, sleep = attach(make_core(), ws_factory=factory)
+    assert _wait_for(gateway.run) == 2
+    assert sleep.calls == []
+
+
+@pytest.mark.parametrize("token", ["", "test-token"])
+def test_default_factory_builds_handshake_without_network(make_core, attach, monkeypatch, token):
+    attempts = []
+
+    def fake_connect(uri, **kwargs):
+        attempts.append((uri, kwargs))
+        raise InvalidStatus(SimpleNamespace(status_code=403))
+
+    monkeypatch.setattr("websockets.sync.client.connect", fake_connect)
+    core = make_core(onebot_access_token=token)
+    gateway, _, sleep = attach(core, ws_factory=None)
+    assert _wait_for(gateway.run) == 2
+    headers = {"Authorization": f"Bearer {token}"} if token else None
+    assert attempts == [(core.config.qq.onebot_ws_url, {"additional_headers": headers, "max_size": None})]
+    assert sleep.calls == []
+
+
+@pytest.fixture
+def configure_qq_entry(tmp_path, example_yaml_path, monkeypatch):
+    def configure(*, enabled=False):
+        raw = yaml.safe_load(example_yaml_path.read_text(encoding="utf-8"))
+        raw["paths"] = {
+            "memory_dir": str(tmp_path / "profiles"),
+            "db_path": str(tmp_path / "episodic.db"),
+        }
+        if enabled:
+            raw["qq"]["enabled"] = True
+        path = tmp_path / "config.yaml"
+        path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(qq_bot, "load_config", lambda p: load_config(p, repo_root=tmp_path))
+        return load_config(path, repo_root=tmp_path)
+
+    return configure
+
+
+def test_main_returns_zero_when_disabled(configure_qq_entry, monkeypatch, capsys):
+    configure_qq_entry()
+    monkeypatch.setattr(qq_bot, "build_core", lambda: pytest.fail("build_core must not run when disabled"))
+    monkeypatch.setattr(qq_bot, "QQGateway", lambda *a, **k: pytest.fail("QQGateway must not be constructed when disabled"))
+
+    assert qq_bot.main() == 0
+    out, err = capsys.readouterr()
+    assert "QQ 网关未启用" in out
+    assert err == ""
+
+
+@pytest.mark.parametrize("interrupted", [False, True], ids=["run-code", "ctrl-c"])
+def test_main_wires_gateway_and_returns_run_code(configure_qq_entry, monkeypatch, interrupted):
+    cfg = configure_qq_entry(enabled=True)
+    calls = []
+
+    @contextmanager
+    def store():
+        calls.append("enter store")
+        try:
+            yield
+        finally:
+            calls.append("exit store")
+
+    core = SimpleNamespace(store=store(), config=cfg)
+
+    def configure_logging(logging_cfg):
+        assert logging_cfg is cfg.logging
+        calls.append("configure logging")
+
+    class FakeGateway:
+        def __init__(self, actual_core, actual_cfg):
+            assert actual_core is core
+            assert actual_cfg is cfg
+            calls.append("construct gateway")
+
+        def run(self):
+            calls.append("run")
+            if interrupted:
+                raise KeyboardInterrupt
+            return 7
+
+        def stop(self):
+            calls.append("stop")
+
+    monkeypatch.setattr(qq_bot, "build_core", lambda: core)
+    monkeypatch.setattr(qq_bot, "_configure_logging", configure_logging)
+    monkeypatch.setattr(qq_bot, "QQGateway", FakeGateway)
+
+    assert qq_bot.main() == (0 if interrupted else 7)
+    expected = ["enter store", "configure logging", "construct gateway", "run"]
+    if interrupted:
+        expected.append("stop")
+    assert calls == [*expected, "exit store"]
+
+
+@pytest.mark.parametrize("error", [CoreError, ConfigError, OSError])
+def test_main_reports_startup_failure(configure_qq_entry, monkeypatch, capsys, error):
+    configure_qq_entry(enabled=True)
+
+    def fail():
+        raise error("db locked")
+
+    monkeypatch.setattr(qq_bot, "build_core", fail)
+    assert qq_bot.main() == 1
+    assert "启动失败：db locked" in capsys.readouterr().err
+
+
+def test_qq_bot_module_has_no_print_and_entrypoint_guard(repo_root):
+    source = (repo_root / "app" / "qq_bot.py").read_text(encoding="utf-8")
+    assert "print(" not in source
+    assert "raise SystemExit(main())" in source
+    assert "if not __package__:" in source
+
+
+def test_module_and_script_launch_import_same_main(tmp_path, repo_root):
+    if (repo_root / "config.yaml").exists() or (repo_root / "config.yaml").is_symlink():
+        # Outside the sandbox, use a config-free copy rather than the user's config.
+        shutil.copytree(repo_root / "app", tmp_path / "app", ignore=shutil.ignore_patterns("__pycache__"))
+        for marker in ("ARCHITECTURE.md", "PLAN.md"):
+            (tmp_path / marker).touch()
+        repo_root = tmp_path
+
+    for args in (["-m", "app.qq_bot"], ["app/qq_bot.py"]):
+        result = subprocess.run(
+            [sys.executable, *args],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            timeout=60,
+        )
+        assert result.returncode == 1, result.stderr
+        assert "启动失败：" in result.stderr
+        assert "cannot load config.yaml" in result.stderr
