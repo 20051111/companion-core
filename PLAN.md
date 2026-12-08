@@ -218,7 +218,8 @@
 - [x] S5.20 输入侧接管改默认关闭 + 输出侧原子写下沉回退路径
 - [x] S5.21 输出拆条兜底（`\n{2,}` → `|||` + `.strip()` + 去空，v0.1 收尾补丁）
 - [x] S5.22 归档备份与 `/evict` 强制执行（先备份 → 移出活跃窗口 → 提纯入库；`window.archive_backups` 默认 5，v0.1 收尾补丁）—— **已完成** `a59dfac`（353 tests green），首次走 worktree 沙箱施工
-- [x] S5.23 归档配对档案（原料 + 提纯原始响应 + 入库事实同文件落盘，便于调提纯 prompt；`fast_worker_a` 默认 GLM-5.4，M4 需探活 ALIVE）—— **已完成** `829669f`（365 tests green），沙箱 `wip/S5.23` 施工
+- [x] S5.23 归档配对档案（原料 + 提纯原始响应 + 入库事实同文件落盘，便于调提纯 prompt；`fast_worker_a` 默认 GLM-5.4，M4 需探活 ALIVE）—— **已完成** `829669f`（365 tests green）
+- [ ] S5.24 噪音门误伤中文短词修复（“火星”“面馆”“git”被 `len<=4` 直接跳过检索；改为只拦纯语气词），沙箱 `wip/S5.23` 施工
 - [ ] S6 端到端实测（integration，非 L3）
 - [ ] S7（v0.2）上下文生命周期与动态记忆区三件套（KV Cache 保序 + 睡眠节律日结 & 日内高水位安全阀）
 - [ ] S8（v0.2）双通道原子化向量库与词典自动化（`events` + 豁免衰减 `glossary`）
@@ -497,6 +498,23 @@
   6. 现有测试全绿。
 - **红线**：`handle_turn` 契约一字不改；`raw_logs.jsonl` 只增不改；`app/session.py`、`app/llm.py`、`app/context_builder.py`、`app/retrieval.py`、`app/store.py`、`app/cli_chat.py` 不得改动（**`PURIFY_INSTRUCTION` 本轮不动**，等用户看到配对档案、攒够样本后再针对性改，避免拍脑袋）；测试一律 `tmp_path`；禁真实网络 / 真实 LLM / 加载 fastembed；不新增依赖。
 - **配套架构变更（L1 已落 ARCHITECTURE §2.1）**：`fast_worker_a` **默认 GLM-5.4**；`MiniMax-M4` 仅作可选替代，必须 `pi-probe` 返回 `ALIVE` 才可启用，`NOKEY`/`AUTH` 一律回退 GLM。用户 `config.yaml` 当前把 `fast_worker_a` 路由到 M4 且该通道 2026-12-08 多次 `NOKEY`，**S6 实测前应改回 GLM-5.4**。
+- **S6 实测回填（2026-12-08 17:xx，用户真机）**：已通过——`/evict` 强制切块、自动换页触发与游标推进、不连续触发、归档三步 + 配对档案、`raw_logs` 不删行、提纯质量（用户自行调至 v3 `PURIFY_INSTRUCTION`，commit `bb256b5`，产出全为用户事实、无元信息、无助手内容）、`/prompt` 静态头部两轮逐字节相同。**未通过——`/search` 对“火星”“面馆”“git”“今天天气怎么样”全部返回未召回**，根因见 S5.24。
+
+### Stage 5.24 — 噪音门误伤中文短词修复（v0.1 收尾补丁，插在 S6 之前）
+- **动机（S6 实测发现）**：`app/retrieval.py:75` 噪音门判定 `len(clean_text(query)) <= noise_gate_max_len(4)` 按码点计数，**中文 2～4 字关键词（“火星”“面馆”“git”）被当作“早”“哈哈”类噪音直接跳过**，连 embedding 都不算。该阈值按英文 bge-m3 设计（4 个拉丁字符 ≈ 1 个短词），对中文伴侣聊天等于**检索层对短词失效**；且影响的不只是 `/search`，**AI 每轮后台召回同样被拦**（`<recalled_memories>` 恒空）。
+- **白名单**：`app/retrieval.py`、`tests/test_retrieval.py`
+- **改动内容**：
+  1. **噪音门语义改为「只拦纯语气词」**：`clean_text` 后，若文本**非空且全部**由「单字语气词 / 应答词 / 标点 / emoji」构成 → 跳过检索；否则一律进入检索。判定用模块内常量集合 `_NOISE_TOKENS`（如 `早 嗯 哈 哈哈 行 好 哦 呵 呵呵 嘿 嘿嘿 呀 啊 呢 吧 嗯嗯 好吧 行吧 ok OK` 等，CJK 与常见拉丁应答均含），**不引外部词库**。
+  2. **保留 `noise_gate_max_len` 对拉丁短词的语义**：纯 ASCII 查询仍按 `len(clean) <= noise_gate_max_len` 跳过（如 "ok" "hmm"），避免英文路径回归；**含 CJK 的查询不再受该长度阈值约束**。
+  3. `clean_text` 不改；`anchor` 路由、双通道排序、去重逻辑**一字不动**。
+  4. **`sim_threshold` 本轮不动**（R6 校准需先拿到 Qwen3 分数分布，待 S5.24 落地后用户 `/search` 收集数据再定）。
+- **验收断言**：
+  1. `"火星"` / `"面馆"` / `"git"` / `"那个项目"` **必须进入检索**（store 被调用、embedding 被计算）。
+  2. `"早"` / `"哈哈"` / `"嗯嗯"` / `"。"` / `"👍"` / `""` **必须跳过**（不触 store、不算 embedding）。
+  3. 纯 ASCII：`"ok"` / `"hmm"` 仍跳过（保留旧语义）；`"hello world"` 进入检索。
+  4. 混合：`"火星项目"` / `"git rebase"` 进入检索。
+  5. 现有测试全绿（含 `test_noise_gate_boundary` 按新语义调整断言，但须保留原意图：噪音不触 store）。
+- **红线**：`handle_turn` 契约一字不改；`app/memory_pager.py`、`app/context_builder.py`、`app/store.py`、`app/cli_chat.py`、`config.example.yaml`、`config.yaml` 不得改动；测试一律 `tmp_path`；禁真实网络 / 真实 LLM / 加载 fastembed；不新增依赖。
 
 ### Stage 7 — 上下文生命周期与动态记忆区三件套（v0.2）
 - **预计白名单**：`app/context_builder.py`、`app/memory_pager.py`、`app/session.py`、`app/store.py`、`app/config.py`、`tests/test_context_builder.py`、`tests/test_memory_pager.py`
