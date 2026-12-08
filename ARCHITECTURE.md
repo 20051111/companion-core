@@ -50,7 +50,7 @@ companion-core/
     ├── store.py                # [v0.1] SQLite Schema、memories CRUD、游标读写与全表余弦检索
     ├── rawlog.py               # [v0.1] raw_logs.jsonl 只增追加与活跃窗口读取
     ├── retrieval.py            # [v0.1] 三层漏斗记忆检索（v0.2/S8 适配双通道与 glossary 豁免衰减）
-    ├── context_builder.py      # [v0.1] XML 语义边界与 Prompt Cache 锁死拼装器（v0.2/S7 扩动态三件套）
+    ├── context_builder.py      # [v0.1] XML 语义边界与 Prompt Cache 锁死拼装器（v0.2/S7a 加 <recent_sessions>；v0.3/S7b 加 <mood_momentum>）
     ├── memory_pager.py         # [v0.1] 35k/15k 换页与提纯入库（v0.2/S7-S8 演进为睡眠日结 + 双通道原子化）
     ├── core.py                 # [v0.1] 协议无关核心入口：handle_turn(text, media) -> list[str] + 拆条清洗（S5.21）
     ├── session.py              # [v0.1/S5.18] TurnCoordinator 动态防抖/抢占协调层（v0.3/S9 挂睡眠状态机与 pending_inbox）
@@ -107,7 +107,7 @@ CREATE TABLE memories (
     access_count INTEGER DEFAULT 0    -- 累计召回次数（高频记忆抗衰减）
 );
 ```
-**v0.2（S7 / S8）与 v0.3（S9）Schema 演进约定**：
+**v0.2（S7a / S8）与 v0.3（S9 / S7b）Schema 演进约定**：
 - **双通道记忆扩展（S8，L1 已定死：同表加列、不拆表）**：`memories` 新增 `channel TEXT NOT NULL DEFAULT 'event'`（`event` | `glossary`）、`chunk_id TEXT`、`ts INTEGER`（提纯阶段「相对时间绝对化」产出的精确事件时间戳）、`aliases TEXT NOT NULL DEFAULT '[]'`（JSON 数组，glossary 专用）。迁移：现有行自动落 `event`/`[]`，启动时按 `PRAGMA table_info` 缺列则 `ALTER TABLE ADD COLUMN`（幂等）。`event` 走时间衰减 + 按 `chunk_id`/`|Δts|` 邻域回捞；`glossary` 走 Upsert（`term` 精确或 cosine > 0.88）并**豁免时间衰减**，入库文本 `词条 + 别名列表 + 定义` 拼接；预留 FTS5 / BM25 列（本轮不实现）。
 - **近况摘要（S7a）**：`memory/session_summaries.jsonl` 滚动 3 条，退出时触发，不依赖状态机；动态尾部 `<recent_sessions>` 注入。
 - **情绪残余（S7b，S9 之后）**：在 `system_state` 或独立表记录 `mood_momentum`（当晚结算情绪状态、强度与衰减截止时间戳）。
