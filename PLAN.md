@@ -220,7 +220,7 @@
 - [x] S5.22 归档备份与 `/evict` 强制执行（先备份 → 移出活跃窗口 → 提纯入库；`window.archive_backups` 默认 5，v0.1 收尾补丁）—— **已完成** `a59dfac`（353 tests green），首次走 worktree 沙箱施工
 - [x] S5.23 归档配对档案（原料 + 提纯原始响应 + 入库事实同文件落盘，便于调提纯 prompt；`fast_worker_a` 默认 GLM-5.4，M4 需探活 ALIVE）—— **已完成** `829669f`（365 tests green）
 - [x] S5.24 噪音门误伤中文短词修复（“火星”“面馆”“git”被 `len<=4` 直接跳过检索；改为只拦纯语气词），沙箱 `wip/S5.24` 施工 —— **已完成** `2a920cd`（407 tests green）
-- [ ] S6 端到端实测（integration，非 L3）
+- [x] S6 端到端实测（integration，非 L3）—— **已完成（2026-12-08 用户真机实测，GLM-5.4 + Qwen3-Embedding-0.6B）**：evict 强制 / 自动换页（含积压兑底）/ 配对档案 / raw_logs 不删行 / 提纯质量（v4 prompt）/ `/search` 召回 / `sim_threshold` 校准 / `/prompt` 头部锁死 / 去重 update 全部通过；实测记录见 §4「S6 实测回填」
 - [ ] S7（v0.2）上下文生命周期与动态记忆区三件套（KV Cache 保序 + 睡眠节律日结 & 日内高水位安全阀）
 - [ ] S8（v0.2）双通道原子化向量库与词典自动化（`events` + 豁免衰减 `glossary`）
 - [ ] S9（v0.3）睡眠状态机网关（全局单例锁 + `set_presence` + 防抖层 `pending_inbox` 阻塞）
@@ -318,14 +318,14 @@
 
 | # | 风险 | 处置 |
 | :--- | :--- | :--- |
-| R1 | `ARCHITECTURE.md` 提到的模型（Gemini 4 Hydrogen / GLM-5.4 / MiniMax-M4）真实可用 model id 未实测 | D3：代码不硬编码；S6 实测后回填 §4 |
-| R2 | `tiktoken` 估算 ≠ Gemini 真实 token，35k 阈值可能偏早/偏晚 | D1 允许 config 切换；S6 记录偏差率，必要时加 `token_safety_factor`（新增字段需 L1 批准） |
+| R1 | `ARCHITECTURE.md` 提到的模型（Gemini 4 Hydrogen / GLM-5.4 / MiniMax-M4）真实可用 model id 未实测 | **已回填（S6）**：`coreloop/glm-5.4` 经 `pi-probe` 多次 ALIVE，真机跑通主对话 + 提纯；`coreloop/MiniMax-M4` 2026-12-08 15:5x 起持续 `NOKEY`（503 No active API keys），已切回 GLM；Gemini 4 Hydrogen 未测（用户走 openai 协议） |
+| R2 | `tiktoken` 估算 ≠ Gemini 真实 token，35k 阈值可能偏早/偏晚 | D1 允许 config 切换；S6 记录偏差率，必要时加 `token_safety_factor`（新增字段需 L1 批准）。**S6 未测**：用户用 `1000/400` 调试值，未对比 GLM 真实 token；生产值 `35000/15000` 待长期使用后观察 |
 | R3 | bge-m3 权重约 2GB，首次运行需下载；单测禁止加载 | 测试一律 `FakeEmbedder`；真实模型仅 S6 |
 | R4 | ~~主仓库尚未 `git init`~~ **已消解**：主仓库已初始化（`c71cdc3`，分支 `main`，`core.autocrlf=false`，仓库级身份 `20051111 <20051111@users.noreply.github.com>`）。`memory/` 独立仓库按 D7 留待 v0.2 | 无需动作；L2 直接在 `main` 上作业 |
 | R5 | 根目录 `AGENTS.md` 的 `<verify_cmd>` 含 `py_compile app/*.py`，Stage 0 之前 `app/` 为空会报错 | S0 必须创建 `app/__init__.py`（已在白名单） |
-| R6 | `sim_threshold: 0.55` 是按 bge-m3 定的；实测改用 `intfloat/multilingual-e5-large` 后相似度基线偏高（无关句余弦 ≈ 0.81） | S6 实测 `/search` 分数分布后调整；已在 §6 记为待办 |
+| R6 | `sim_threshold: 0.55` 是按 bge-m3 定的；实测改用 `intfloat/multilingual-e5-large` 后相似度基线偏高（无关句余弦 ≈ 0.81） | **已结案（S6，Qwen3-Embedding-0.6B）**：相关查询 cosine 0.505～0.709（`迪庆` 0.709 / `火星` 0.639 / `我之前去西安那次` 0.642 / `雪` 0.617），无关查询噪音底线 0.342～**0.511**（`你好` 最高）。两者在 0.50～0.51 重叠，**0.55 是安全下限，不得再降**；孤立地名（`西安` 0.505）低于阈值属模型特性，真实聊天用整句可命中（0.642）。**换 embedding 模型必须重跑此噪音测试** |
 | R7 | `config.example.yaml` 的 `models.embedding: BAAI/bge-m3` 在 fastembed 0.9.1 下**启动即崩**（`not supported in TextEmbedding`） | 用户本地 `config.yaml` 已改 `intfloat/multilingual-e5-large`；模板待 L1 修订 |
-| R8 | `MiniMax-M4` 拒绝 `reasoning_effort: none`（强制 adaptive thinking，报错 2013） | `models.disable_thinking_kwargs: false`（D16）；S1.5 断言 2「必须显式关 Thinking」对 M4 只能靠此开关绕过 |
+| R8 | `MiniMax-M4` 拒绝 `reasoning_effort: none`（强制 adaptive thinking，报错 2013） | `models.disable_thinking_kwargs: false`（D16）；S1.5 断言 2「必须显式关 Thinking」对 M4 只能靠此开关绕过。**S6 已回填**：切回 GLM-5.4 后 `disable_thinking_kwargs: true` 生效，提纯响应干净无 reasoning 泄漏；M4 通道 NOKEY 期间此风险搁置 |
 
 ---
 
