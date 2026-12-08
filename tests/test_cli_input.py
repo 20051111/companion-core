@@ -24,13 +24,24 @@ def _unexpected(*args):
     pytest.fail(f"unexpected call: {args!r}")
 
 
+class _RecordingStdout(io.StringIO):
+    def __init__(self):
+        super().__init__()
+        self.blocks = []
+
+    def write(self, block):
+        self.blocks.append(block)
+        return super().write(block)
+
+
 @pytest.fixture
 def terminal(monkeypatch):
+    monkeypatch.setenv("COMPANION_RAW_INPUT", "1")
     monkeypatch.setattr(cli_chat, "_interactive", True)
     monkeypatch.setattr(cli_chat.sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(cli_chat, "msvcrt", SimpleNamespace(getwch=_unexpected, kbhit=_unexpected))
     monkeypatch.setattr(cli_chat._console, "get_mode", lambda: None)
-    stream = io.StringIO()
+    stream = _RecordingStdout()
     writes, output = [], []
 
     def width(cols):
@@ -185,7 +196,103 @@ def test_fallback_does_not_use_key_or_block_hooks(make_core, terminal, monkeypat
     terminal.run(core, (), input_fn=read, read_key=_unexpected, poll_key=_unexpected, write_fn=_unexpected)
     assert prompts[0] == PROMPT
     assert terminal.writes == []
-    assert terminal.output == ["TA：ok"]
+    assert terminal.stream.getvalue().count("TA：ok") == 1
+    assert terminal.output == []
+
+
+@pytest.fixture
+def default_terminal(terminal, monkeypatch):
+    monkeypatch.delenv("COMPANION_RAW_INPUT", raising=False)
+    return terminal
+
+
+def test_default_path_without_env_uses_input_and_submits(make_core, default_terminal, monkeypatch):
+    core = make_core(replies=("ok",))
+    lines = iter(["hi", "/exit"])
+    prompts, modes = [], []
+
+    def read(prompt):
+        prompts.append(prompt)
+        return next(lines)
+
+    # Make every original takeover condition true, so only the env gate prevents it.
+    monkeypatch.setattr(cli_chat, "input", read, raising=False)
+    monkeypatch.setattr(cli_chat._console, "set_mode", modes.append)
+    default_terminal.run(
+        core, (), input_fn=read, read_key=_unexpected, poll_key=_unexpected, write_fn=_unexpected,
+    )
+
+    assert len(prompts) == 2 and prompts[0] == PROMPT
+    assert modes == []
+    assert [(m.role, m.text) for m in core.raw_log.read_all()] == [("user", "hi"), ("assistant", "ok")]
+
+
+def test_default_path_multiline_reply_is_single_atomic_write(make_core, default_terminal):
+    lines = iter(["hi", "/exit"])
+    default_terminal.run(make_core(replies=("甲|||乙\n丙",)), (), input_fn=lambda _: next(lines))
+
+    replies = [block for block in default_terminal.stream.blocks if "TA：" in block]
+    assert replies == [CLEAR + "TA：甲\nTA：乙\nTA：丙\n"]
+    reply = replies[0]
+    assert reply.count(CLEAR) == 1 and "\n\n" not in reply
+    assert all(line.startswith("TA：") for line in reply.removeprefix(CLEAR).splitlines())
+    assert default_terminal.output == []
+
+
+def test_default_path_submission_clears_echo_without_extra_newline(make_core, default_terminal):
+    lines = iter(["hi", "/exit"])
+    default_terminal.run(make_core(replies=("ok",)), (), input_fn=lambda _: next(lines))
+
+    writes = default_terminal.stream.blocks
+    submit = UP_CLEAR + CLEAR + "你：hi\n"
+    reply = CLEAR + "TA：ok\n"
+    assert [block for block in writes if "你：hi" in block] == [submit]
+    assert writes.index(reply) == writes.index(submit) + 1
+    assert "\n\n" not in "".join(writes)
+
+
+@pytest.mark.parametrize("text", ["a" * 6, "a" * 7])
+def test_default_path_wrapped_echo_is_cleared_by_visual_rows(make_core, default_terminal, text):
+    default_terminal.width(10)
+    lines = iter([text, "/exit"])
+    default_terminal.run(make_core(replies=("ok",)), (), input_fn=lambda _: next(lines))
+
+    echo = PROMPT + text
+    assert [block for block in default_terminal.stream.blocks if echo + "\n" in block] == [
+        UP_CLEAR + cli_chat._clear_input_line(echo) + echo + "\n",
+    ]
+
+
+def test_default_path_slash_output_is_single_block_without_prefix(make_core, default_terminal):
+    lines = iter(["/stats", "/exit"])
+    default_terminal.run(make_core(), (), input_fn=lambda _: next(lines))
+
+    assert default_terminal.stream.blocks == [CLEAR + "window_tokens: 0\nactive_cursor_id: 0\nmemory_count: 0\n"]
+    assert default_terminal.output == []
+
+
+@pytest.mark.parametrize("interactive", [True, False])
+@pytest.mark.parametrize("command", ["hi", "/stats"])
+def test_default_path_multiline_errors_follow_reply_delivery(
+    make_core, default_terminal, monkeypatch, interactive, command,
+):
+    core = make_core()
+    lines = iter([command, "/exit"])
+
+    def fail(*args, **kwargs):
+        raise CoreError("第一行\n第二行")
+
+    monkeypatch.setattr(core, "stats" if command == "/stats" else "generate", fail)
+    monkeypatch.setattr(cli_chat, "_interactive", interactive)
+    default_terminal.run(core, (), input_fn=lambda _: next(lines))
+
+    if interactive:
+        errors = [block for block in default_terminal.stream.blocks if "错误：" in block]
+        assert errors == [CLEAR + "错误：第一行\n第二行\n"]
+        assert default_terminal.output == []
+    else:
+        assert default_terminal.stream.blocks == []
+        assert default_terminal.output == ["错误：第一行", "第二行"]
 
 
 def test_only_submission_block_writes_newline_on_enter(make_core, terminal):
@@ -407,12 +514,19 @@ def test_unusable_terminal_width_defaults_to_80(terminal, monkeypatch, bad_colum
 @pytest.mark.parametrize("has_msvcrt", [True, False])
 @pytest.mark.parametrize("default_input", [True, False])
 @pytest.mark.parametrize("interactive", [True, False])
-def test_takeover_requires_all_four_conditions(monkeypatch, isatty, has_msvcrt, default_input, interactive):
+@pytest.mark.parametrize("raw_env", ["1", "0", None])
+def test_takeover_requires_all_five_conditions(monkeypatch, isatty, has_msvcrt, default_input, interactive, raw_env):
+    if raw_env is None:
+        monkeypatch.delenv("COMPANION_RAW_INPUT", raising=False)
+    else:
+        monkeypatch.setenv("COMPANION_RAW_INPUT", raw_env)
     monkeypatch.setattr(cli_chat, "_interactive", interactive)
     monkeypatch.setattr(cli_chat, "msvcrt", SimpleNamespace() if has_msvcrt else None)
     monkeypatch.setattr(cli_chat.sys, "stdin", SimpleNamespace(isatty=lambda: isatty))
     read = input if default_input else lambda _: ""
-    assert cli_chat._should_take_over(read) is (isatty and has_msvcrt and default_input and interactive)
+    assert cli_chat._should_take_over(read) is (
+        raw_env == "1" and isatty and has_msvcrt and default_input and interactive
+    )
 
 
 def test_failed_write_exits_and_restores_mode(make_core, terminal, monkeypatch):

@@ -647,19 +647,18 @@ def test_suppressed_prompt_echo_clears_previous_line(make_core, monkeypatch):
     core.client = FakeClient(["回复"])
     lines = iter(["", "还行", "/exit"])
     captured = io.StringIO()
-    out = []
 
     with monkeypatch.context() as patch:
         patch.setattr(cli_chat.sys, "stdout", captured)
         cli_chat.set_interactive(True)
         try:
             cli_chat.run_repl(
-                core, input_fn=lambda _: next(lines), output_fn=out.append, user_name="Danill", base_window=0.0,
+                core, input_fn=lambda _: next(lines), output_fn=lambda _: None, user_name="Danill", base_window=0.0,
             )
         finally:
             cli_chat.set_interactive(False)
 
-    assert out.count("Danill：还行") == 1
+    assert captured.getvalue().count("Danill：还行") == 1
     assert "\033[1A\r\033[2K" in captured.getvalue()
 
 
@@ -793,11 +792,19 @@ def test_prompt_suppressed_while_worker_is_busy(make_core):
 def test_no_prompt_redraw_when_prompt_is_suppressed(make_core, monkeypatch):
     core = make_core()
     client = core.client = _BlockingFirstChat(("回复",))
-    captured = io.StringIO()
-    prompts = []
-    messages = []
+    prompts, writes = [], []
     seq = iter(["第一条", "/exit"])
     emitted = threading.Event()
+
+    class RecordingStdout(io.StringIO):
+        def write(self, block):
+            writes.append(block)
+            count = super().write(block)
+            if "TA：回复" in block:
+                emitted.set()
+            return count
+
+    captured = RecordingStdout()
 
     def fake_input(prompt):
         prompts.append(prompt)
@@ -809,22 +816,18 @@ def test_no_prompt_redraw_when_prompt_is_suppressed(make_core, monkeypatch):
             assert emitted.wait(timeout=5), "worker did not emit while input was pending"
         return next(seq)
 
-    def output(message):
-        messages.append(message)
-        if message == "TA：回复":
-            emitted.set()
-
     with monkeypatch.context() as patch:
         patch.setattr(cli_chat.sys, "stdout", captured)
         cli_chat.set_interactive(True)
         try:
-            cli_chat.run_repl(core, input_fn=fake_input, output_fn=output, base_window=0.0)
+            cli_chat.run_repl(core, input_fn=fake_input, output_fn=lambda _: None, base_window=0.0)
         finally:
             cli_chat.set_interactive(False)
 
     assert prompts == ["你：", ""]
-    assert "TA：回复" in messages
-    assert captured.getvalue() == ""  # No prompt text or terminal redraw sequence.
+    reply, = [block for block in writes if "TA：回复" in block]
+    assert "你：" not in reply
+    assert captured.getvalue().count("TA：回复") == 1
 
 
 def test_sequential_submissions_keep_one_turn_each(make_core):

@@ -214,6 +214,7 @@
 - [x] S5.5 `/history` 历史浏览命令（S5 后插入）
 - [x] S5.18 消息合并（动态防抖 + 乐观执行/抢占）—— **已完成**（S5.18a `7d197c6` + S5.18b `a39517a`），设计见 §6
 - [x] S5.19 输入行接管（msvcrt）修复打字中途回复顶空行/吞名称
+- [x] S5.20 输入侧接管改默认关闭 + 输出侧原子写下沉回退路径
 - [ ] S6 端到端实测（integration，非 L3）
 
 ---
@@ -254,6 +255,15 @@
 1. 接管模式**未实现历史 recalls / 光标左右移动**（方向键被忽略），本阶段按任务单只做「行缓冲 + 原子重画」。
 2. 视觉行数是按 `east_asian_width` 的**估算**，与 Windows Terminal 对个别字符（emoji 宽度、连字）的实际渲染可能差 1 列；极端情况下折行清行可能残留 1 行，不影响正确性（下一次输出会再清）。
 3. **真实 IME 下的最终手感需用户实测**：L2 只能合成 `INPUT_RECORD` 验证字符通道，无法代替真人在 WT + 微软拼音下的候选框行为。
+
+**S5.20 输入侧接管改默认关闭 + 输出侧原子写下沉回退路径（`L1-20261208-133500-S5.20`）—— L2 返工/裁决记录**：
+
+- **实测回填（S5.19 被用户真机否决）**：S5.19 `e44cc64` 在 WT + 中文输入法下，打字能回显、字符通道通，但**按回车后消息不落盘、AI 不回复**（进程 3 分 44 秒零落盘、CPU 增量 0s = 空等）。结论：**真实 IME 组合态下回车被 IME 吃掉当「上屏」，不产生 `\r` 键事件**，`_RawLineEditor.read_line()` 永远收不到提交；合成 `INPUT_RECORD` 验证不了这一层。S5.19 已知限制 3 由「待实测」升级为「实测不可用」。
+- **裁决（L1 定）**：可用性优先 → 接管改为**默认关闭**，仅 `COMPANION_RAW_INPUT=1` 显式开启；S5.19 的输出侧修复（单次原子写 + 视觉行清行 + 无空行）**下沉到 `input()` 回退路径**，不让它随输入侧回退一起丢掉。
+- **实现**（仅 `app/cli_chat.py` + `tests/test_cli_input.py` + `tests/test_core.py` 两条授权旧测试；`session.py`/`core.py`/`llm.py`/`handle_turn` 零改动，零新依赖）：`_should_take_over` 首条件短路判 `os.environ.get("COMPANION_RAW_INPUT") != "1"`；`run_repl` 回退路径新增闭包 `write_block`，**同一块、两种投递**——交互模式每块恰一次 `sys.stdout.write`（清行 + 整块 + `\n`），不调 `output_fn`；非交互模式不碰 stdout，assistant/错误逐物理行 `output_fn`，斜杠命令整块一次（S5.18 既有）。提交块清行 = `_UP_CLEAR_LINE + _clear_input_line(上一条可见提示符 + 输入)`（`input()` 回车后光标已在回显行**下方**，须先上移再按视觉行数清，与 S5.16 `echo_user_line` 行为一致）。接管路径（`_RawLineEditor`）一个字符未改。
+- **L3 停手 4 次，判断全部正确，问题全在任务单**（S5.19 教训重现）：① v1 与三条旧测试硬编码交付方式冲突（`captured == ""`、`out.count`、`/stats` 单次回调）→ L2 授权改两条 + 纠正一条任务单事实错；② v2 发现 `_clear_input_line` 的「光标在最后一行」假设对 `input()` 回车后不成立（真问题）→ 提交块加 `_UP_CLEAR_LINE`；③ v3 L2 再次把「接管模式块尾带 `PROMPT`」的语义混写进回退路径（`on_reply` 触发时提示符恒不可见）→ 回复块尾无 `PROMPT`；④ 中转站 `relay-codex` 两次 5xx 过载（非停手），按「容灾 ≠ 不稳定兜底」在原通道间隔重试通过，未动订阅。
+- **验收**：**331 passed / 0 failed（289 旧 + 42 新），`py_compile` 退出码 0，连续 2 轮**。L2 另用独立探针（`builtins.input` 真身 + 真 TTY + msvcrt 可用 + 无环境变量）确认默认启动走 `input()` → `raw_log` 落盘 user/assistant 两行 → `set_mode` 零调用 → 提交块与回复块各一次原子写、无空行；环境变量 `"0"`/`"true"`/`""`/未设置均不启用接管。新增用例：默认路径提交落盘、多行回复单次原子写、提交块清回显无空行、折行回显按视觉行清（1/2 行）、斜杠命令单块无前缀、多行错误两种投递、五条件门控（env × 原 4 维度）。
+- **待用户真机复测**：默认 `启动聊天.bat`（无环境变量）能否正常提交/落盘/回复；确认后可再试 `set COMPANION_RAW_INPUT=1` 验证接管路径在真实 IME 下的回车行为（若仍不提交，则接管模式需改走 `ENABLE_VIRTUAL_TERMINAL_INPUT` / `ReadConsoleInputW` 方案，另开 Stage）。
 
 ---
 
@@ -331,3 +341,57 @@
 ### 6.9 其它待办
 - 按 S6 实测的 `/search` 分数分布调整 `retrieval.sim_threshold`（当前 0.55 对 e5-large 偏低，见 R6）。
 - `config.example.yaml` 的 `models.embedding` 待 L1 修订（见 R7）。
+
+---
+
+## 7. 断点交接（2026-12-08 00:52，L1 主动收线）
+
+> **下次开工先读本节**，再读 `.stage5_20_prompt.txt`（含完整验收标准与红线，可直接复用）。
+
+### 7.1 当前仓库状态
+- **已提交**：S5.18a `7d197c6` / S5.18b `a39517a` / docs `1d337fa` / S5.19 `e44cc64`。
+- **工作区干净**，`HEAD = e44cc64`（`git status` 只剩开工前的 `.pi/settings.json` 与 `启动聊天.bat`）。
+- ⚠️ **`HEAD` 的聊天不可用**：S5.19 的 `msvcrt` 接管输入行在真实中文 IME 下回车不提交（见 §7.2）。
+- **应急恢复可用聊天**：`git checkout 1d337fa -- app/cli_chat.py`（跑 S5.18 输入层，每条必回；代价是"打字中途回复顶空行/吞名称"老 bug 回来）。**恢复新版**：`git checkout e44cc64 -- app/cli_chat.py`。
+
+### 7.2 未解决问题（本轮断点）
+- **现象**：用户实测——打字**能正常回显到屏幕**，但按回车后**消息不落盘、AI 完全不回复**。
+- **硬证据**：聊天进程 00:36:27 启动（跑 `e44cc64`），`memory/raw_logs.jsonl` 最后写入仍停在 00:31:27（24 行），启动后 3 分 44 秒**零落盘**；进程 CPU 增量 0s（空等，不忙不崩）。
+- **最可能根因**：**中文输入法组合态下回车被 IME 吃掉当"上屏"，不产生 `\r` 键事件**，`_RawLineEditor.read_line()` 永远收不到提交。S5.19 的 L2 只用合成 `INPUT_RECORD` 验证过字符通道，**验证不了真实 IME 的回车行为**（它自己在 §4 写了"真实 IME 手感需用户实测"）。
+- **备选根因（下一轮必须一并排查）**：① Enter 分支 `with self._lock: return ...` 被 worker 线程 `show_output`/`finish_input` 持锁阻塞；② `_console.set_mode(original_mode & ~_ENABLE_PROCESSED_INPUT)` 关掉 `ENABLE_PROCESSED_INPUT` 后回车投递行为变化。
+
+### 7.3 已下的裁决（S5.20 目标，下轮直接照做，不必重新设计）
+1. **输入侧接管改默认关闭**：`_should_take_over` 默认返回 `False`，仅当显式设环境变量 `COMPANION_RAW_INPUT=1` 才启用接管。默认启动（`启动聊天.bat`，无环境变量）走 `input()` 路径，**必须能提交、落盘、收到回复**——最高优先级验收项。
+2. **S5.19 的输出侧修复下沉到 `input()` 回退路径**（不能因输入侧回退而丢掉）：一次回复**单次原子写**（清行 + 整块 + 重画提示符与已输入内容，严禁逐行清行重画）；清行按**视觉行数**（`shutil.get_terminal_size()` + `unicodedata.east_asian_width` 判 `W`/`F` 为 2 列）；提交时由输出块自己换行，**不叠加额外换行**（无空行）；每条 assistant 物理行必须带说话人前缀。
+3. **接管模式保留但非默认**：代码与 `tests/test_cli_input.py` 保留，`COMPANION_RAW_INPUT=1` 时行为与 S5.19 一致。
+4. `app/session.py`（`TurnCoordinator` 公开 API 与 `compute_window`）、`app/core.py`、`app/llm.py`、`handle_turn` **一字不改**；**不得新增第三方依赖**。
+5. **白名单**：仅 `app/cli_chat.py`、`tests/test_cli_input.py`、`tests/test_core.py`；越界即停手上报 L1。
+6. **验收**：默认启动能提交落盘并收到回复；默认路径多行回复单次原子写、无空行、每行带前缀、已输入内容不被抹掉；`COMPANION_RAW_INPUT=1` 接管路径不回归；非 TTY / 无 `msvcrt` / 自定义 `input_fn` 三种回退不崩；**289 条测试全绿**（允许按"接管改默认关闭"调整断言，但须保留原断言意图）；`<verify_cmd>` 至少连续 2 轮全绿。
+
+### 7.4 被中断的轮次（**不可信，需重跑**）
+- **RunTag `L1-20261208-004000-S5.20`**：00:42 拉起（`coreloop/glm-5.4 --thinking medium`），**00:52 由 L1 主动收线**（向两个 JSONL 注入 `phase_done` → 只终止本线 4 个进程 → 看板优雅自闭）。L2 **未产出任务单、未 commit**，工作区无残留改动。
+- **保留供排障**：`.agent-foreman.L1-20261208-004000-S5.20.jsonl`（15 MB）、`.agent-worker.L1-20261208-004000-S5.20.jsonl`、`.stage5_20_prompt.txt`、`.stage5_20_run.log`、`.agent-board-status.L1-20261208-004000-S5.20.jsonl`。
+- 上一轮 `L1-20261207-233500-S5.19`（S5.19）**已验收通过**，产物已清理。
+
+### 7.5 下次续跑步骤
+1. 读本节 §7.2 / §7.3 + `.stage5_20_prompt.txt`。
+2. `bash ~/.pi/agent/bin/pi-probe coreloop/glm-5.4` 探活（`bad=0` 才拉起）。
+3. 4.1 单仓库锁自检 → **换全新 RunTag**（如 `L1-<yyyyMMdd-HHmmss>-S5.20`）拉起 L2，提示词**直接复用 `.stage5_20_prompt.txt`**（只把 RunTag / 脚本名换新）。
+4. **施工期间不要启动聊天**（`app/cli_chat.py` 会被改，跑半成品会卡死）。
+5. L2 退出后 L1 自查验收并汇报；通过后通知用户实测。
+
+### 7.6 教训（务必遵守）
+- **施工期间不要启动被改的程序**：本次用户 00:36 启动新版聊天，正好撞上 L3 刚改完的 `cli_chat.py`，表现为"死机"。以后 L1 派发涉及 `app/cli_chat.py` 的活时，必须先提醒用户"施工期间别开聊天"。
+- **L3 读 `~/.pi/agent/rules/` 会误把自己当 L1 去接管流水线**（S5.19 出现过一次，零改动退出）。任务单顶部必须写死"层级自判"段，并**禁止 L3 读 `~/.pi/agent/rules/`**。
+- **L2 拆单禁止混写"回退路径 `input()` 语义"与"接管路径自绘语义"**——S5.19 因此停手 5 次（判断全部正确，问题都在任务单）。
+- **涉及终端输入层的改动必须默认关闭 + 留显式开关**：真实 IME 行为无法用合成 `INPUT_RECORD` 验证，只能靠真人实测。
+- **L1 不得直接改业务源码**（§2.2 红线），哪怕用户口头说"你改代码就行"；走 L2 中转。
+
+### 7.7 累积待办
+- **S6 端到端实测**（唯一未勾里程碑，需真实 API Key + 真实 embedding + 真实写 `memory/`）。
+- `config.example.yaml` 的 `models.embedding` 仍是 `BAAI/bge-m3`（fastembed 0.9.1 下**启动即崩**，R7）→ L1 改。
+- `ARCHITECTURE.md` §3 补入 v0.1 新增模块表（§0.3 注明由 L1 收尾时同步）。
+- `retrieval.sim_threshold: 0.55` 对 e5-large 偏低（R6），待 S6 实测 `/search` 分数分布后校准。
+- `config.yaml` 仍是调试值 `1500 / 600`，S6 后改回 `35000 / 15000`。
+- **输入顶到窗口底部时折行可见性**：S5.19 做了折行清行，但**没有**"输出前预留空间/滚屏保证输入行可见"的逻辑，需用户实测后决定是否单开 Stage。
+- **短期跨会话衔接**（用户已批准写入架构，职责分工=不冲突）：已落到 `ARCHITECTURE.md` §5.3（`<recent_sessions>` 动态尾部注入 + `memory/session_summaries.jsonl` 滚动 1～3 条），**v0.2 归属，PLAN 未拆 Stage**（用户明确"没拆好就不必写"）。
