@@ -15,7 +15,7 @@
 | 版本 | 内容 |
 | :--- | :--- |
 | v0.1（收尾补丁 S5.21 / S5.22 / S5.23） | 输出拆条兜底（`\n{2,}` → `\|\|\|` + `.strip()` + 去空）；归档备份与 `/evict` 强制执行（`window.archive_backups` 默认 5）；归档配对档案（提纯可追溯，便于调 prompt）；均 S6 前落地 |
-| v0.2（S7 / S8） | 上下文生命周期与记忆管线升级（KV Cache 保序校验 + 动态记忆区三件套 + 睡眠节律日结 & 日内高水位安全阀）、双通道原子化向量库（`events` + 豁免衰减 `glossary`）、MiniMax-M4 红线拦截、`memory/` 独立 Git 自动提交、Auto-Fallback |
+| v0.2（S7a / S8 / S7b） | 上下文生命周期与记忆管线升级：**S7a** KV Cache 保序校验（取消 SOUL/USER 的 xml_escape）+ `<recent_sessions>` 近况摘要（退出时触发，不依赖状态机）；**S8** 双通道原子化向量库（`events` + 豁免衰减 `glossary`，同表加 `channel` 列）；**S7b**（S9 之后）睡眠节律日结 & `<mood_momentum>` & 日内高水位安全阀；MiniMax-M4 红线拦截、`memory/` 独立 Git 自动提交、Auto-Fallback |
 | v0.3（S9） | 睡眠状态机网关（全局单例锁、`AWAKE`/`SLEEPING`、`set_presence`、`pending_inbox` 防抖层阻塞队列）、QQ 网关、防抖合并、`\|\|\|` 拆条延迟队列、全模态直传、Paid Tier |
 | v0.4（S10） | 真实世界信号流（浙江天气/跑步/PC 深夜活跃暗线 + 真实 RSS/独立音乐源，替代假事件池）、`heartbeat.py` 主动唤醒 |
 | v0.5 | Headless Docker + MCP 工具沙箱 |
@@ -221,9 +221,10 @@
 - [x] S5.23 归档配对档案（原料 + 提纯原始响应 + 入库事实同文件落盘，便于调提纯 prompt；`fast_worker_a` 默认 GLM-5.4，M4 需探活 ALIVE）—— **已完成** `829669f`（365 tests green）
 - [x] S5.24 噪音门误伤中文短词修复（“火星”“面馆”“git”被 `len<=4` 直接跳过检索；改为只拦纯语气词），沙箱 `wip/S5.24` 施工 —— **已完成** `2a920cd`（407 tests green）
 - [x] S6 端到端实测（integration，非 L3）—— **已完成（2026-12-08 用户真机实测，GLM-5.4 + Qwen3-Embedding-0.6B）**：evict 强制 / 自动换页（含积压兑底）/ 配对档案 / raw_logs 不删行 / 提纯质量（v4 prompt）/ `/search` 召回 / `sim_threshold` 校准 / `/prompt` 头部锁死 / 去重 update 全部通过；实测记录见 §4「S6 实测回填」
-- [ ] S7（v0.2）上下文生命周期与动态记忆区三件套（KV Cache 保序 + 睡眠节律日结 & 日内高水位安全阀）
-- [ ] S8（v0.2）双通道原子化向量库与词典自动化（`events` + 豁免衰减 `glossary`）
+- [ ] S7a（v0.2）KV Cache 保序校验（取消 SOUL/USER xml_escape）+ `<recent_sessions>` 近况摘要（退出时触发）
+- [ ] S8（v0.2）双通道原子化向量库（`events` + 豁免衰减 `glossary`；**锚点路由保留**）
 - [ ] S9（v0.3）睡眠状态机网关（全局单例锁 + `set_presence` + 防抖层 `pending_inbox` 阻塞）
+- [ ] S7b（v0.3，S9 之后）睡眠节律日结归档 + `<mood_momentum>` 情绪残余 + 日内高水位安全阀
 - [ ] S10（v0.4）真实世界信号流接入（本地状态暗线 + 真实 RSS/独立音乐源）
 
 ---
@@ -526,29 +527,50 @@
   5. 现有测试全绿（含 `test_noise_gate_boundary` 按新语义调整断言，但须保留原意图：噪音不触 store）。
 - **红线**：`handle_turn` 契约一字不改；`app/memory_pager.py`、`app/context_builder.py`、`app/store.py`、`app/cli_chat.py`、`config.example.yaml`、`config.yaml` 不得改动；测试一律 `tmp_path`；禁真实网络 / 真实 LLM / 加载 fastembed；不新增依赖。
 
-### Stage 7 — 上下文生命周期与动态记忆区三件套（v0.2）
-- **预计白名单**：`app/context_builder.py`、`app/memory_pager.py`、`app/session.py`、`app/store.py`、`app/config.py`、`tests/test_context_builder.py`、`tests/test_memory_pager.py`
+### Stage 7a — KV Cache 保序校验 + `<recent_sessions>` 近况摘要（v0.2，不依赖状态机）
+- **白名单**：`app/context_builder.py`、`app/session_digest.py`（**新建**）、`app/cli_chat.py`、`tests/test_context_builder.py`、`tests/test_session_digest.py`（**新建**）
 - **改动内容**：
-  1. **Prompt 组装顺序巩固（保 KV Cache）**：固定按 `静态前缀（SOUL.md + USER.md）→ 动态记忆区 → 当日对话流水` 拼装，动态内容绝不前置；同时评估取消对可信静态文件 `SOUL.md`/`USER.md` 的 `xml_escape`（仅对动态输入与召回转义，避免静态 XML 标签被转成 `&lt;` `&gt;`）。
-  2. **动态记忆区三件套**：
-     - `<recalled_memories>`：高相似度阈值召回，未命中留空，宁缺毋滥。
-     - `<recent_sessions>`（近况连续性摘要）：固定拼入最近 1～3 次会话简短摘要，保跨天自然衔接。
-     - `<mood_momentum>`（情绪残余）：日结归档时评估当晚情绪状态及衰减时长写库，次日拼入动态区，避免重启“满血重置”。
-  3. **按“睡眠节律”切分上下文**：废弃固定条数滑动窗口，改为每晚进入 `SLEEPING` 且静默后触发日结归档（提炼长期记忆 + 生成昨日摘要 + 结算情绪 + 清空当日流水）；加设**日内高水位安全阀**（如单日超 120 条时折叠前半天流水，防止稀释人设注意力）。
+  1. **Prompt 组装顺序巩固（保 KV Cache）**：固定按 `静态前缀（SOUL.md + USER.md）→ 动态记忆区 → 当日对话流水` 拼装，动态内容绝不前置；加「`system_instruction` 字节全等」断言（跨轮 / 跨会话）。
+  2. **取消对可信静态文件的 `xml_escape`**（L1 已决策）：`SOUL.md` / `USER.md` 由用户手写、可信，**不再转义**（避免 `<examples>` 等标签变成 `&lt;`）；`<recalled_memories>` / `<recent_sessions>` / `<turn_context>` / 用户输入等**动态内容仍必须转义**。
+  3. **`<recent_sessions>` 近况连续性摘要**（替代原三件套中不依赖日结的那一件）：
+     - **触发时机**：仅在会话退出路径（`/exit` / `/quit` / EOF / `KeyboardInterrupt`）触发，**不依赖 `SLEEPING` 状态机**；本次会话 `user` 消息数 ≥ `MIN_TURNS=3` 才生成，否则不调模型、不写文件。
+     - **生成**：GLM-5.4（显式关 Thinking）压成一条**第三人称短摘要**（≤ 200 字，只写事实与近况，不编造，不含敏感串）。
+     - **存储**：`memory/session_summaries.jsonl`，滚动保留最近 **3** 条；独立文件，**不动 `raw_logs.jsonl`**。
+     - **注入**：动态尾部、最新用户消息之前，与 `<recalled_memories>` / `<turn_context>` 同级新增 `<recent_sessions>` 块（每条一行 `- [YYYY-MM-DD HH:MM] 摘要`，按 `config.timezone`）；无摘要时**不输出该块**。**严禁进 `system_instruction`**。
+     - **开关**：环境变量 `COMPANION_SESSION_DIGEST=0` 完全关闭（默认开启）。
+     - **失败降级**：生成失败绝不阻塞退出，不写坏文件，记 warning 后正常退出。
+  4. **与周期蒸馏分工（不冲突）**：蒸馏写 `USER.md` `[Shared_Glossary]`/`[Current_Context]` = 长期共识（静态、跨周）；本模块 = 近况（动态尾部、跨天）。
+- **验收断言**：① `system_instruction` 不含 `&lt;`/`&gt;`，且含原始 `<examples>` 标签；动态区含转义后的用户输入；② 退出且 user≥3 → 生成 1 条摘要、文件滚动 ≤3；user<3 或开关关闭 → 不生成不写文件；③ 生成失败 → 正常退出；④ `<recent_sessions>` 位置在最新用户消息之前、`system_instruction` 字节不变；⑤ 无摘要文件 → 不输出该块；⑥ 现有测试全绿。
+- **红线**：`handle_turn` 契约一字不改；`raw_logs.jsonl` 只增不改；`app/session.py`、`app/core.py`、`app/memory_pager.py`、`app/store.py`、`app/llm.py`、`config.example.yaml` 不得改动；不新增依赖；测试一律 `tmp_path`；禁真实网络 / 真实 LLM / 加载 fastembed。
 
-### Stage 8 — 双通道原子化向量库与词典自动化（v0.2）
-- **预计白名单**：`app/store.py`、`app/retrieval.py`、`app/memory_pager.py`、`app/llm.py`、`app/config.py`、`tests/test_store.py`、`tests/test_retrieval.py`、`tests/test_memory_pager.py`
+### Stage 8 — 双通道原子化向量库（v0.2；**锚点路由保留**）
+- **白名单**：`app/store.py`、`app/retrieval.py`、`app/memory_pager.py`、`app/llm.py`、`app/config.py`、`config.example.yaml`、`tests/test_store.py`、`tests/test_retrieval.py`、`tests/test_memory_pager.py`、`tests/test_config.py`
+- **L1 决策（2026-12-08）**：
+  - **锚点路由（§5.1 第三层）保留不废**。理由：锚点与向量召回互补——「上次那事怎么样了」这类**无关键词查询**向量召回天然弱，锚点放宽阈值正是补这个；S6 实测锚点路由无问题。原「废除硬编码 if/else 词典」指的是 v0.1 从未存在的网关词典，**无代码可废**。私有黑话收编进 `glossary` 通道照做。
+  - **Schema 变更采用「同表加列」而非拆表**（降低迁移风险，`retrieval` 排序逻辑复用）：`memories` 新增 `channel TEXT NOT NULL DEFAULT 'event'`（枚举 `event` | `glossary`）、`chunk_id TEXT`、`ts INTEGER`（精确事件时间戳，由提纯阶段「相对时间绝对化」产出）、`aliases TEXT NOT NULL DEFAULT '[]'`（JSON 数组，glossary 专用）。**迁移**：现有行自动落 `channel='event'`、`aliases='[]'`；启动时按 `PRAGMA table_info` 判断缺列则 `ALTER TABLE ADD COLUMN`（幂等）。
 - **改动内容**：
-  1. **废除外置关键词触发器**：网关层不写硬编码 `if/else` 词典，私有黑话与个人项目全部收编进动态向量库，统一走 `<recalled_memories>` 单通道注入。
-  2. **单次原子化 LLM 双通道分流**：日结归档时后台 LLM 一次性完成去噪、指代消解、相对时间绝对化，输出结构化 JSON，拆为两类落盘：
-     - `events`（一次性情景事实）：直接追加写入，元数据带 `chunk_id` 与精确时间戳 `ts`；检索叠加时间衰减，支持按时间邻域回捞相邻事实，同主题正反观点交由主模型结合时间戳判定。
-     - `glossary`（首次解释或进度更新的私有词条、别名与定义）：走查重合并覆写（Upsert）并**标记豁免时间衰减**；入库文本采用 `概念词条 + 别名列表 + 定义` 前缀拼接加固稠密向量召回，表结构预留后续叠加 SQLite FTS5 / BM25 做 Hybrid Search。
+  1. **单次原子化 LLM 双通道分流**：提纯 prompt（`PURIFY_INSTRUCTION` 升级为 v5）一次调用完成去噪、指代消解、相对时间绝对化（如「昨天」→ 具体 `ts`），输出结构化 JSON，每条带 `channel` 字段：`event`（一次性情景事实）或 `glossary`（私有词条：`{"term","aliases":[],"definition"}`）。
+  2. **`events` 通道**：直接追加写入；检索叠加时间衰减；支持**按时间邻域回捞**（命中某条 event 时，把同 `chunk_id` 或 `|Δts|` ≤ 阈值的相邻 event 一并带入，最多 2 条）。
+  3. **`glossary` 通道**：走 Upsert（`term` 精确匹配或 cosine > 0.88 则覆盖更新）；**豁免时间衰减**（排序时不计 recency 项）；入库文本采用 `词条 + 别名列表 + 定义` 拼接加固稠密召回；表结构预留 FTS5/BM25（本轮不实现，只留注释与列）。
+  4. **`config.example.yaml`** 新增 `retrieval.event_neighbor_window_seconds`（默认 1800）与 `retrieval.event_neighbor_max`（默认 2）。
+- **验收断言**：① 迁移幂等（旧库启动自动补列，重复启动不报错）；② 提纯输出含 `channel`，校验器按通道分别校验字段；③ `event` 入库带 `chunk_id`/`ts`，`glossary` 入库带 `aliases`；④ 时间邻域回捞：命中 event 时相邻 event 被带入且不超 `event_neighbor_max`；⑤ `glossary` 排序不受 `created_at` 影响（新建与 30 天前同分）；⑥ `glossary` Upsert：同 `term` 二次提纯覆盖而非新增；⑦ 现有测试全绿。
+- **红线**：`handle_turn` 契约一字不改；`raw_logs.jsonl` 只增不改；`app/session.py`、`app/core.py`、`app/context_builder.py`、`app/cli_chat.py` 不得改动（`PURIFY_INSTRUCTION` 定义处在 `cli_chat.py`，本轮**由 L1 先行把常量迁至 `app/memory_pager.py` 或新建 `app/prompts.py`** 后再派，否则白名单冲突）；不新增依赖；测试一律 `tmp_path`；禁真实网络 / 真实 LLM / 加载 fastembed。
 
 ### Stage 9 — 睡眠状态机与防抖层阻塞网关（v0.3）
 - **预计白名单**：`app/session.py`、`app/core.py`、`app/store.py`、`app/cli_chat.py`、`tests/test_session.py`、`tests/test_core.py`
 - **改动内容**：
   1. **全局单例锁 + 状态机（`AWAKE` / `SLEEPING`）**：向主模型开放轻量工具 `set_presence(state="sleeping", wake_at=...)`，前置挂载在输入防抖（debounce）层。
   2. **真实睡眠阻塞**：进入 `SLEEPING` 后前端仍允许正常发消息，但网关不触发主 LLM 推理，消息直接压入 `pending_inbox` 队列；待次日起床节点带时间戳打包消费并已读回复，彻底解决“说了晚安仍随叫随到”的破功问题。
+
+### Stage 7b — 睡眠节律日结 + `<mood_momentum>` + 日内高水位安全阀（v0.3，**必须在 S9 之后**）
+- **前置依赖**：S9 的 `AWAKE`/`SLEEPING` 状态机与 `set_presence` 工具已落地（日结触发条件「进入 `SLEEPING` 且静默后」依赖它）。
+- **预计白名单**：`app/context_builder.py`、`app/memory_pager.py`、`app/session.py`、`app/store.py`、`app/config.py`、`app/session_digest.py`、`tests/test_context_builder.py`、`tests/test_memory_pager.py`、`tests/test_session_digest.py`
+- **改动内容**：
+  1. **按睡眠节律切分上下文**：进入 `SLEEPING` 且静默后触发日结归档，一次性完成「长期记忆提炼（复用 S8 双通道）+ 昨日摘要生成（复用 S7a 的 `session_digest`，触发点从退出改为日结）+ 情绪残余结算 + 推进游标清空当日流水」。**S7a 的退出触发保留**作为兜底（未进入 `SLEEPING` 就关窗也能有摘要）。
+  2. **`<mood_momentum>` 情绪残余**：日结时由 GLM-5.4 评估当晚情绪状态（枚举 + 强度 1～5）与衰减时长，写 `system_state`（或独立表），次日拼入动态尾部；衰减到期自动不注入。
+  3. **日内高水位安全阀**：单日 `raw_logs` 超 `daily_high_watermark`（默认 120 条）时折叠前半天流水（生成摘要推进游标，不删行）。
+- **验收断言**：① `SLEEPING` + 静默 → 日结触发一次且仅一次；② `AWAKE` 期间不触发；③ 情绪残余写库、次日注入、到期不注入；④ 高水位触发折叠且 `raw_logs` 行数不变；⑤ 现有测试全绿。
+- **红线**：同 S7a；另 **`raw_logs.jsonl` 只增不改**（折叠 = 推进游标 + 摘要，不删行）。
 
 ### Stage 10 — 真实世界信号流与外部内容源接入（v0.4）
 - **预计白名单**：新增信号/内容适配器模块（如 `app/signals/` 或 `adapters/`）、`app/context_builder.py`、`app/config.py` 及对应单测
