@@ -62,16 +62,17 @@ def _mutate(example_yaml_path, tmp_path):
     return load_mutated
 
 
-def test_template_has_exactly_52_leaves(example_yaml_path):
+def test_template_has_exactly_60_leaves(example_yaml_path):
     template = _load_template_yaml(example_yaml_path)
     assert set(template) == {
-        "paths", "api_keys", "endpoints", "models", "window", "retrieval", "pager", "logging", "timezone", "qq",
+        "paths", "api_keys", "endpoints", "models", "window", "retrieval", "pager", "purify_backend",
+        "logging", "timezone", "qq",
     }
     leaves = dict(_leaves(template))
-    assert len(leaves) == 52
+    assert len(leaves) == 60
     assert {path for path, value in leaves.items() if isinstance(value, list)} == {
         "retrieval.anchor_phrases.recall", "retrieval.anchor_phrases.decision", "pager.categories",
-        "qq.admin_user_ids", "qq.allow_group_ids",
+        "purify_backend.backoff_seconds", "qq.admin_user_ids", "qq.allow_group_ids",
     }
 
 
@@ -79,12 +80,14 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
     template_leaves = dict(_leaves(_load_template_yaml(example_yaml_path)))
     declared = list(iter_leaf_fields())
     dataclass_leaves = dict(declared)
-    assert len(declared) == 52
+    assert len(declared) == 60
     assert template_leaves.keys() == dataclass_leaves.keys()
     assert list(dataclass_leaves) == list(template_leaves)
     for path, value in template_leaves.items():
         if path in {"qq.admin_user_ids", "qq.allow_group_ids"}:
             expected_type = tuple[int, ...]
+        elif path == "purify_backend.backoff_seconds":
+            expected_type = tuple[float, ...]
         else:
             expected_type = tuple[str, ...] if isinstance(value, list) else type(value)
         assert dataclass_leaves[path] == expected_type, path
@@ -107,6 +110,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "endpoints.minimax": "",
         "models.main_chat": "",
         "models.fast_worker_a": "",
+        "models.fast_worker_a_effort": "high",
         "models.fast_worker_b": "",
         "models.main_chat_protocol": "google",
         "models.disable_thinking_kwargs": True,
@@ -135,6 +139,13 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "pager.dedup_threshold": 0.88,
         "pager.purify_max_retries": 1,
         "pager.categories": ("fact", "principle", "lesson"),
+        "purify_backend.kind": "agy_cli",
+        "purify_backend.command": "agy",
+        "purify_backend.workdir": str((repo_root / "data" / "agy_workdir").resolve()),
+        "purify_backend.timeout_seconds": 330,
+        "purify_backend.print_timeout": "5m",
+        "purify_backend.max_attempts": 3,
+        "purify_backend.backoff_seconds": (5.0, 20.0),
         "logging.level": "INFO",
         "logging.format": "%(asctime)s %(levelname)s %(name)s %(message)s",
         "logging.file": "",
@@ -150,7 +161,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "qq.reply_delay_per_char": 0.04,
         "qq.reply_delay_max": 4.0,
     }
-    assert len(expected) == 52
+    assert len(expected) == 60
     for path, value in expected.items():
         assert _get(cfg, path) == value, path
     assert isinstance(cfg.window.hard_limit_tokens, int)
@@ -245,6 +256,83 @@ def test_qq_access_token_rejects_non_string(_mutate):
 def test_qq_debounce_window_accepts_integer_as_float(_mutate, value):
     window = _mutate("qq.debounce_window", value).qq.debounce_window
     assert window == float(value) and type(window) is float
+
+
+@pytest.mark.parametrize("path", [
+    "models.fast_worker_a_effort", "purify_backend.command", "purify_backend.workdir",
+    "purify_backend.print_timeout",
+])
+@pytest.mark.parametrize(("value", "message"), [
+    ("", "expected a non-empty string"),
+    ("  ", "expected a non-empty string"),
+    (123, "expected a string"),
+])
+def test_purify_backend_nonempty_strings(_mutate, path, value, message):
+    with pytest.raises(ConfigError, match=rf"^{re.escape(path)}: {message}$"):
+        _mutate(path, value)
+
+
+def test_purify_backend_kind_validation(_mutate):
+    assert _mutate("purify_backend.kind", "openai").purify_backend.kind == "openai"
+    with pytest.raises(ConfigError, match=r"^purify_backend\.kind: must be 'openai' or 'agy_cli'$"):
+        _mutate("purify_backend.kind", "other")
+
+
+@pytest.mark.parametrize("path", ["purify_backend.timeout_seconds", "purify_backend.max_attempts"])
+@pytest.mark.parametrize(("value", "message"), [
+    (0, "must be at least 1"), (-1, "must be at least 1"),
+    (True, "expected an integer"), (1.0, "expected an integer"),
+])
+def test_purify_backend_positive_integers(_mutate, path, value, message):
+    with pytest.raises(ConfigError, match=rf"^{re.escape(path)}: {message}$"):
+        _mutate(path, value)
+
+
+@pytest.mark.parametrize(("value", "suffix"), [
+    ([], ": expected a non-empty list"),
+    ("5", ": expected a non-empty list"),
+    ([5, True], "[1]: expected a number"),
+    (["5"], "[0]: expected a number"),
+    ([-1], "[0]: must be a finite number >= 0"),
+    ([float("inf")], "[0]: must be a finite number >= 0"),
+    ([float("nan")], "[0]: must be a finite number >= 0"),
+    pytest.param([10**400], "[0]: must be a finite number >= 0", id="float-overflow"),
+])
+def test_purify_backend_invalid_backoff(_mutate, value, suffix):
+    path = "purify_backend.backoff_seconds"
+    with pytest.raises(ConfigError, match=rf"^{re.escape(path + suffix)}$"):
+        _mutate(path, value)
+
+
+def test_purify_backend_backoff_converts_to_float_tuple(_mutate):
+    backoff = _mutate("purify_backend.backoff_seconds", [0, 2.5]).purify_backend.backoff_seconds
+    assert backoff == (0.0, 2.5)
+    assert all(type(seconds) is float for seconds in backoff)
+
+
+def test_purify_backend_resolves_workdir_but_not_command(_mutate, tmp_path):
+    command = "./tools/agy"
+    backend = _mutate(
+        "purify_backend.workdir", "isolated/agy", ("purify_backend.command", command),
+    ).purify_backend
+    assert backend.workdir == str((tmp_path / "isolated" / "agy").resolve())
+    assert not Path(backend.workdir).exists()
+    assert backend.command == command
+
+
+@pytest.mark.parametrize("path", [
+    "models.fast_worker_a_effort", "purify_backend.kind", "purify_backend.command",
+    "purify_backend.workdir", "purify_backend.timeout_seconds", "purify_backend.print_timeout",
+    "purify_backend.max_attempts", "purify_backend.backoff_seconds",
+])
+def test_purify_backend_missing_fields(_mutate, path):
+    with pytest.raises(ConfigError, match=rf"^{re.escape(path)}: required field missing$"):
+        _mutate(path, _DELETE)
+
+
+def test_purify_backend_unknown_field(_mutate):
+    with pytest.raises(ConfigError, match=r"^purify_backend\.extra: unknown field$"):
+        _mutate("purify_backend.extra", 1)
 
 
 def test_template_embedding_is_supported_by_fastembed(example_yaml_path):
@@ -414,8 +502,18 @@ def test_find_repo_root_requires_both_markers(tmp_path):
     assert find_repo_root(child) == child.resolve()
 
 
-def test_find_repo_root_requires_config_example_yaml(tmp_path):
+def test_find_repo_root_requires_config_example_yaml(tmp_path, monkeypatch):
     (tmp_path / "ARCHITECTURE.md").touch()
+    # --basetemp can be inside the worktree; hide only markers above this test's fake repo.
+    ancestors = set(tmp_path.resolve().parents)
+    is_file = Path.is_file
+
+    def isolated_is_file(path):
+        if path.name == "config.example.yaml" and path.parent in ancestors:
+            return False
+        return is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", isolated_is_file)
     with pytest.raises(ConfigError, match=r"no directory with ARCHITECTURE\.md and config\.example\.yaml") as exc_info:
         find_repo_root(tmp_path)
     assert "PLAN.md" not in str(exc_info.value)
@@ -426,6 +524,7 @@ def test_config_is_frozen(example_yaml_path):
     for obj, field in [
         (cfg.paths, "memory_dir"), (cfg, "timezone"),
         (cfg.retrieval, "top_k_recent"), (cfg.retrieval.anchor_phrases, "recall"), (cfg.qq, "enabled"),
+        (cfg.purify_backend, "kind"),
     ]:
         with pytest.raises(FrozenInstanceError):
             setattr(obj, field, getattr(obj, field))

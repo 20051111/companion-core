@@ -3,6 +3,7 @@
 import ast
 import hashlib
 import importlib
+import json
 from pathlib import Path
 
 import pytest
@@ -60,6 +61,39 @@ def test_purify_instruction_invariants():
     assert "严禁记录 [assistant] 的任何表述、承诺、反应或后续行为" in text
     assert "category 只能是" in text
     assert "importance 为 1 到 5 的整数" in text
+
+
+def test_agy_constants_are_defined_once_and_preserve_v5():
+    assert _sha(prompts.PURIFY_INSTRUCTION) == EXPECTED_SHA
+    for name in ("PURIFY_INSTRUCTION", "PURIFY_JSON_SCHEMA", "PURIFY_AGY_TAIL"):
+        assert len(_top_level_assignments(APP_DIR / "prompts.py", name)) == 1
+
+
+def test_agy_tail_keeps_tools_disabled_and_output_wrapped():
+    tail = prompts.PURIFY_AGY_TAIL
+    assert "禁止调用任何工具" in tail
+    assert "输出 JSON 对象" in tail
+    assert tail not in prompts.PURIFY_INSTRUCTION
+    assert json.loads(json.dumps(tail)) == tail
+
+
+def test_agy_schema_requires_a_facts_object():
+    schema = prompts.PURIFY_JSON_SCHEMA
+    assert schema["type"] == "object"
+    assert schema["additionalProperties"] is False
+    assert schema["required"] == ["facts"]
+    facts = schema["properties"]["facts"]
+    assert facts["type"] == "array"
+    item = facts["items"]
+    assert item["type"] == "object"
+    assert item["additionalProperties"] is False
+    assert item["required"] == ["fact", "category", "importance"]
+    assert item["properties"] == {
+        "fact": {"type": "string"},
+        "category": {"type": "string", "enum": ["fact", "principle", "lesson"]},
+        "importance": {"type": "integer", "minimum": 1, "maximum": 5},
+    }
+    assert json.loads(json.dumps(schema)) == schema
 
 
 def test_purify_instruction_survives_reload(tmp_path, example_yaml_path):

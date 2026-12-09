@@ -24,3 +24,30 @@ PURIFY_INSTRUCTION = (
     "输出要求：只输出合法的 JSON 数组，不要代码围栏或任何解释；没有值得保留的内容时输出 []。\n"
     '格式示例：[{"fact":"...","category":"fact","importance":3}]'
 )
+
+
+PURIFY_JSON_SCHEMA: dict = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["facts"],
+    "properties": {
+        "facts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["fact", "category", "importance"],
+                "properties": {
+                    "fact": {"type": "string"},
+                    "category": {"type": "string", "enum": ["fact", "principle", "lesson"]},
+                    "importance": {"type": "integer", "minimum": 1, "maximum": 5},
+                },
+            },
+        },
+    },
+}
+
+PURIFY_AGY_TAIL: str = (
+    "补充要求：禁止调用任何工具，只做文本提炼。输出 JSON 对象，"
+    '键为 facts，值为上述提炼规则要求的数组；没有值得保留的内容时输出 {"facts":[]}。'
+)

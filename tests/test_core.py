@@ -513,7 +513,7 @@ def test_d9_log_discipline_across_app(repo_root):
 def test_evict_hook_after_reply_and_failure_isolated(make_core, caplog):
     facts = [{"fact": "用户习惯睡前阅读", "category": "fact", "importance": 3}]
     success = make_core("success", full_window=True, purify_replies=(json.dumps(facts),))
-    failure = make_core("failure", full_window=True, purify_replies=("bad", "bad"))
+    failure = make_core("failure", full_window=True, purify_replies=("bad", "bad", "bad"))
     exception = make_core("exception", full_window=True)
     observed = []
 
@@ -535,9 +535,9 @@ def test_evict_hook_after_reply_and_failure_isolated(make_core, caplog):
     assert success.purify_client.calls == 1
     assert success.store.count() == len(facts)
     assert success.stats()["active_cursor_id"] > 0
-    assert failure.purify_client.calls == 2
+    assert failure.purify_client.calls == 3
     assert failure.store.count() == 0
-    assert failure.stats()["active_cursor_id"] == 0
+    assert failure.stats()["active_cursor_id"] > 0
     assert observed == _read_jsonl(exception.raw_log)
     assert "Memory paging failed after reply" in caplog.text
 
@@ -1167,6 +1167,7 @@ def test_build_core_wires_real_clients(tmp_path, example_yaml_path, monkeypatch,
     profiles = tmp_path / "profiles"
     _write_profiles(profiles)
     cfg = yaml.safe_load(example_yaml_path.read_text(encoding="utf-8"))
+    cfg["purify_backend"]["kind"] = "openai"
     cfg["paths"] = {"memory_dir": str(profiles), "db_path": str(tmp_path / "episodic.db")}
     cfg["api_keys"].update(gemini="unused-test-key", glm="unused-test-key")
     cfg["models"].update(main_chat="test-main", fast_worker_a="test-purify")

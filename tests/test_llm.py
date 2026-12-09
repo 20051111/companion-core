@@ -1,5 +1,7 @@
 import ast
 import inspect
+import json
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,7 +9,10 @@ from types import SimpleNamespace
 import pytest
 
 from app.config import ConfigError, load_config
-from app.llm import ChatClient, FakeClient, GeminiClient, LLMError, OpenAICompatClient
+from app.llm import (
+    AgyCliClient, ChatClient, FakeClient, GeminiClient, LLMError, NON_RETRYABLE_KINDS, OpenAICompatClient,
+)
+from app.prompts import PURIFY_AGY_TAIL, PURIFY_INSTRUCTION, PURIFY_JSON_SCHEMA
 
 
 @pytest.fixture
@@ -56,7 +61,7 @@ def _call_args():
 
 
 def test_chatclient_protocol_shape():
-    for cls in (GeminiClient, OpenAICompatClient, FakeClient):
+    for cls in (GeminiClient, OpenAICompatClient, AgyCliClient, FakeClient):
         signature = inspect.signature(cls.chat)
         params = list(signature.parameters.values())
         assert [param.name for param in params] == ["self", "system_instruction", "history", "user_text"]
@@ -298,3 +303,277 @@ def test_gemini_retry_defaults():
     client = GeminiClient(api_key="k", model="test-model")
     assert client._sleep is time.sleep
     assert client._random_uniform is random.uniform
+
+
+def _fake_agy_cli(tmp_path, *, stdout, stderr="", exit_code=0):
+    script = tmp_path / "fake CLI.py"
+    probe = tmp_path / "probe.json"
+    script.write_text(
+        'import json, os, sys\n'
+        'from pathlib import Path\n'
+        'probe = {"cwd": os.getcwd(), "argv": sys.argv, "stdin": sys.stdin.buffer.read().decode("utf-8")}\n'
+        'for name in ("USERPROFILE", "HOME", "AGY_CLI_DISABLE_AUTO_UPDATE", "AGY_TEST_INHERITED"):\n'
+        '    probe[name] = os.environ.get(name)\n'
+        f'Path({str(probe)!r}).write_text(json.dumps(probe), encoding="utf-8")\n'
+        f'sys.stdout.buffer.write({stdout.encode("utf-8")!r})\n'
+        f'sys.stderr.buffer.write({stderr.encode("utf-8")!r})\n'
+        f'sys.exit({exit_code!r})\n',
+        encoding="utf-8",
+    )
+    return [sys.executable, str(script)]
+
+
+def _agy_args(tmp_path, **overrides):
+    return {
+        "command": str(tmp_path / "missing executable.exe"),
+        "model": "test-agy-model",
+        "effort": "test-agy-effort",
+        "workdir": str(tmp_path / "work"),
+        "timeout_seconds": 10,
+        **overrides,
+    }
+
+
+def _agy_result(**overrides):
+    return json.dumps({"type": "result", "status": "SUCCESS", "structured_output": {"facts": []}, **overrides})
+
+
+def _agy_chat(client, **overrides):
+    return client.chat(**{"system_instruction": "S", "history": [], "user_text": "U", **overrides})
+
+
+def _read_agy_probe(tmp_path):
+    return json.loads((tmp_path / "probe.json").read_text(encoding="utf-8"))
+
+
+def test_agy_returns_last_structured_result_as_facts_json(tmp_path):
+    facts = [{"fact": "用户使用 UTF-8\u2028分隔符", "category": "fact", "importance": 3}]
+    structured = json.loads(_agy_result(type="other", structured_output={"facts": facts}))
+    stdout = "\n".join([
+        "not a JSON banner", _agy_result(), json.dumps(structured, ensure_ascii=False),
+        json.dumps({"type": "result", "status": "SUCCESS"}), "non-JSON footer",
+    ])
+    client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=stdout)))
+    assert isinstance(client, ChatClient)
+    answer = _agy_chat(client)
+    assert json.loads(answer) == facts
+    assert "用户" in answer
+    assert (tmp_path / "probe.json").is_file()
+
+
+def test_agy_accepts_pretty_printed_single_result_without_validating_fact_items(tmp_path):
+    result = json.dumps(json.loads(_agy_result(structured_output={"facts": ["handled by pager"]})), indent=2)
+    client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=result)))
+    assert json.loads(_agy_chat(client)) == ["handled by pager"]
+
+
+def test_agy_rejects_nested_tool_steps_in_any_event(tmp_path):
+    event = [{"step_type": "text", "children": [[{"step_type": "tool"}]]}]
+    stdout = json.dumps(event) + "\n" + _agy_result()
+    client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=stdout)))
+    with pytest.raises(LLMError) as caught:
+        _agy_chat(client)
+    assert caught.value.kind == "tool_attempt"
+
+
+@pytest.mark.parametrize("status", ["SUCCESS", "FAILED"])
+def test_agy_reports_print_timeout_before_status_tools_or_stderr(tmp_path, status):
+    stderr = 'AGY_ERROR{reason:"print_timeout"}'
+    stdout = _agy_result(finished_reason="print_timeout", status=status, response="", step_type="tool")
+    client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=stdout, stderr=stderr)))
+    with pytest.raises(LLMError, match="print_timeout") as caught:
+        _agy_chat(client)
+    assert caught.value.kind == "timeout"
+
+
+def test_agy_subprocess_timeout_is_enforced(tmp_path):
+    script = tmp_path / "slow_cli.py"
+    script.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+    client = AgyCliClient(**_agy_args(tmp_path, command=[sys.executable, str(script)], timeout_seconds=1))
+    with pytest.raises(LLMError, match="subprocess timed out") as caught:
+        _agy_chat(client)
+    assert caught.value.kind == "timeout"
+
+
+@pytest.mark.parametrize(("exit_code", "stderr", "kind"), [
+    (3, 'AGY_ERROR{reason:"failed"}', "api_error"),
+    (1, "Authentication Required", "auth"),
+    (1, "You have exhausted your quota on this model.", "quota"),
+    (3, "Your AI credits balance is too low to continue.", "quota"),
+    (1, "FAILED_PRECONDITION (400)", "region"),
+    (3, "User location is not supported for the API use", "region"),
+])
+def test_agy_classifies_nonzero_exits(tmp_path, exit_code, stderr, kind):
+    command = _fake_agy_cli(tmp_path, stdout=_agy_result(), stderr=stderr, exit_code=exit_code)
+    client = AgyCliClient(**_agy_args(tmp_path, command=command))
+    with pytest.raises(LLMError) as caught:
+        _agy_chat(client)
+    assert caught.value.kind == kind
+    assert stderr in str(caught.value)
+
+
+@pytest.mark.parametrize(("stdout", "stderr"), [
+    (_agy_result(), "AGY_ERROR: unexpected error"),
+    ("", "AGY_ERROR: missing result"),
+    (_agy_result(status="FAILED", step_type="tool"), ""),
+])
+def test_agy_exit_zero_still_requires_success_status_and_no_stderr_marker(tmp_path, stdout, stderr):
+    client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=stdout, stderr=stderr)))
+    with pytest.raises(LLMError) as caught:
+        _agy_chat(client)
+    assert caught.value.kind == "api_error"
+
+
+def test_agy_error_reports_bounded_stderr_but_not_stdout(tmp_path):
+    stderr = "start-of-stderr " + "a" * 1000 + " end-of-stderr"
+    command = _fake_agy_cli(tmp_path, stdout="private-transcript", stderr=stderr, exit_code=1)
+    with pytest.raises(LLMError) as caught:
+        _agy_chat(AgyCliClient(**_agy_args(tmp_path, command=command)))
+    message = str(caught.value)
+    assert "start-of-stderr" in message
+    assert "end-of-stderr" not in message
+    assert "private-transcript" not in message
+
+
+@pytest.mark.parametrize("stdout", [
+    "", "not JSON", '{"type":"result","status":"SUCCESS"}', _agy_result(structured_output=[]),
+    _agy_result(structured_output={}), _agy_result(structured_output={"facts": "not an array"}),
+])
+def test_agy_rejects_bad_output(tmp_path, stdout):
+    client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=stdout)))
+    with pytest.raises(LLMError) as caught:
+        _agy_chat(client)
+    assert caught.value.kind == "bad_output"
+
+
+def test_agy_rejects_history_without_starting_subprocess(tmp_path):
+    client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=_agy_result())))
+    with pytest.raises(LLMError, match="^agy cli does not accept history$") as caught:
+        _agy_chat(client, history=[{"role": "user", "text": "earlier"}])
+    assert caught.value.kind == "history_unsupported"
+    assert not (tmp_path / "probe.json").exists()
+    assert not (tmp_path / "work").exists()
+
+
+def test_agy_missing_executable(tmp_path):
+    with pytest.raises(LLMError) as caught:
+        _agy_chat(AgyCliClient(**_agy_args(tmp_path)))
+    assert caught.value.kind == "not_found"
+
+
+def test_agy_child_receives_isolated_environment_and_argv(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", "original-home")
+    monkeypatch.setenv("USERPROFILE", "original-profile")
+    monkeypatch.setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "false")
+    monkeypatch.setenv("AGY_TEST_INHERITED", "preserved")
+    args = _agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=_agy_result()), print_timeout="42s")
+    assert _agy_chat(AgyCliClient(**args)) == "[]"
+    probe = _read_agy_probe(tmp_path)
+    workdir = args["workdir"]
+    assert probe["cwd"] == probe["USERPROFILE"] == probe["HOME"] == workdir
+    assert probe["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
+    assert probe["AGY_TEST_INHERITED"] == "preserved"
+    argv = probe["argv"]
+
+    def value(flag):
+        return argv[argv.index(flag) + 1]
+
+    settings_file = Path(value("--settings"))
+    assert settings_file == Path(workdir) / "agy-settings.json"
+    assert json.loads(settings_file.read_text(encoding="utf-8"))
+    assert json.loads(value("--json-schema"))["type"] == "object"
+    assert value("--json-schema") == json.dumps(PURIFY_JSON_SCHEMA, ensure_ascii=False, separators=(",", ":"))
+    assert value("--print-timeout") == args["print_timeout"]
+    assert value("--input-format") == value("--output-format") == "stream-json"
+    assert value("--model") == args["model"]
+    assert value("--effort") == args["effort"]
+    assert "--disable-slash-commands" in argv
+    assert Path(value("--log-file")) == Path(workdir) / "agy.log"
+    assert value("--print").strip() and not value("--print").startswith("--")
+
+
+def test_agy_settings_deny_all_seven_tool_actions(tmp_path):
+    client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=_agy_result())))
+    _agy_chat(client)
+    argv = _read_agy_probe(tmp_path)["argv"]
+    settings_file = Path(argv[argv.index("--settings") + 1])
+    settings = json.loads(settings_file.read_text(encoding="utf-8"))
+    assert set(settings["permissions"]["deny"]) >= {
+        "command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)", "unsandboxed(*)",
+    }
+    assert settings["toolPermission"] == "strict"
+    assert settings["disableSlashCommands"] is True
+
+
+def test_agy_appends_tail_only_after_user_text_in_one_stdin_event(tmp_path):
+    command = _fake_agy_cli(tmp_path, stdout=_agy_result())
+    client = AgyCliClient(**_agy_args(tmp_path, command=command, tail=PURIFY_AGY_TAIL))
+    user_text = '用户说："按原样保留"\n下一行。'
+    _agy_chat(client, system_instruction=PURIFY_INSTRUCTION, user_text=user_text)
+    stdin = _read_agy_probe(tmp_path)["stdin"]
+    assert stdin.count("\n") == 1 and stdin.endswith("\n")
+    payload = json.loads(stdin)
+    assert payload == {
+        "event": "user", "message": {"content": f"{PURIFY_INSTRUCTION}\n\n{user_text}\n\n{PURIFY_AGY_TAIL}"},
+    }
+    assert PURIFY_AGY_TAIL not in PURIFY_INSTRUCTION
+
+
+def test_agy_accepts_custom_schema_and_settings(tmp_path):
+    command = _fake_agy_cli(tmp_path, stdout=_agy_result())
+    schema = {"type": "object", "description": "测试"}
+    settings = {"toolPermission": "strict", "disableSlashCommands": True}
+    client = AgyCliClient(**_agy_args(tmp_path, command=command, json_schema=schema, settings=settings))
+    _agy_chat(client)
+    probe = _read_agy_probe(tmp_path)
+    argv = probe["argv"]
+    assert json.loads(argv[argv.index("--json-schema") + 1]) == schema
+    assert argv[argv.index("--print-timeout") + 1] == "5m"
+    path = Path(argv[argv.index("--settings") + 1])
+    assert json.loads(path.read_text(encoding="utf-8")) == settings
+    assert json.loads(probe["stdin"])["message"]["content"] == "S\n\nU"
+
+
+@pytest.mark.parametrize(("name", "path"), [
+    ("model", "models.fast_worker_a"), ("effort", "models.fast_worker_a_effort"),
+    ("workdir", "purify_backend.workdir"), ("print_timeout", "purify_backend.print_timeout"),
+])
+def test_agy_validates_required_text_fields(tmp_path, name, path):
+    with pytest.raises(ConfigError) as caught:
+        AgyCliClient(**_agy_args(tmp_path, **{name: "  "}))
+    assert str(caught.value) == f"{path}: expected a non-empty string"
+
+
+def test_llmerror_is_backward_compatible():
+    error = LLMError("x")
+    assert str(error) == "x"
+    assert error.kind == ""
+    assert NON_RETRYABLE_KINDS == frozenset({"auth", "quota", "region", "not_found"})
+
+
+def test_agy_cli_client_rejects_empty_model_via_config_error(tmp_path):
+    with pytest.raises(ConfigError) as caught:
+        AgyCliClient(command="agy", model="  ", effort="high", workdir=str(tmp_path), timeout_seconds=10)
+    assert str(caught.value) == "models.fast_worker_a: expected a non-empty string"
+
+
+def test_agy_cli_client_accepts_sequence_command(tmp_path):
+    client = AgyCliClient(**_agy_args(tmp_path, command=("agy", "--verbose")))
+    assert client._command == ("agy", "--verbose")
+
+
+def test_agy_cli_client_default_schema_and_settings(tmp_path):
+    from app.llm import _AGY_DEFAULT_SETTINGS
+
+    client = AgyCliClient(**_agy_args(tmp_path))
+    assert client._json_schema is PURIFY_JSON_SCHEMA
+    assert client._settings == _AGY_DEFAULT_SETTINGS
+
+
+def test_agy_cli_client_exposes_read_only_model_for_archive_provenance(tmp_path):
+    client = AgyCliClient(**_agy_args(tmp_path, model="test-purify"))
+    assert client.model == "test-purify" == client._model
+    with pytest.raises(AttributeError):
+        client.model = "other"
+    # Match the model fallback in MemoryPager._write_backup.
+    assert (getattr(client, "model", None) or getattr(client, "name", None) or "unknown") == "test-purify"

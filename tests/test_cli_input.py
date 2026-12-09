@@ -675,3 +675,115 @@ def test_repl_prompt_after_committed_turn_shows_last_user_text(make_core):
     assert core.raw_log.path.read_bytes() == after_turn  # /prompt is read-only.
     assert before != after_turn and core.client.calls == 1 and core.purify_client.calls == 0
     assert [(m.role, m.text) for m in core.raw_log.read_all()] == [("user", "你好"), ("assistant", "ok|||fine")]
+
+
+def _run_purify_command(core, default_terminal, monkeypatch, drain, command="/purify"):
+    monkeypatch.setattr(core.pager, "drain_pending", drain)
+    lines = iter([command, "/exit"])
+    default_terminal.run(core, (), input_fn=lambda _: next(lines))
+    [block] = default_terminal.stream.blocks
+    return block.removeprefix(CLEAR).removesuffix("\n")
+
+
+def test_purify_command_drains_pending_and_reports_result(make_core, default_terminal, monkeypatch):
+    core = make_core()
+    calls = []
+
+    def drain():
+        calls.append("drain")
+        return (2, 0)
+
+    result = _run_purify_command(core, default_terminal, monkeypatch, drain)
+    assert result == "purify: 已补齐 2 条归档记忆"
+    assert calls == ["drain"]
+    assert core.client.calls == core.purify_client.calls == 0
+
+
+def test_purify_command_with_pending_failures_reports_both_counts(make_core, default_terminal, monkeypatch):
+    result = _run_purify_command(make_core(), default_terminal, monkeypatch, lambda: (1, 3))
+    assert result == "purify: 已补齐 1 条归档记忆；仍有 3 条失败，已继续缓存"
+
+
+def test_purify_command_with_nothing_pending_reports_noop(make_core, default_terminal, monkeypatch):
+    result = _run_purify_command(make_core(), default_terminal, monkeypatch, lambda: (0, 0))
+    assert result == cli_chat.format_purify((0, 0))
+
+
+def test_purify_command_ignores_arguments(make_core, default_terminal, monkeypatch):
+    result = _run_purify_command(make_core(), default_terminal, monkeypatch, lambda: (4, 0), "/purify extra")
+    assert result == cli_chat.format_purify((4, 0))
+    assert "用法" not in result
+
+
+def test_purify_command_does_not_call_model_and_is_registered_inline(make_core, default_terminal, monkeypatch):
+    core = make_core()
+    assert "/purify" not in cli_chat.build_default_registry(lambda _: "")
+    result = _run_purify_command(core, default_terminal, monkeypatch, lambda: (3, 0))
+    assert result == cli_chat.format_purify((3, 0))
+    assert core.client.calls == core.purify_client.calls == 0
+
+
+def test_format_purify_branches():
+    assert cli_chat.format_purify((0, 0)) == "purify: 没有待补的记忆"
+    assert cli_chat.format_purify((2, 0)) == "purify: 已补齐 2 条归档记忆"
+    assert cli_chat.format_purify((1, 3)) == "purify: 已补齐 1 条归档记忆；仍有 3 条失败，已继续缓存"
+
+
+def _start_test_drain_timer(monkeypatch, periodic_drain):
+    threads = []
+
+    def record_thread(**kwargs):
+        thread = threading.Thread(**kwargs)
+        threads.append(thread)
+        return thread
+
+    monkeypatch.setattr(cli_chat, "threading", SimpleNamespace(Event=threading.Event, Thread=record_thread))
+    monkeypatch.setattr(cli_chat, "PURIFY_DRAIN_INTERVAL_SECONDS", 0.01)
+    stop = cli_chat._start_purify_drain_timer(SimpleNamespace(periodic_drain=periodic_drain))
+    [thread] = threads
+    return stop, thread
+
+
+def test_drain_timer_loop_calls_periodic_drain_and_stops(monkeypatch):
+    ticked_twice = threading.Event()
+    calls = []
+
+    def drain():
+        calls.append("tick")
+        if len(calls) == 2:
+            ticked_twice.set()
+
+    stop, thread = _start_test_drain_timer(monkeypatch, drain)
+    try:
+        assert thread.name == "purify-drain" and thread.daemon
+        _wait(ticked_twice)
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    count = len(calls)
+    threading.Event().wait(0.05)
+    assert len(calls) == count
+
+
+def test_drain_timer_swallows_periodic_drain_errors(monkeypatch, caplog):
+    retried = threading.Event()
+    calls = []
+
+    def drain():
+        calls.append("tick")
+        if len(calls) == 1:
+            raise RuntimeError("test drain failure")
+        retried.set()
+
+    stop, thread = _start_test_drain_timer(monkeypatch, drain)
+    try:
+        _wait(retried)
+        assert thread.is_alive()
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert (cli_chat.__name__, cli_chat.logging.WARNING, "后台提纯补齐失败：test drain failure") in caplog.record_tuples

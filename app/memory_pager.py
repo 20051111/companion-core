@@ -8,12 +8,17 @@ import logging
 import os
 import re
 import sqlite3
+import time
+import urllib.error
+import urllib.request
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
+from threading import RLock
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -21,12 +26,36 @@ import numpy as np
 import tiktoken
 
 from app.embedder import Embedder
-from app.llm import ChatClient
-from app.rawlog import RawLog, RawMessage
+from app.llm import NON_RETRYABLE_KINDS, ChatClient, LLMError
+from app.rawlog import RawLog, RawLogError, RawMessage
 from app.retrieval import cosine
 from app.store import Store
 
 logger = logging.getLogger(__name__)
+
+PENDING_ALERT_COUNT = 5
+PENDING_ALERT_AGE_SECONDS = 24 * 3600
+PURIFY_DRAIN_INTERVAL_SECONDS = 600
+PROBE_TIMEOUT_SECONDS = 10.0
+
+
+def default_connectivity_probe() -> bool:
+    """Check transport reachability without authenticating or calling a model."""
+    request = urllib.request.Request(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+        data=b"{}", headers={"Content-Type": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=PROBE_TIMEOUT_SECONDS):
+            return True
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return True
+    except (urllib.error.URLError, OSError, TimeoutError):
+        return False
+    except Exception as exc:
+        logger.warning("purification connectivity probe failed: %s", exc)
+        return False
 
 
 class PagerError(Exception):
@@ -86,6 +115,26 @@ class EvictResult:
     skipped: bool
     reason: str
     backup_path: str | None
+    deferred: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _PurifyOutcome:
+    ok: bool
+    facts: list[dict[str, Any]]
+    raw: str | None
+    attempts: int
+    last_error: str = ""
+    last_error_detail: str = ""
+    kind: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingArchive:
+    path: Path
+    payload: dict[str, Any]
+    archived_at: int
+    name_key: tuple[int, int]
 
 
 _REDATED_FACT = re.compile(r"^\[\d{4}-\d{2}-\d{2}\]\s*")
@@ -123,6 +172,9 @@ class MemoryPager:
         config: Any,
         clock: Callable[[], int],
         purify_instruction: str,
+        alert_callback: Callable[[str], None] | None = None,
+        probe: Callable[[], bool] | None = None,
+        sleep: Callable[[float], None] | None = None,
     ) -> None:
         self._raw_log = raw_log
         self._store = store
@@ -131,6 +183,11 @@ class MemoryPager:
         self._config = config
         self._clock = clock
         self._purify_instruction = purify_instruction
+        self._alert_callback = alert_callback
+        self._probe = default_connectivity_probe if probe is None else probe
+        self._sleep = time.sleep if sleep is None else sleep
+        # The timer, manual drain and eviction must not process the same archive concurrently.
+        self._paging_lock = RLock()
         self._purify_instruction_sha = hashlib.sha256(purify_instruction.encode("utf-8")).hexdigest()[:12]
         self._last_purify_raw: str | None = None
         self._last_purify_error: str | None = None
@@ -218,10 +275,14 @@ class MemoryPager:
         )
 
     def _purify(self, chunk: list[RawMessage]) -> tuple[list[dict[str, Any]], str | None] | None:
+        outcome = self._purify_with_attempts(chunk)
+        return (outcome.facts, outcome.raw) if outcome.ok else None
+
+    def _purify_with_attempts(self, chunk: list[RawMessage]) -> _PurifyOutcome:
         serialized = "\n".join(f"[{message.role}] {message.text}" for message in chunk)
-        attempts = 1 + self._config.pager.purify_max_retries
+        backend = self._config.purify_backend
         self._last_purify_raw = self._last_purify_error = None
-        for _ in range(attempts):
+        for attempt in range(1, backend.max_attempts + 1):
             response = None
             try:
                 response = self._client.chat(
@@ -253,15 +314,24 @@ class MemoryPager:
                     if isinstance(importance, bool) or not isinstance(importance, int) or not 1 <= importance <= 5:
                         raise ValueError("importance must be an integer from 1 to 5")
                     normalized.append({"fact": fact, "category": category, "importance": importance})
-                return normalized, response
+                self._last_purify_raw = response
+                self._last_purify_error = None
+                return _PurifyOutcome(True, normalized, response, attempt)
             except Exception as exc:
                 if isinstance(exc, (json.JSONDecodeError, TypeError, ValueError, KeyError)):
                     logger.warning("memory purification attempt failed: %s", exc)
                 else:
                     logger.warning("memory purification call failed: %s", exc)
+                detail = str(exc)
                 self._last_purify_raw = response
-                self._last_purify_error = f"{type(exc).__name__}: {exc}"
-        return None
+                self._last_purify_error = f"{type(exc).__name__}: {detail}"
+                kind = exc.kind if isinstance(exc, LLMError) else ""
+                if kind in NON_RETRYABLE_KINDS or attempt == backend.max_attempts:
+                    error = f"{type(exc).__name__}: {kind}" if kind else type(exc).__name__
+                    return _PurifyOutcome(False, [], response, attempt, error, detail[:500], kind)
+                backoff = backend.backoff_seconds
+                self._sleep(backoff[min(attempt - 1, len(backoff) - 1)])
+        raise PagerError("purification max_attempts must be positive")
 
     def _stamp_date(self, fact: str, ts: int) -> str:
         local_date = datetime.fromtimestamp(ts, _zone(self._config.timezone)).strftime("%Y-%m-%d")
@@ -345,33 +415,172 @@ class MemoryPager:
 
     def _backfill(
         self, path: Path, *, purify_raw: str | None, facts: list[dict[str, Any]], purify_error: str | None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         try:
             with path.open("r", encoding="utf-8") as handle:
                 payload = json.load(handle)
+            if not isinstance(payload, dict):
+                raise ValueError("archive must be a JSON object")
             payload.update(purify_raw=purify_raw, facts=facts, purify_error=purify_error)
+            payload.update(extra or {})
             self._atomic_write_json(path, payload, replace_existing=True)
-        except (OSError, UnicodeError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise PagerError(f"cannot backfill archive backup: {exc}") from exc
+
+    @staticmethod
+    def _read_archives(archive: Path) -> Iterator[tuple[tuple[int, int], Path, dict[str, Any]]]:
+        for path in archive.iterdir():
+            match = _ARCHIVE_NAME.fullmatch(path.name)
+            if not match or not path.is_file():
+                continue
+            try:
+                with path.open("r", encoding="utf-8") as handle:
+                    payload = json.load(handle)
+                if not isinstance(payload, dict):
+                    raise ValueError("archive must be a JSON object")
+            except (OSError, ValueError, RecursionError) as exc:
+                logger.warning("cannot read archive %s: %s", path, exc)
+                continue
+            yield (int(match[1]), int(match[2] or 0)), path, payload
 
     def _prune_backups(self, archive: Path, *, keep_path: Path) -> None:
         backups = []
-        for path in archive.iterdir():
-            match = _ARCHIVE_NAME.fullmatch(path.name)
-            if match and path.is_file():
-                backups.append(((int(match[1]), int(match[2] or 0)), path))
+        has_pending = False
+        for key, path, payload in self._read_archives(archive):
+            if payload.get("pending") is True:
+                has_pending = True
+            else:
+                backups.append((key, path))
         backups.sort(key=lambda item: item[0], reverse=True)
-        kept = [path for _, path in backups[:self._config.window.archive_backups]]
-        if keep_path not in kept:
-            kept[-1] = keep_path  # Keep this eviction's archive even if the clock went backwards.
+        limit = self._config.window.archive_backups
+        if has_pending:
+            # With a deferred queue, retain the N newest completed backups plus this one.
+            kept = [path for _, path in backups if path != keep_path][:limit] + [keep_path]
+        else:
+            kept = [path for _, path in backups[:limit]]
+            if kept and keep_path not in kept:
+                kept[-1] = keep_path  # Preserve the existing limit on clock rollback.
         keep = set(kept)
         for _, path in backups:
             if path not in keep:
                 path.unlink(missing_ok=True)
 
+    def _pending_archives(self) -> list[_PendingArchive]:
+        archive = Path(self._config.paths.memory_dir).absolute() / "archive"
+        pending = []
+        try:
+            for key, path, payload in self._read_archives(archive):
+                if payload.get("pending") is True:
+                    archived_at = payload.get("archived_at")
+                    if type(archived_at) is not int:
+                        logger.warning("invalid archived_at in %s; using filename timestamp", path)
+                        archived_at = key[0]
+                    pending.append(_PendingArchive(path, payload, archived_at, key))
+        except FileNotFoundError:
+            pass  # No archived evictions yet.
+        except OSError as exc:
+            logger.warning("cannot scan archives in %s: %s", archive, exc)
+        return pending
+
+    def pending_count(self) -> int:
+        """Count archives still awaiting purification."""
+        return len(self._pending_archives())
+
+    def _check_pending_alert(self) -> None:
+        pending = self._pending_archives()
+        if not pending:
+            return
+        oldest = min(
+            at if type(at := entry.payload.get("deferred_at")) is int else entry.archived_at
+            for entry in pending
+        )
+        age = max(0, self._clock() - oldest)
+        if len(pending) >= PENDING_ALERT_COUNT or age > PENDING_ALERT_AGE_SECONDS:
+            message = f"记忆提纯仍有 {len(pending)} 条归档待补齐，最老已等待 {age / 3600:.1f} 小时。"
+            logger.warning("%s", message)
+            if self._alert_callback is not None:
+                try:
+                    self._alert_callback(message)
+                except Exception as exc:
+                    logger.warning("purification alert callback failed: %s", exc)
+
+    def periodic_drain(self) -> tuple[int, int]:
+        """Drain only after a successful reachability probe."""
+        try:
+            reachable = self._probe()
+        except Exception as exc:
+            logger.warning("purification connectivity probe failed: %s", exc)
+            reachable = False
+        if not reachable:
+            self._check_pending_alert()
+            return (0, 0)
+        return self.drain_pending()
+
+    def drain_pending(self) -> tuple[int, int]:
+        """Process queued archives in order, without changing the active cursor."""
+        with self._paging_lock:
+            pending = sorted(self._pending_archives(), key=lambda entry: (entry.archived_at, entry.name_key))
+            succeeded = failed = 0
+            for entry in pending:
+                try:
+                    if self._drain_archive(entry):
+                        succeeded += 1
+                    else:
+                        failed += 1
+                except (PagerError, RawLogError, sqlite3.Error, KeyError, TypeError, ValueError) as exc:
+                    logger.warning("cannot drain pending archive %s: %s", entry.path, exc)
+                    failed += 1
+            self._check_pending_alert()
+            return (succeeded, failed)
+
+    def _drain_archive(self, entry: _PendingArchive) -> bool:
+        payload = entry.payload
+        chunk = [
+            RawMessage(msg_id=msg["msg_id"], ts=msg["ts"], role=msg["role"],
+                       text=msg["text"], media_refs=tuple(msg["media_refs"]))
+            for msg in payload["messages"]
+        ]
+        if not chunk:
+            raise PagerError("pending archive contains no messages")
+        outcome = self._purify_with_attempts(chunk)
+        if not outcome.ok:
+            self._backfill(
+                entry.path, purify_raw=outcome.raw, facts=payload.get("facts", []),
+                purify_error=self._last_purify_error,
+                extra={
+                    "attempts": payload.get("attempts", 0) + outcome.attempts,
+                    "last_error": outcome.last_error,
+                    "last_error_detail": outcome.last_error_detail,
+                },
+            )
+            return False
+
+        if self._store.closed:
+            raise PagerError("store is closed")
+        # The timer may run during a turn. Do not share that turn's SQLite
+        # transaction (e.g. Store.mark_accessed could otherwise commit it early).
+        with closing(sqlite3.connect(self._store.path)) as conn:
+            with self._transaction(conn, begin="BEGIN IMMEDIATE"):
+                _, _, fact_records = self._store_facts(conn, outcome.facts, self._fact_ts(chunk))
+        self._backfill(
+            entry.path, purify_raw=outcome.raw, facts=fact_records, purify_error=None,
+            extra={"pending": False, "drained_at": self._clock()},
+        )
+        return True
+
     def evict(self, *, force: bool = False) -> EvictResult:
+        with self._paging_lock:
+            return self._evict(force=force)
+
+    def _evict(self, *, force: bool) -> EvictResult:
         if not force and not self.should_evict():
             return EvictResult(None, 0, (), (), True, "below_threshold", None)
+
+        try:
+            self.drain_pending()
+        except Exception as exc:
+            logger.warning("pending memory drain failed before eviction: %s", exc)
 
         cursor = self._store.get_active_cursor()
         window = self._raw_log.active_window(cursor)
@@ -389,59 +598,45 @@ class MemoryPager:
         except OSError as exc:
             raise PagerError(f"cannot prune archive backups: {exc}") from exc
 
-        purified = self._purify(chunk)
-        if purified is None:
+        outcome = self._purify_with_attempts(chunk)
+        if not outcome.ok:
+            # Publish the pending chunk before advancing the cursor: a crash may
+            # replay this chunk but must never drop it from both window and queue.
             self._backfill(
-                backup_path, purify_raw=self._last_purify_raw, facts=[], purify_error=self._last_purify_error,
+                backup_path, purify_raw=outcome.raw, facts=[], purify_error=self._last_purify_error,
+                extra={
+                    "pending": True,
+                    "attempts": outcome.attempts,
+                    "last_error": outcome.last_error,
+                    "last_error_detail": outcome.last_error_detail,
+                    "deferred_at": self._clock(),
+                },
             )
-            return EvictResult(cut, 0, (), (), True, "purify_failed", str(backup_path))
-        facts, response = purified
 
         conn = self._store._conn
         if conn is None:
             raise PagerError("store is closed")
-        inserted: list[str] = []
-        updated: list[str] = []
-        fact_records: list[dict[str, Any]] = []
-        fact_ts = next((message.ts for message in reversed(chunk) if message.role == "user"), chunk[-1].ts)
-        try:
-            conn.execute("BEGIN")
-            for fact in facts:
-                text = self._stamp_date(fact["fact"], fact_ts)
-                vector = np.asarray(self._embedder.embed([text])[0], dtype=np.float32)
-                existing = self._store.all_memories()
-                best_memory = None
-                best_similarity = 0.0
-                for memory in existing:
-                    similarity = cosine(vector, memory.embedding)
-                    if best_memory is None or similarity > best_similarity:
-                        best_similarity = similarity
-                        best_memory = memory
-                if best_memory is not None and best_similarity > self._config.pager.dedup_threshold:
-                    if conn.execute(
-                        "UPDATE memories SET fact_text = ?, embedding = ?, last_accessed = ? WHERE id = ?",
-                        (text, vector.tobytes(), self._clock(), best_memory.id),
-                    ).rowcount != 1:
-                        raise PagerError(f"memory not found: {best_memory.id}")
-                    identifier = best_memory.id
-                    updated.append(identifier)
-                    dedup = "update"
-                else:
-                    identifier = self._insert_sql(
-                        conn,
-                        fact_text=text,
-                        embedding=vector,
-                        category=fact["category"],
-                        importance=fact["importance"],
-                        created_at=fact_ts,
-                    )
-                    inserted.append(identifier)
-                    dedup = "insert"
-                fact_records.append({**fact, "stamped": text, "inserted_id": identifier, "dedup": dedup})
+        with self._transaction(conn):
+            if outcome.ok:
+                inserted, updated, fact_records = self._store_facts(conn, outcome.facts, self._fact_ts(chunk))
             conn.execute(
                 "INSERT OR REPLACE INTO system_state (key, value) VALUES ('active_cursor_id', ?)",
                 (str(cut.cut_msg_id),),
             )
+
+        if not outcome.ok:
+            self._check_pending_alert()
+            return EvictResult(cut, len(chunk), (), (), False, "deferred", str(backup_path), deferred=True)
+
+        self._backfill(backup_path, purify_raw=outcome.raw, facts=fact_records, purify_error=None)
+        return EvictResult(cut, len(chunk), tuple(inserted), tuple(updated), False, "ok", str(backup_path))
+
+    @staticmethod
+    @contextmanager
+    def _transaction(conn: sqlite3.Connection, *, begin: str = "BEGIN") -> Iterator[None]:
+        try:
+            conn.execute(begin)
+            yield
             conn.commit()
         except Exception as exc:
             conn.rollback()
@@ -449,5 +644,46 @@ class MemoryPager:
                 raise
             raise PagerError(f"memory paging transaction failed: {exc}") from exc
 
-        self._backfill(backup_path, purify_raw=response, facts=fact_records, purify_error=None)
-        return EvictResult(cut, len(chunk), tuple(inserted), tuple(updated), False, "ok", str(backup_path))
+    @staticmethod
+    def _fact_ts(chunk: list[RawMessage]) -> int:
+        return next((message.ts for message in reversed(chunk) if message.role == "user"), chunk[-1].ts)
+
+    def _store_facts(
+        self, conn: sqlite3.Connection, facts: list[dict[str, Any]], fact_ts: int,
+    ) -> tuple[list[str], list[str], list[dict[str, Any]]]:
+        inserted: list[str] = []
+        updated: list[str] = []
+        fact_records: list[dict[str, Any]] = []
+        for fact in facts:
+            text = self._stamp_date(fact["fact"], fact_ts)
+            vector = np.asarray(self._embedder.embed([text])[0], dtype=np.float32)
+            existing = conn.execute("SELECT id, embedding FROM memories ORDER BY created_at ASC, id ASC").fetchall()
+            best_id = None
+            best_similarity = 0.0
+            for identifier, embedding in existing:
+                similarity = cosine(vector, np.frombuffer(embedding, dtype=np.float32))
+                if best_id is None or similarity > best_similarity:
+                    best_similarity = similarity
+                    best_id = identifier
+            if best_id is not None and best_similarity > self._config.pager.dedup_threshold:
+                if conn.execute(
+                    "UPDATE memories SET fact_text = ?, embedding = ?, last_accessed = ? WHERE id = ?",
+                    (text, vector.tobytes(), self._clock(), best_id),
+                ).rowcount != 1:
+                    raise PagerError(f"memory not found: {best_id}")
+                identifier = best_id
+                updated.append(identifier)
+                dedup = "update"
+            else:
+                identifier = self._insert_sql(
+                    conn,
+                    fact_text=text,
+                    embedding=vector,
+                    category=fact["category"],
+                    importance=fact["importance"],
+                    created_at=fact_ts,
+                )
+                inserted.append(identifier)
+                dedup = "insert"
+            fact_records.append({**fact, "stamped": text, "inserted_id": identifier, "dedup": dedup})
+        return inserted, updated, fact_records
