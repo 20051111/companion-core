@@ -241,6 +241,8 @@ class MemoryPager:
                     importance = item.get("importance")
                     if not isinstance(fact, str) or not fact.strip():
                         raise ValueError("fact must be a non-empty string")
+                    if any(0xD800 <= ord(char) <= 0xDFFF for char in fact):
+                        raise ValueError(f"fact contains lone surrogate: {fact!r}")
                     fact = _REDATED_FACT.sub("", fact).strip()
                     if not fact:
                         raise ValueError("fact must contain text after its date prefix")
@@ -292,7 +294,7 @@ class MemoryPager:
         if not replace_existing and os.path.lexists(path):
             return False
         try:
-            handle = tmp.open("x", encoding="utf-8", newline="\n")
+            handle = tmp.open("x", encoding="utf-8", newline="\n", errors="backslashreplace")
         except FileExistsError:
             if not replace_existing:
                 return False

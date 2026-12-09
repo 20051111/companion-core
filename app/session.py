@@ -52,7 +52,7 @@ class TurnCoordinator:
         self._on_user_message = on_user_message
         self._on_reply = on_reply
         self._on_error = on_error
-        self._buffer: list[tuple[str, list[str] | None]] = []
+        self._buffer: list[tuple[str, list[str] | None, int]] = []
         self._lock = threading.Lock()
         # RawLog allocates IDs by reading then appending; never nest these locks.
         self._log_lock = threading.Lock()
@@ -77,12 +77,12 @@ class TurnCoordinator:
 
     def submit(self, text: str, media: list[str] | None = None) -> None:
         with self._log_lock:
-            self._core.ingest_user(text, media)
+            message = self._core.ingest_user(text, media)
         self._notify(self._on_user_message, "on_user_message", text)
         with self._lock:
             if self._state == "IN_FLIGHT" and self._cancel is not None and not self._legacy:
                 self._cancel.set()
-            self._buffer.append((text, media))
+            self._buffer.append((text, media, message.msg_id))
             self._deadline = time.monotonic() + (0.0 if self._legacy else compute_window(text, self._base_window))
             if self._state == "IDLE":
                 self._state = "DEBOUNCING"
@@ -156,8 +156,14 @@ class TurnCoordinator:
             finally:
                 self._finish_batch()
 
-    def _process_batch(self, batch: list[tuple[str, list[str] | None]], cancel: threading.Event) -> None:
-        ctx = self._core.prepare("\n".join(text for text, _ in batch), mark_accessed=False, cancel=cancel)
+    def _process_batch(
+        self, batch: list[tuple[str, list[str] | None, int]], cancel: threading.Event,
+    ) -> None:
+        joined = "\n".join(text for text, _, _ in batch)
+        last_msg_id = batch[-1][2]
+        ctx = self._core.prepare(
+            joined, mark_accessed=False, cancel=cancel, last_msg_id=last_msg_id,
+        )
         if ctx is None:
             return
         try:

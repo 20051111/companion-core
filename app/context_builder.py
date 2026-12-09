@@ -113,12 +113,16 @@ class ContextBuilder:
             final_user_text = None
         return ([{"role": message.role, "text": message.text} for message in messages], final_user_text)
 
-    def build(self, user_text: str, *, mark_accessed: bool = True) -> BuiltContext:
+    def build(
+        self, user_text: str, *, mark_accessed: bool = True, last_msg_id: int | None = None,
+    ) -> BuiltContext:
         if not isinstance(user_text, str):
             raise ContextBuildError("user_text must be a string")
         now = self._clock()
         cursor = self._store.get_active_cursor()
         window = self._raw_log.active_window(cursor)
+        if last_msg_id is not None:
+            window = [message for message in window if message.msg_id <= last_msg_id]
         hits = self._retriever.search(user_text, mark_accessed=mark_accessed)
 
         if hits:

@@ -660,3 +660,18 @@ def test_failed_ingestion_still_replaces_input_and_writes_newline(make_core, ter
     submit = terminal.writes.index(CLEAR + "你：hi\n")
     assert terminal.writes[submit + 1] == CLEAR + "错误：无法记录\n" + PROMPT
     assert core.client.calls == 0
+
+
+def test_repl_prompt_after_committed_turn_shows_last_user_text(make_core):
+    core = make_core()
+    lines = iter(["你好", "/prompt", "/exit"])
+    output = []
+    before = core.raw_log.path.read_bytes() if core.raw_log.path.exists() else b""
+    cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append, base_window=0.0)
+    after_turn = core.raw_log.path.read_bytes()
+    [prompt_block] = [line for line in output if line.startswith("tags: ")]
+    user_text_section = prompt_block.split("user_text:\n", 1)[1]
+    assert user_text_section.splitlines()[-1] == "你好"
+    assert core.raw_log.path.read_bytes() == after_turn  # /prompt is read-only.
+    assert before != after_turn and core.client.calls == 1 and core.purify_client.calls == 0
+    assert [(m.role, m.text) for m in core.raw_log.read_all()] == [("user", "你好"), ("assistant", "ok|||fine")]
