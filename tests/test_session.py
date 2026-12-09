@@ -421,3 +421,98 @@ def test_msg_ids_stay_unique_under_concurrent_ingest_and_commit(session, monkeyp
     log = core.raw_log.read_all()
     assert len(log) == 14  # 12 user messages and 2 replies; the preempted reply is dropped.
     assert [message.msg_id for message in log] == list(range(1, len(log) + 1))
+
+
+def _call_history(call):
+    return [(item["role"], item["text"]) for item in call[1]]
+
+
+def test_zero_window_history_excludes_messages_ingested_after_batch(session):
+    core, coordinator = session(("a1", "a2", "a3"), client_type=BlockingClient, base_window=0.0)
+    coordinator.submit("m1")
+    coordinator.flush()
+    assert core.client.started.wait(timeout=5)
+    coordinator.submit("m2")
+    coordinator.submit("m3")
+    core.client.release.set()
+    _wait_for(coordinator.barrier)
+
+    assert core.client.calls == 3
+    calls = core.client.call_log
+    log = core.raw_log.read_all()
+    msg_ids = {(message.role, message.text): message.msg_id for message in log}
+
+    # Invariant: no turn's history carries a row logged after that turn's own input, and
+    # the turn's input is never simultaneously inside its history.
+    for index, call in enumerate(calls, start=1):
+        history = _call_history(call)
+        own_text = f"m{index}"
+        assert call[2].splitlines()[-1] == own_text
+        assert ("user", own_text) not in history
+        later_texts = {f"m{j}" for j in range(index + 1, 4)}
+        assert all(text not in later_texts for _, text in history)
+        history_ids = [msg_ids[item] for item in history]
+        assert all(msg_id < msg_ids[("user", own_text)] for msg_id in history_ids)
+        assert [item for item in history if item[0] == "assistant"] == [
+            ("assistant", f"a{j}") for j in range(1, index) if msg_ids[("assistant", f"a{j}")] < msg_ids[("user", own_text)]
+        ]
+
+    # The regression this guards: turn 2 must not see m3, nor carry m2 in both places.
+    assert _call_history(calls[0]) == []
+    assert _call_history(calls[1]) == [("user", "m1")]
+    assert _call_history(calls[2]) == [("user", "m1"), ("user", "m2")]
+    assert _transcript(core) == [
+        ("user", "m1"), ("user", "m2"), ("user", "m3"), ("assistant", "a1"), ("assistant", "a2"), ("assistant", "a3"),
+    ]
+    assert [message.msg_id for message in log] == [1, 2, 3, 4, 5, 6]
+
+
+def test_non_zero_window_preemption_keeps_whole_batch_in_window(session, monkeypatch):
+    core, coordinator = session(("discard", "keep"), client_type=BlockingClient)
+    observed = []
+    build = core.context_builder.build
+
+    def spy(user_text, **kwargs):
+        ctx = build(user_text, **kwargs)
+        observed.append((tuple(m.msg_id for m in core.raw_log.read_all() if m.role == "user"), ctx.window_msg_ids))
+        return ctx
+
+    monkeypatch.setattr(core.context_builder, "build", spy)
+    coordinator.submit("m1")
+    coordinator.flush()
+    assert core.client.started.wait(timeout=5)
+    coordinator.submit("m2")
+    coordinator.submit("m3")
+    core.client.release.set()
+    _wait_for(coordinator.barrier)
+
+    assert core.client.calls == 2
+    assert observed == [((1,), (1,)), ((1, 2, 3), (1, 2, 3))]
+    merged_history, merged_text = _call_history(core.client.call_log[1]), core.client.call_log[1][2]
+    # Merged-batch semantics are unchanged: the batch rows already sit in the log, so the
+    # window ends on the last row of the batch (m3) and it becomes the turn input; the
+    # rows before it (m1, m2) are history. The joined query only feeds retrieval.
+    assert merged_history == [("user", "m1"), ("user", "m2")]
+    assert merged_text.splitlines()[-1] == "m3"
+    assert _call_history(core.client.call_log[0]) == []
+    assert _transcript(core) == [("user", "m1"), ("user", "m2"), ("user", "m3"), ("assistant", "keep")]
+
+
+def test_prompt_preview_after_turn_coordinator_commit(session):
+    core, coordinator = session(("r1", "r2"), base_window=0.0)
+    coordinator.submit("第一条")
+    _wait_for(coordinator.barrier)
+    coordinator.submit("第二条")
+    _wait_for(coordinator.barrier)
+
+    preview = core.prompt_preview()
+    system_instruction, history, user_text = core.client.call_log[-1]
+    assert preview == {
+        "system_instruction": system_instruction,
+        "history": list(history),
+        "user_text": user_text,
+        "tags": ["soul", "user_profile", "recalled_memories", "turn_context"],
+    }
+    assert preview["user_text"].splitlines()[-1] == "第二条"
+    assert preview["history"] == [{"role": "user", "text": "第一条"}, {"role": "assistant", "text": "r1"}]
+    assert core.client.calls == 2

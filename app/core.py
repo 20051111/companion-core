@@ -24,7 +24,7 @@ class CoreError(Exception):
 
 
 def split_bubbles(text: str) -> list[str]:
-    normalized = re.sub(r"\n{2,}", "|||", text)
+    normalized = re.sub(r"(?:\r?\n){2,}", "|||", text)
     return [bubble for part in re.split(r"\|{3,}", normalized) if (bubble := part.strip())]
 
 
@@ -80,12 +80,15 @@ class CompanionCore:
 
     def prepare(
         self, joined_query: str, *, mark_accessed: bool = False, cancel: threading.Event | None = None,
+        last_msg_id: int | None = None,
     ) -> BuiltContext | None:
         """为一批消息拼装提示词，取消已置位时返回 None。"""
         if cancel is not None and cancel.is_set():
             return None
         try:
-            ctx = self.context_builder.build(joined_query, mark_accessed=mark_accessed)
+            ctx = self.context_builder.build(
+                joined_query, mark_accessed=mark_accessed, last_msg_id=last_msg_id,
+            )
         except (ContextBuildError, RetrievalError, StoreError) as exc:
             raise CoreError(str(exc)) from exc
         if cancel is not None and cancel.is_set():
@@ -107,6 +110,7 @@ class CompanionCore:
 
     def commit(self, ctx: BuiltContext | None, reply: str) -> None:
         """写入原始助手回复并同步补记延后的访问统计，不检查取消。"""
+        self._last_prompt = ctx
         self.raw_log.append("assistant", reply)
         if ctx is not None and ctx.recalled_ids:
             try:

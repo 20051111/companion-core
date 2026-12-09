@@ -262,3 +262,111 @@ def test_history_has_no_media_refs_key(builder_args):
     ctx = ContextBuilder(**builder_args).build(QUERY)
     assert len(ctx.history) == 2
     assert all(set(item) == {"role", "text"} for item in ctx.history)
+
+
+SEEDED_ROLES = ("user", "assistant", "user", "assistant", "user")
+
+
+def _seed_alternating(raw_log, count=5):
+    return [raw_log.append(role, f"t{i}") for i, role in enumerate(SEEDED_ROLES[:count], start=1)]
+
+
+def _history_pairs(ctx):
+    return [(item["role"], item["text"]) for item in ctx.history]
+
+
+def _truncated_builder(builder_args, tmp_path, k):
+    """A second builder over a log that physically holds only rows with msg_id <= k."""
+    directory = tmp_path / f"truncated-{k}"
+    directory.mkdir()
+    truncated_log = RawLog(directory / "raw_logs.jsonl", clock=lambda: NOW)
+    for i, role in enumerate(SEEDED_ROLES, start=1):
+        if i <= k:
+            truncated_log.append(role, f"t{i}")
+    return ContextBuilder(**(builder_args | {"raw_log": truncated_log}))
+
+
+def test_build_last_msg_id_default_is_equivalent_to_omitted(builder_args):
+    raw_log = builder_args["raw_log"]
+    _seed_alternating(raw_log)
+    builder = ContextBuilder(**builder_args)
+    before = raw_log.path.read_bytes()
+
+    explicit = builder.build(QUERY, last_msg_id=None)
+    omitted = builder.build(QUERY)
+
+    assert explicit == omitted
+    assert explicit.window_msg_ids == omitted.window_msg_ids == (1, 2, 3, 4, 5)
+    assert explicit.system_instruction is omitted.system_instruction is builder.system_instruction
+    assert raw_log.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("k", [0, 1, 2, 3, 4, 5, 9])
+def test_build_last_msg_id_equals_physically_truncated_log(builder_args, tmp_path, k):
+    _seed_alternating(builder_args["raw_log"])
+    full_builder = ContextBuilder(**builder_args)
+    truncated_builder = _truncated_builder(builder_args, tmp_path, k)
+
+    filtered = full_builder.build(QUERY, last_msg_id=k)
+    physical = truncated_builder.build(QUERY)
+
+    assert filtered == physical
+    assert filtered.system_instruction is full_builder.system_instruction
+    assert physical.system_instruction is truncated_builder.system_instruction
+    assert all(msg_id <= k for msg_id in filtered.window_msg_ids)
+
+
+def test_build_last_msg_id_shapes_on_user_and_assistant_rows(builder_args):
+    raw_log = builder_args["raw_log"]
+    messages = _seed_alternating(raw_log)
+    builder = ContextBuilder(**builder_args)
+
+    at_user = builder.build(QUERY, last_msg_id=3)
+    assert at_user.window_msg_ids == (1, 2, 3)
+    assert _history_pairs(at_user) == [("user", "t1"), ("assistant", "t2")]
+    assert at_user.user_text.rsplit("\n", 1)[-1] == xml_escape("t3")
+    assert messages[2].text == "t3"
+
+    at_assistant = builder.build(QUERY, last_msg_id=4)
+    assert at_assistant.window_msg_ids == (1, 2, 3, 4)
+    assert _history_pairs(at_assistant) == [("user", "t1"), ("assistant", "t2"), ("user", "t3"), ("assistant", "t4")]
+    assert at_assistant.user_text.rsplit("\n", 1)[-1] == xml_escape(QUERY)
+
+    empty = builder.build(QUERY, last_msg_id=0)
+    assert empty.window_msg_ids == () and empty.history == []
+    assert empty.user_text.rsplit("\n", 1)[-1] == xml_escape(QUERY)
+
+    unfiltered = builder.build(QUERY)
+    assert builder.build(QUERY, last_msg_id=5) == unfiltered
+    assert builder.build(QUERY, last_msg_id=9) == unfiltered
+
+
+def test_build_last_msg_id_window_is_prefix_of_unfiltered_window(builder_args):
+    raw_log = builder_args["raw_log"]
+    _seed_alternating(raw_log)
+    builder = ContextBuilder(**builder_args)
+    unfiltered = builder.build(QUERY)
+    max_id = raw_log.read_all()[-1].msg_id
+
+    previous = ()
+    for k in range(0, max_id + 1):
+        ctx = builder.build(QUERY, last_msg_id=k)
+        assert unfiltered.window_msg_ids[:len(ctx.window_msg_ids)] == ctx.window_msg_ids
+        assert len(ctx.window_msg_ids) >= len(previous)
+        previous = ctx.window_msg_ids
+    assert builder.build(QUERY, last_msg_id=max_id + 1) == unfiltered
+    assert builder.build(QUERY, last_msg_id=max_id * 10) == unfiltered
+
+
+def test_build_last_msg_id_does_not_leak_into_search_kwargs(builder_args):
+    calls = []
+
+    def search(text, **kwargs):
+        calls.append((text, kwargs))
+        return []
+
+    builder = ContextBuilder(**(builder_args | {"retriever": SimpleNamespace(search=search)}))
+    for k in (None, 0, 2, 99):
+        builder.build("x", last_msg_id=k)
+        builder.build("x", mark_accessed=False, last_msg_id=k)
+    assert calls == [("x", {"mark_accessed": True}), ("x", {"mark_accessed": False})] * 4

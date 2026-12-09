@@ -900,3 +900,64 @@ def test_purify_instruction_v5_fingerprint_changed():
     assert hashlib.sha256(PURIFY_INSTRUCTION.encode("utf-8")).hexdigest()[:12] != "33f2b3fb4b48"
     assert "双方约定要写成「双方约定……」，不要弱化成「用户希望……」。" in PURIFY_INSTRUCTION
     assert "严禁记录 [assistant] 的任何表述、承诺、反应或后续行为" in PURIFY_INSTRUCTION
+
+
+def test_purify_rejects_lone_surrogate_fact(tmp_path, example_yaml_path):
+    response = json.dumps([{"fact": "emoji \ud83d", "category": "fact", "importance": 3}], ensure_ascii=False)
+    assert any(0xD800 <= ord(char) <= 0xDFFF for char in response)  # ensure_ascii=False keeps it raw.
+    cfg, _, _, _, _, client, pager = _pager(tmp_path, example_yaml_path, responses=[response] * 2)
+    chunk = [RawMessage(1, 1765121400, "user", "hi", ())]
+    assert pager._purify(chunk) is None
+    assert client.calls == 1 + cfg.pager.purify_max_retries
+    assert pager._last_purify_error.startswith("ValueError: fact contains lone surrogate")
+
+    # Control: a well-formed surrogate pair (real emoji) is not touched by the guard.
+    emoji = "emoji \U0001F600"
+    valid = json.dumps([{"fact": emoji, "category": "fact", "importance": 3}], ensure_ascii=False)
+    _, _, _, _, _, client, pager = _pager(tmp_path / "emoji", example_yaml_path, responses=[valid])
+    normalized, raw = pager._purify(chunk)
+    assert normalized == [{"fact": emoji, "category": "fact", "importance": 3}]
+    assert raw == valid and client.calls == 1
+    store = pager._store
+    store.close()
+
+
+def test_evict_lone_surrogate_response_falls_back_to_purify_failed(tmp_path, example_yaml_path):
+    response = json.dumps([{"fact": "emoji \ud83d", "category": "fact", "importance": 3}], ensure_ascii=False)
+    cfg, now, raw, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=[response] * 2)
+    with store:
+        _append_turns(raw, now, 2)
+        before_raw = raw.path.read_bytes()
+        result = pager.evict(force=True)
+        assert result.skipped and result.reason == "purify_failed"
+        assert result.backup_path and Path(result.backup_path).is_file()
+        assert client.calls == 1 + cfg.pager.purify_max_retries
+        assert store.count() == 0 and store.get_active_cursor() == 0
+        assert raw.path.read_bytes() == before_raw
+        archive = _read_archive(result.backup_path)
+        assert archive["facts"] == []
+        assert archive["purify_error"].startswith("ValueError: fact contains lone surrogate")
+        assert archive["purify_raw"] == response  # Round-trips the lone surrogate verbatim.
+        assert archive["messages"] == _raw_payloads(raw)[:result.cut.cut_index]
+        assert list((tmp_path / "archive").glob("*.tmp")) == []
+
+
+def test_atomic_write_json_is_byte_identical_for_clean_text(tmp_path):
+    samples = [
+        " \n" + json.dumps([{"fact": "[2020-01-01] 火星项目", "category": "fact", "importance": 4}],
+                           indent=2, ensure_ascii=False) + "\r\n ",
+        "emoji \U0001F600 pair",
+        "",
+        "plain\r\n",
+        '[{"fact":"中文","category":"fact","importance":3}]',
+    ]
+    for index, sample in enumerate(samples):
+        actual = tmp_path / f"actual-{index}.json"
+        expected = tmp_path / f"expected-{index}.json"
+        assert MemoryPager._atomic_write_json(actual, {"purify_raw": sample}, replace_existing=False)
+        with expected.open("x", encoding="utf-8", newline="\n") as handle:  # strict UTF-8 text stream
+            json.dump({"purify_raw": sample}, handle, ensure_ascii=False, separators=(",", ":"))
+            handle.write("\n")
+        assert actual.read_bytes() == expected.read_bytes(), index
+        assert json.loads(actual.read_text(encoding="utf-8"))["purify_raw"] == sample
+        assert list(tmp_path.glob("*.tmp")) == []

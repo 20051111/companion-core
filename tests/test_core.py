@@ -6,6 +6,7 @@ import inspect
 import io
 import json
 import logging
+import random
 import re
 import threading
 import time
@@ -20,6 +21,7 @@ from app import cli_chat
 from app.config import load_config
 from app.context_builder import ContextBuilder
 from app.core import CompanionCore, CoreError, configure, handle_turn, split_bubbles
+
 from app.embedder import FakeEmbedder
 from app.llm import FakeClient, GeminiClient, LLMError, OpenAICompatClient
 from app.memory_pager import MemoryPager, estimate_tokens
@@ -172,6 +174,67 @@ def test_commit_writes_assistant_log_and_defers_mark_accessed(make_core):
     assert core.store.get(memory_id).access_count == 1
 
 
+def test_commit_updates_last_prompt_like_handle_turn(make_core):
+    direct = make_core("direct")
+    phased = make_core("phased")
+    query = "offline query & context"
+    for core in (direct, phased):
+        core.raw_log.append("user", "earlier question")
+        core.raw_log.append("assistant", "earlier answer")
+    assert direct.handle_turn(query) == ["ok", "fine"]
+    phased.ingest_user(query)
+    ctx = phased.prepare(query)
+    assert ctx is not None
+    phased.commit(ctx, phased.generate(ctx))
+
+    preview = phased.prompt_preview()
+    assert preview == direct.prompt_preview()
+    for core in (direct, phased):
+        system_instruction, history, user_text = core.client.call_log[-1]
+        assert core.prompt_preview() == {
+            "system_instruction": system_instruction,
+            "history": list(history),
+            "user_text": user_text,
+            "tags": ["soul", "user_profile", "recalled_memories", "turn_context"],
+        }
+    assert preview["user_text"].endswith("offline query &amp; context")
+    before = _read_jsonl(phased.raw_log)
+    phased.prompt_preview()
+    assert _read_jsonl(phased.raw_log) == before  # Preview is read-only.
+
+
+def test_commit_with_none_ctx_clears_last_prompt(make_core):
+    core = make_core()
+    core.handle_turn("a")
+    assert core.prompt_preview()["user_text"].endswith("a")
+    log_before = _read_jsonl(core.raw_log)
+
+    core.commit(None, "x")
+    preview = core.prompt_preview()
+    # Empty input: the assembled text ends right after the turn_context block, i.e. its last line is "".
+    assert preview["user_text"].endswith("</turn_context>\n")
+    assert preview["user_text"].split("\n")[-1] == ""
+    system_instruction, _, _ = core.client.call_log[-1]
+    assert preview["system_instruction"] == system_instruction
+    expected_history = [{"role": m.role, "text": m.text} for m in core.raw_log.read_all()]
+    assert preview["history"] == expected_history
+    assert expected_history[-1] == {"role": "assistant", "text": "x"}
+    assert core.client.calls == 1  # The preview never calls the model.
+    assert _read_jsonl(core.raw_log) == log_before + [dict(log_before[-1], msg_id=3, role="assistant", text="x")]
+
+    core.ingest_user("b")
+    ctx = core.prepare("b")
+    assert ctx is not None
+    expected = {"system_instruction": ctx.system_instruction, "history": list(ctx.history),
+                "user_text": ctx.user_text,
+                "tags": ["soul", "user_profile", "recalled_memories", "turn_context"]}
+    core.commit(ctx, "b-reply")
+    assert core.prompt_preview() == expected
+    assert expected["user_text"].endswith("b")
+    assert expected["history"] == [{"role": m.role, "text": m.text} for m in core.raw_log.read_all()[:3]]
+    assert [m.text for m in core.raw_log.read_all()] == ["a", "ok|||fine", "x", "b", "b-reply"]
+
+
 def test_clock_default_is_wall_time(make_core):
     now = make_core()._now()
     assert isinstance(now, int)
@@ -190,9 +253,53 @@ def test_split_bubbles_rules():
         "a\n \n\t\n\nb": ["a", "b"],
         "a\n\n|||\n\nb": ["a", "b"],
         "a\nb\n\nc": ["a\nb", "c"],
+        "第一段\r\n\r\n第二段": ["第一段", "第二段"],
+        "a\r\nb\r\n\r\nc": ["a\r\nb", "c"],
+        "a\r\n\r\n\r\nb": ["a", "b"],
+        "a\r\n\nb": ["a", "b"],
+        "a\n\r\nb": ["a", "b"],
+        "a\r\nb": ["a\r\nb"],  # a single CRLF is not a split point
+        "a\rb": ["a\rb"],  # lone CR is out of scope
+        "a\rb\rc": ["a\rb\rc"],
     }
     for text, expected in cases.items():
         assert split_bubbles(text) == expected
+
+
+def _lf_only_reference(text: str) -> list[str]:
+    """Executable definition of the pre-S5.21 implementation (LF only)."""
+    normalized = re.sub(r"\n{2,}", "|||", text)
+    return [bubble for part in re.split(r"\|{3,}", normalized) if (bubble := part.strip())]
+
+
+def test_split_bubbles_lf_only_matches_reference():
+    # Zero-regression half of the invariant; holds for the current (unchanged) implementation.
+    rng = random.Random(20261209)
+    for _ in range(2000):
+        text = "".join(rng.choice("ab\n| ") for _ in range(rng.randint(0, 24)))
+        assert "\r" not in text
+        assert split_bubbles(text) == _lf_only_reference(text), text
+
+
+def test_split_bubbles_crlf_invariant():
+    # One CRLF counts as one newline unit: two adjacent units separate bubbles and nothing else
+    # is rewritten. The reference is the pre-S5.21 LF-only rule applied after CRLF -> LF, not the
+    # new rule (a lone \r between two units would otherwise count differently after normalising).
+    rng = random.Random(20261209)
+    tokens = ("\r\n", "\n", "\r", "a", "b", "|||", " ")
+    for _ in range(2000):
+        text = "".join(rng.choice(tokens) for _ in range(rng.randint(0, 24)))
+        normalized = text.replace("\r\n", "\n")
+        assert [b.replace("\r\n", "\n") for b in split_bubbles(text)] == _lf_only_reference(normalized), text
+
+
+def test_split_bubbles_crlf_end_to_end(make_core):
+    original = "第一段\r\n\r\n第二段"
+    core = make_core(replies=(original,))
+    assert core.handle_turn("hi") == ["第一段", "第二段"]
+    [user, assistant] = _read_jsonl(core.raw_log)
+    assert assistant["text"] == original  # D12: the raw log keeps the model's bytes verbatim.
+    assert cli_chat.format_replay(core.raw_log.read_all(), "TA", "你") == ["你：hi", "TA：第一段", "TA：第二段"]
 
 
 def test_log_double_write_and_d12_raw_reply(make_core):
@@ -1063,3 +1170,45 @@ def test_build_core_wires_real_clients(tmp_path, example_yaml_path, monkeypatch,
         assert core.client.model == "test-main"
         assert core.purify_client.model == "test-purify"
         assert core.raw_log.read_all() == []
+
+
+def test_prepare_last_msg_id_matches_log_truncated_at_that_id(make_core):
+    filtered = make_core("filtered")
+    for index, role in enumerate(("user", "assistant", "user", "assistant", "user"), start=1):
+        filtered.raw_log.append(role, f"message {index}")
+    unfiltered = filtered.prepare("q")
+    assert unfiltered is not None and unfiltered.window_msg_ids == (1, 2, 3, 4, 5)
+
+    for last_msg_id, roles in ((0, ()), (3, ("user", "assistant", "user")), (4, ("user", "assistant", "user", "assistant"))):
+        physical = make_core(f"physical-{last_msg_id}")
+        for index, role in enumerate(roles, start=1):
+            physical.raw_log.append(role, f"message {index}")
+        expected = physical.prepare("q")
+        assert expected is not None
+        assert filtered.prepare("q", last_msg_id=last_msg_id) == expected
+        assert expected.window_msg_ids == tuple(range(1, len(roles) + 1))
+
+    assert filtered.prepare("q", last_msg_id=None) == unfiltered
+    assert filtered.prepare("q", last_msg_id=99) == unfiltered
+    assert filtered.client.calls == physical.client.calls == 0
+
+
+def test_prepare_last_msg_id_keeps_cancel_check_first(make_core):
+    core = make_core()
+    core.raw_log.append("user", "m1")
+    cancel = threading.Event()
+    cancel.set()
+    assert core.prepare("q", cancel=cancel, last_msg_id=1) is None
+    assert core.prepare("q", cancel=cancel, last_msg_id=None) is None
+    assert core.client.calls == 0
+    assert [(m.role, m.text) for m in core.raw_log.read_all()] == [("user", "m1")]
+
+
+def test_prepare_last_msg_id_is_keyword_only():
+    signature = inspect.signature(CompanionCore.prepare)
+    assert "last_msg_id: int | None = None" in str(signature)
+    parameter = signature.parameters["last_msg_id"]
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameter.default is None
+    assert list(signature.parameters) == ["self", "joined_query", "mark_accessed", "cancel", "last_msg_id"]
+    assert str(inspect.signature(handle_turn)) == "(text: str, media: list | None = None) -> list[str]"
