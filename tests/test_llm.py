@@ -311,6 +311,10 @@ def _fake_agy_cli(tmp_path, *, stdout, stderr="", exit_code=0):
     script.write_text(
         'import json, os, sys\n'
         'from pathlib import Path\n'
+        # Replicate the real agy check: in stream-json input mode a command-line prompt is rejected.
+        'if "--print" in sys.argv or "-p" in sys.argv or "--prompt" in sys.argv:\n'
+        '    sys.stderr.buffer.write("Error: --input-format stream-json reads prompts from stdin, so a prompt given on the command line would be ignored\\n".encode("utf-8"))\n'
+        '    sys.exit(2)\n'
         'probe = {"cwd": os.getcwd(), "argv": sys.argv, "stdin": sys.stdin.buffer.read().decode("utf-8")}\n'
         'for name in ("USERPROFILE", "HOME", "AGY_CLI_DISABLE_AUTO_UPDATE", "AGY_TEST_INHERITED"):\n'
         '    probe[name] = os.environ.get(name)\n'
@@ -489,7 +493,8 @@ def test_agy_child_receives_isolated_environment_and_argv(tmp_path, monkeypatch)
     assert value("--effort") == args["effort"]
     assert "--disable-slash-commands" in argv
     assert Path(value("--log-file")) == Path(workdir) / "agy.log"
-    assert value("--print").strip() and not value("--print").startswith("--")
+    assert "--print" not in argv and "-p" not in argv and "--prompt" not in argv  # prompt goes via stdin only
+    assert json.loads(probe["stdin"])["event"] == "user"
 
 
 def test_agy_settings_deny_all_seven_tool_actions(tmp_path):
