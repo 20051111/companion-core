@@ -55,3 +55,6 @@ mods/
 # --- 快照推送凭据（PLAN §9.4：敏感文件，严禁入库） ---
 data/snapshot_token.txt
 data/snapshot.json
+
+# --- 服务器本地覆盖（PLAN §9 / deploy/README §5：HF 镜像、native 桥接等，升级不覆盖） ---
+deploy/local.bat

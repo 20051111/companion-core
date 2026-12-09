@@ -2,6 +2,10 @@
 REM Companion-Core QQ 机器人一键启动：LLBot 协议端（CLI 无 GUI，自动登录）+ QQ 网关
 REM 双击运行；关闭本窗口即停止。
 cd /d "%~dp0"
+REM ----- 服务器本地覆盖（不入库，升级不丢）-----
+REM HF 镜像、native QQ 桥接、taskkill 残留、额外环境变量等一律放 deploy\local.bat，见 deploy\README.md §5
+if exist "deploy\local.bat" call "deploy\local.bat"
+REM ----------------------------------------------------
 if not exist "llbot\bin\llbot\node.exe" (
     echo [错误] 找不到 llbot\bin\llbot\node.exe，请先解压 LuckyLillia-Desktop 并启动一次
     pause
@@ -34,4 +38,5 @@ echo [2/2] 启动 QQ 网关...
 ".venv\Scripts\python.exe" app\qq_bot.py
 echo.
 echo [网关已退出] 请关闭最小化的 LLBot 窗口以完全停止。
+echo （网关日志：config.yaml 的 logging.file 非空时落盘，建议 data\qq_bot.out.log）
 pause
