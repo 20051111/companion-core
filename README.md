@@ -1,6 +1,6 @@
 # Companion-Core
 
-单机运行、数据 100% 本地的长期 AI 伴侣后端。用「虚拟内存换页 + 本地向量库 + 动态系统档案」解决长期对话的三大痛点：**上下文腐烂、人设漂移、延迟与成本失控**。
+> **当前版本 v0.1.6**（2026-12-09）。单机运行、数据 100% 本地的长期 AI 伴侣后端。用「虚拟内存换页 + 本地向量库 + 动态系统档案」解决长期对话的三大痛点：**上下文腐烂、人设漂移、延迟与成本失控**。
 
 零重型框架，纯 Python，SQLite + JSONL，任何 OpenAI 兼容 API 都能接。
 
@@ -11,13 +11,14 @@
 - **像真人聊天**：模型一次回复用 `|||` 拆成多条气泡，按字数延迟发送；你连发几句她会合并成一轮再回
 - **QQ 接入**：OneBot v11 正向 WebSocket（LLBot / NapCat 等协议端），私聊为主，管理员可用斜杠命令
 - **终端也能用**：同一个核心，`启动聊天.bat` 开终端聊，`启动QQ机器人.bat` 走 QQ，共用一份记忆
+- **记忆快照**：对话里敲 `/snapshot`，把人设、原始对话、向量库一致性导出推送到 GitHub 私有仓库（`/snapshot dry` 只导出不推）；内核白名单采集 + 密钥扫描 + 滚动保留，API Key 永不上传
 
 ## 快速开始
 
 ### 1. 安装
 
 ```bash
-git clone <本仓库>
+git clone https://github.com/20051111/companion-core
 cd companion-core
 uv venv .venv --python 3.12          # 或 python -m venv .venv
 uv pip install -r requirements.txt --python .venv/Scripts/python.exe

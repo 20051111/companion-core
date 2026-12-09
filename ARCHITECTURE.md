@@ -57,6 +57,8 @@ companion-core/
     ├── session.py              # [v0.1/S5.18] TurnCoordinator 动态防抖/抢占协调层（v0.3/S9 挂睡眠状态机与 pending_inbox）
     ├── cli_chat.py             # [v0.1] 终端交互外壳 + 本地调试斜杠命令
     ├── qq_bot.py               # [v0.1.5] QQ 网关入口：load_config → build_core → QQGateway.run()（复用 cli_chat 装配）
+    ├── commands.py             # [v0.1.6/S5.28] 指令注册表 CommandSpec / CommandRegistry（前端无关；CLI 与 QQ 共用；QQ 侧从此冻结，新指令只注册不改网关）
+    ├── snapshot.py             # [v0.1.6/S5.28] 快照器：内核白名单只读采集 + sqlite3 backup 一致性导出 + manifest + 密钥扫描 + GIT_ASKPASS 推送私有仓库 + 文本/db 分级滚动 + config/·modsdata/ 整目录同步
     ├── async_worker.py         # [v0.2] 异步代谢、红线拦截与 Git 自动提交
     ├── session_digest.py       # [v0.2/S7] 日结会话摘要与情绪残余（Mood Momentum）结算
     ├── heartbeat.py            # [v0.4/S10] 独立主动唤醒守护进程（APScheduler / Cron）
@@ -203,6 +205,8 @@ CREATE TABLE memories (
 
 ## 8. 分阶段工程路线图（v0.1 → v0.5）
 
+> **当前：v0.1.6（2026-12-09）。** v0.1 / v0.1.5 / v0.1.6 全部里程碑已勾选；v0.2 待排期。
+
 ### v0.1：伪无限上下文底座 + CLI 稳定化（S0–S5.21 → S6）
 - **已完成（S0–S5.20）：** `handle_turn` + `35k/15k` 换页 + GLM-5.4 提纯 + 三层漏斗检索 + XML 缓存锁死拼装 + 动态防抖/抢占协调层（`TurnCoordinator`）+ 终端原子输出与本地斜杠命令（`/stats`、`/evict`、`/search`、`/prompt`、`/history`）。
 - **收尾补丁（S5.21）：** 输出拆条兜底（`\n{2,}` → `|||` + `.strip()` + 去空），在 **S6 端到端实测**前落地。
@@ -212,6 +216,14 @@ CREATE TABLE memories (
 - **S5.25（QQ 网关薄适配器）：** 新建 `app/adapters/qq_gateway.py` + 入口 `app/qq_bot.py`，经 `TurnCoordinator` 投递（见 §1 前端接入约定）。QQ 侧只放行 **管理员账号** 的 **只读斜杠命令**（`/stats` `/search` `/history` `/prompt`），`/evict` `/reset` `/exit` 等有副作用的命令 **QQ 侧禁用**（防止群里一条消息就归档记忆）。**协议选型已定（2026-12-08）**：OneBot v11 正向 WebSocket，协议端 **LLBot（LuckyLillia）** 的 `plugin-onebot11`（NapCat 主仓库 2026-11-12 已停更删源；官方 Bot API 个人开发者不能主动私聊）；唯一依赖 `websockets>=13,<18`（已是 `google-genai` 传递依赖）。
 - **本机联调先于部署（用户拍板）：** S5.25 = 代码 + 单测 + **本机** LLBot 全链路跑通（小号登录协议端、大号当管理员）；Windows 服务器部署拆为 **S5.26**。
 - **部署约定（Windows 服务器，S5.26）：** 记忆数据 `memory/` 在服务器上为生产数据，部署时即建 **独立 Git 仓库** + 计划任务自动 commit（从 v0.2 提前，不等 `async_worker.py`）；`config.yaml` 手动放置、不入库；`window.hard_limit / evict_target` 部署前改回生产值 `35000 / 15000`；服务化用 NSSM / 计划任务包裹 `qq_bot.py`（Linux 才用 systemd）。
+- **S5.25b / S5.25c（补丁）：** QQ 侧开放全部管理员命令（`/evict` 透传 `force=True`、`/exit` 优雅停机，与终端对等）；`find_repo_root` 去掉对 `PLAN.md` 的依赖（公开仓库场景）。
+- **S5.26 已验收（2026-12-09）：** 服务器稳定运行，`/stats` → `window_tokens 10528 / active_cursor_id 156 / memory_count 22`。
+
+### v0.1.6：收尾加固与记忆快照（S5.27 / S5.28，2026-12-09）
+- **定位：** v0.1 的最后一次收尾。两条补丁 + 一项新能力，之后进入 v0.2 记忆管线升级。
+- **S5.27（提纯契约加固）：** `fast_worker_a` 经同原料 A/B 实测定为 `coreloop/glm-5.4`（覆盖度与稳定性均优于 relay `gpt-6.2-sol`，后者稳定丢失专业背景 / 长期计划 / 双方约定）；针对其「把 assistant 言行当用户事实入库」的硬伤，`PURIFY_INSTRUCTION` 升 v5（禁记 assistant 言行 + 「双方约定」不得弱化为「用户希望」）并加确定性正则 R1a/R1b 校验（助手词必须在句首或分句开头，以区分主宾语；主语是用户的「向 AI 承诺」「希望助手提醒」等放行），命中即走既有 `purify_failed` 路径（不入库、游标不推进）。
+- **S5.28（`/snapshot` 快照推送）：** `app/commands.py` 指令注册表 + `app/snapshot.py` 快照器 + CLI/QQ 双入口。管理员在对话里敲 `/snapshot` 即把 `persona/`（SOUL/USER）、`logs/raw_logs.jsonl`、`archive/*.json`、`db/episodic.sqlite`（**`sqlite3` backup 一致性导出**，线上 WAL 模式禁止直接拷贝）、`media-manifest.json`（不含原件）与 `config/`·`modsdata/` 整目录推送到 GitHub **私有**仓库；`/snapshot dry` 只导出不推。**三道安全网**：密钥扫描命中即整次中止（真密钥前缀 + 「密钥字段名 = 24+ 位值」；裸 UUID/sha256 不拦）、扩展名白名单、单文件 20 MB 上限。凭据走 `GIT_ASKPASS`（token 经环境变量进 askpass 脚本，**永不进命令行 / 日志 / manifest**），`credential.helper=` 置空不回退凭据管理器。零 `config.yaml` 新字段（配置走 `data/snapshot.json`，token 走 `data/snapshot_token.txt`，均 gitignored）。**QQ 网关从此冻结**：`_handle_command` 仅链尾查扩展表，新指令只注册不改网关。
+- **服务器同步（待用户）：** `git pull` + 重启 → 放 `data/snapshot.json` 与 `data/snapshot_token.txt` → QQ 发 `/snapshot dry` → `/snapshot`。
 
 ### v0.2：记忆管线升级与异步代谢闭环（S7a / S8）
 - **S7a（KV Cache 保序 + 近况摘要）：** 巩固静态前缀顺序；`SOUL.md`/`USER.md` 不再 `xml_escape`（动态内容仍转义）；动态区落地 `<recent_sessions>`（退出时触发，不依赖状态机）。
