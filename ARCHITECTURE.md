@@ -53,6 +53,7 @@ companion-core/
     ├── retrieval.py            # [v0.1] 三层漏斗记忆检索（v0.2/S8 适配双通道与 glossary 豁免衰减）
     ├── context_builder.py      # [v0.1] XML 语义边界与 Prompt Cache 锁死拼装器（v0.2/S7a 加 <recent_sessions>；v0.3/S7b 加 <mood_momentum>）
     ├── memory_pager.py         # [v0.1] 35k/15k 换页与提纯入库（v0.2/S7-S8 演进为睡眠日结 + 双通道原子化）
+    ├── prompts.py              # [v0.2/B1] 提纯指令常量 `PURIFY_INSTRUCTION` 唯一归属（原在 cli_chat.py；v5 sha256 前 12 位 `13649610bc7a` 字节级不变；v0.2/B3 升 v6 双通道原子化）
     ├── core.py                 # [v0.1] 协议无关核心入口：handle_turn(text, media) -> list[str] + 拆条清洗（S5.21）
     ├── session.py              # [v0.1/S5.18] TurnCoordinator 动态防抖/抢占协调层（v0.3/S9 挂睡眠状态机与 pending_inbox）
     ├── cli_chat.py             # [v0.1] 终端交互外壳 + 本地调试斜杠命令
