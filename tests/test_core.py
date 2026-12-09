@@ -44,6 +44,25 @@ def _read_jsonl(raw_log):
     return [json.loads(line) for line in raw_log.path.read_text(encoding="utf-8").splitlines()]
 
 
+_HISTORY_STAMP_RE = re.compile(r"^\[\d{2}-\d{2} \d{2}:\d{2}(?: · 距上一条 [^\]]*)?\] ")
+
+
+def _strip_history_stamp(text: str, role: str = "user") -> str:
+    """Remove the B1.5 time anchor from a *user* history row only.
+
+    Assistant rows are never stamped (spec red line), so they pass through byte-for-byte:
+    stripping them too would mask a violation instead of catching it.
+    """
+    if role != "user":
+        return text
+    return _HISTORY_STAMP_RE.sub("", text, count=1)
+
+
+def _strip_history_item(item: dict) -> dict:
+    """``{"role","text"}`` history row with the user time anchor removed; assistant rows unchanged."""
+    return {**item, "text": _strip_history_stamp(item["text"], item["role"])}
+
+
 @pytest.fixture
 def make_core(tmp_path, example_yaml_path):
     with ExitStack() as stack:
@@ -217,8 +236,9 @@ def test_commit_with_none_ctx_clears_last_prompt(make_core):
     system_instruction, _, _ = core.client.call_log[-1]
     assert preview["system_instruction"] == system_instruction
     expected_history = [{"role": m.role, "text": m.text} for m in core.raw_log.read_all()]
-    assert preview["history"] == expected_history
-    assert expected_history[-1] == {"role": "assistant", "text": "x"}
+    stripped_history = [_strip_history_item(item) for item in preview["history"]]
+    assert stripped_history == expected_history
+    assert stripped_history[-1] == {"role": "assistant", "text": "x"}
     assert core.client.calls == 1  # The preview never calls the model.
     assert _read_jsonl(core.raw_log) == log_before + [dict(log_before[-1], msg_id=3, role="assistant", text="x")]
 
@@ -231,7 +251,9 @@ def test_commit_with_none_ctx_clears_last_prompt(make_core):
     core.commit(ctx, "b-reply")
     assert core.prompt_preview() == expected
     assert expected["user_text"].endswith("b")
-    assert expected["history"] == [{"role": m.role, "text": m.text} for m in core.raw_log.read_all()[:3]]
+    assert [_strip_history_item(item) for item in expected["history"]] == [
+        {"role": m.role, "text": m.text} for m in core.raw_log.read_all()[:3]
+    ]
     assert [m.text for m in core.raw_log.read_all()] == ["a", "ok|||fine", "x", "b", "b-reply"]
 
 
