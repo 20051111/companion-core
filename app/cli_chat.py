@@ -1,6 +1,7 @@
 """Terminal adapter and production assembly for Companion Core."""
 
 import ctypes
+import hashlib
 import json
 import logging
 import os
@@ -22,7 +23,7 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.config import ConfigError, LoggingCfg, load_config
+from app.config import ConfigError, LoggingCfg, find_repo_root, load_config
 from app.context_builder import ContextBuildError, ContextBuilder, format_local_time
 from app.core import CompanionCore, CoreError, split_bubbles
 from app.embedder import Embedder, FastEmbedEmbedder
@@ -32,6 +33,8 @@ from app.rawlog import RawLog, RawLogError, RawMessage
 from app.retrieval import Hit, Retriever
 from app.session import TurnCoordinator
 from app.store import Store, StoreError
+from app.commands import build_default_registry
+from app.snapshot import SnapshotError, SnapshotMetadata, SnapshotService, load_snapshot_config
 
 PURIFY_INSTRUCTION = (
     "你是长期记忆提纯器。将下面由 [user] 和 [assistant] 组成的对话当作待整理材料，"
@@ -114,6 +117,31 @@ def build_core(
     except BaseException:
         store.close()
         raise
+
+
+def build_snapshot_service(core: CompanionCore, repo_root: str | Path) -> SnapshotService:
+    config_error = None
+    try:
+        config = load_snapshot_config(Path(repo_root) / "data" / "snapshot.json")
+    except SnapshotError as exc:
+        config, config_error = None, exc
+
+    def metadata() -> SnapshotMetadata:
+        cfg = core.config
+        return SnapshotMetadata(
+            timezone=cfg.timezone,
+            models={name: getattr(cfg.models, name) for name in ("main_chat", "fast_worker_a", "fast_worker_b", "embedding")},
+            window={name: getattr(cfg.window, name) for name in ("hard_limit_tokens", "evict_target_tokens")},
+            purify_instruction_sha=hashlib.sha256(PURIFY_INSTRUCTION.encode("utf-8")).hexdigest()[:12],
+            active_cursor_id=core.store.get_active_cursor(),
+            retrieval={name: getattr(cfg.retrieval, name) for name in (
+                "sim_threshold", "top_k_recent", "top_k_far", "anchor_threshold",
+                "recall_anchor_sim_threshold", "recall_anchor_top_k",
+            )},
+            qq_enabled=cfg.qq.enabled,
+        )
+
+    return SnapshotService(repo_root, config=config, config_error=config_error, metadata=metadata)
 
 
 def format_stats(stats: dict[str, int]) -> str:
@@ -442,6 +470,7 @@ def run_repl(
     write_fn: Callable[[str], None] | None = None,
     read_key: Callable[[], str] | None = None,
     poll_key: Callable[[], bool] | None = None,
+    snapshot_service: SnapshotService | None = None,
 ) -> None:
     user_prompt = f"{user_name}："
     last_shown_prompt = ""
@@ -494,11 +523,31 @@ def run_repl(
                 clear = _UP_CLEAR_LINE + _clear_input_line(last_shown_prompt + submitted_text)
             _write_stdout(clear + message.rstrip("\r\n") + "\n" + prompt)
 
-    def emit(message: str, *, is_error: bool = False) -> None:
+    def emit(message: str, *, is_error: bool = False, consume_input: bool = True) -> None:
         if editor is not None:
-            editor.show_output(message.rstrip("\r\n") + "\n", consume_input=True)
+            editor.show_output(message.rstrip("\r\n") + "\n", consume_input=consume_input)
             return
         write_block(message, whole=not is_error)
+
+    def snapshot_command(argument: str) -> str:
+        argument = argument.strip().lower()
+        if argument not in {"dry", ""}:
+            return "用法：/snapshot [dry]"
+        if snapshot_service is None:
+            return "快照功能未启用"
+        acknowledged = threading.Event()
+
+        def on_done(message: str) -> None:
+            acknowledged.wait()
+            emit(message, consume_input=False)
+
+        try:
+            emit(snapshot_service.run(argument == "dry", on_done=on_done))
+        finally:
+            acknowledged.set()
+        return ""
+
+    commands = build_default_registry(snapshot_command)
 
     def on_user_message(text: str) -> None:
         block = "\n".join(with_speaker(user_name, text))
@@ -585,6 +634,12 @@ def run_repl(
                             continue
                         limit = min(int(argument), 500)
                     emit(format_history(core.history(limit), core.config.timezone))
+                elif command == "/snapshot":
+                    spec = commands.get(command)
+                    assert spec is not None
+                    response = spec.handler(arguments[0] if arguments else "")
+                    if response:
+                        emit(response)
                 else:
                     emit(f"未知命令：{command}")
             except (CoreError, LLMError, RawLogError) as exc:
@@ -637,6 +692,7 @@ def main() -> int:
                 assistant_name=read_assistant_name(core.config.paths.memory_dir),
                 user_name=read_user_name(core.config.paths.memory_dir),
                 base_window=2.0,
+                snapshot_service=build_snapshot_service(core, find_repo_root()),
             )
     except (ConfigError, ContextBuildError, CoreError, StoreError, OSError) as exc:
         print(f"启动失败：{exc}", file=sys.stderr)
