@@ -51,3 +51,7 @@ AGENTS.md
 
 # --- mod 开发规范（2026-12-09 拍板：暂不入公开仓库，先沙箱测试再并入） ---
 mods/
+
+# --- 快照推送凭据（PLAN §9.4：敏感文件，严禁入库） ---
+data/snapshot_token.txt
+data/snapshot.json
