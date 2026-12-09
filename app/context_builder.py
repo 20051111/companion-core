@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -55,14 +56,59 @@ def format_local_time(ts: int, timezone_name: str) -> str:
 
 
 def build_system_instruction(soul_text: str, user_profile_text: str) -> str:
-    """Build the immutable prompt-cache head from the two profile documents."""
-    return (
-        f"<soul>\n{xml_escape(soul_text)}\n</soul>\n"
-        f"<user_profile>\n{xml_escape(user_profile_text)}\n</user_profile>"
-    )
+    """Build the immutable prompt-cache head from the two profile documents.
+
+    Both documents are trusted static files owned by the user, so they are spliced
+    verbatim: ``SOUL.md`` and ``USER.md`` may legitimately contain XML tags such as
+    ``<protocol>`` or ``<examples>``, which must reach the model unescaped.
+    """
+    if not isinstance(soul_text, str) or not isinstance(user_profile_text, str):
+        raise TypeError("profile texts must be strings")
+    return f"<soul>\n{soul_text}\n</soul>\n<user_profile>\n{user_profile_text}\n</user_profile>"
 
 
-from dataclasses import dataclass
+# Silence longer than this between a user message and its predecessor is spelled out in the
+# history (and between the previous message and *now* in <turn_context>), so the model can
+# tell a closed topic from one still in progress. Module constant on purpose: not a config field.
+_TIME_GAP_SECONDS = 20 * 60
+
+_PACE_REMINDER = (
+    "回复节奏：简短回应或收尾直接 1 条（不用 |||），日常 1~2 条为主，仅在需要展开或分步解释时才用 3 条。"
+)
+
+
+def format_gap(seconds: int) -> str:
+    """Deterministically describe a silence length as ``N 分钟`` / ``X 小时 Y 分钟``."""
+    minutes = seconds // 60
+    if minutes < 120:
+        return f"{minutes} 分钟"
+    hours, rest = divmod(minutes, 60)
+    return f"{hours} 小时 {rest} 分钟" if rest else f"{hours} 小时"
+
+
+def format_history_stamp(ts: int, timezone_name: str) -> str:
+    """Format a message timestamp as a compact ``MM-DD HH:MM`` local-time anchor."""
+    try:
+        local = datetime.fromtimestamp(ts, _get_zone(timezone_name))
+    except (OverflowError, OSError, ValueError) as exc:
+        raise ContextBuildError(f"invalid timestamp: {ts!r}") from exc
+    return f"{local:%m-%d %H:%M}"
+
+
+def _history_text(message: RawMessage, prev: RawMessage | None, timezone_name: str) -> str:
+    """Render one history row; only *user* rows get an immutable time anchor.
+
+    Assistant rows are returned byte-for-byte unchanged so the model never learns to open
+    its own replies with a timestamp (self-regressive imitation). The silence marker only
+    depends on the two stored timestamps, never on the current time, which keeps every
+    history row stable across turns and therefore KV-cache friendly.
+    """
+    if message.role != "user":
+        return message.text
+    stamp = format_history_stamp(message.ts, timezone_name)
+    if prev is not None and message.ts - prev.ts >= _TIME_GAP_SECONDS:
+        return f"[{stamp} · 距上一条 {format_gap(message.ts - prev.ts)}] {message.text}"
+    return f"[{stamp}] {message.text}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,14 +150,37 @@ class ContextBuilder:
         return self._system_instruction
 
     @staticmethod
-    def _history(window: list[RawMessage]) -> tuple[list[dict], str | None]:
+    def _previous_message(window: list[RawMessage]) -> RawMessage | None:
+        """The row right before this turn's input: ``window[-2]`` if the window ends on a
+        user row (that row *is* the input), otherwise ``window[-1]``. ``None`` when absent."""
+        if not window:
+            return None
+        index = -2 if window[-1].role == "user" else -1
+        return window[index] if len(window) >= -index else None
+
+    def _history(self, window: list[RawMessage]) -> tuple[list[dict], str | None]:
         if window and window[-1].role == "user":
             messages = window[:-1]
             final_user_text = window[-1].text
         else:
             messages = window
             final_user_text = None
-        return ([{"role": message.role, "text": message.text} for message in messages], final_user_text)
+        history = [
+            {
+                "role": message.role,
+                "text": _history_text(message, window[index - 1] if index else None, self._timezone_name),
+            }
+            for index, message in enumerate(messages)
+        ]
+        return (history, final_user_text)
+
+    def _turn_context(self, now: int, window: list[RawMessage]) -> str:
+        lines = [f"当前时间：{format_local_time(now, self._timezone_name)}"]
+        prev = self._previous_message(window)
+        if prev is not None and now - prev.ts >= _TIME_GAP_SECONDS:
+            lines.append(f"距上一条消息：{format_gap(now - prev.ts)}")
+        lines.append(_PACE_REMINDER)
+        return "<turn_context>\n" + "\n".join(lines) + "\n</turn_context>"
 
     def build(
         self, user_text: str, *, mark_accessed: bool = True, last_msg_id: int | None = None,
@@ -131,11 +200,7 @@ class ContextBuilder:
             ) + "</recalled_memories>"
         else:
             recalled = "<recalled_memories></recalled_memories>"
-        turn_context = (
-            "<turn_context>\n"
-            f"当前时间：{format_local_time(now, self._timezone_name)}\n"
-            "</turn_context>"
-        )
+        turn_context = self._turn_context(now, window)
 
         history, window_user_text = self._history(window)
         final_user_text = user_text if window_user_text is None else window_user_text

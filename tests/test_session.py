@@ -1,5 +1,6 @@
 """Offline acceptance tests for the turn coordinator."""
 
+import re
 import threading
 import time
 from concurrent.futures import Future
@@ -176,7 +177,7 @@ def test_preemption_cancels_in_flight_and_merges(session):
     assert core.client.calls == 2
     _, history, user_text = core.client.call_log[1]
     assert user_text.splitlines()[-1] == "m2"
-    assert {"role": "user", "text": "m1"} in history
+    assert {"role": "user", "text": "m1"} in [_strip_history_item(item) for item in history]
 
 
 def test_commit_point_is_not_cancelled(session):
@@ -427,6 +428,31 @@ def _call_history(call):
     return [(item["role"], item["text"]) for item in call[1]]
 
 
+_HISTORY_STAMP_RE = re.compile(r"^\[\d{2}-\d{2} \d{2}:\d{2}(?: · 距上一条 [^\]]*)?\] ")
+
+
+def _strip_history_stamp(text: str, role: str = "user") -> str:
+    """Remove the B1.5 time anchor from a *user* history row only.
+
+    Assistant rows are never stamped (spec red line), so they pass through byte-for-byte:
+    stripping them too would mask a violation instead of catching it.
+    """
+    if role != "user":
+        return text
+    return _HISTORY_STAMP_RE.sub("", text, count=1)
+
+
+def _strip_history_item(item: dict) -> dict:
+    """``{"role","text"}`` history row with the user time anchor removed; assistant rows unchanged."""
+    return {**item, "text": _strip_history_stamp(item["text"], item["role"])}
+
+
+def _strip_history_pair(pair: tuple) -> tuple:
+    """``(role, text)`` pair (as returned by ``_call_history``) with the user anchor removed."""
+    role, text = pair
+    return (role, _strip_history_stamp(text, role))
+
+
 def test_zero_window_history_excludes_messages_ingested_after_batch(session):
     core, coordinator = session(("a1", "a2", "a3"), client_type=BlockingClient, base_window=0.0)
     coordinator.submit("m1")
@@ -449,18 +475,22 @@ def test_zero_window_history_excludes_messages_ingested_after_batch(session):
         own_text = f"m{index}"
         assert call[2].splitlines()[-1] == own_text
         assert ("user", own_text) not in history
+        stripped_history = [_strip_history_pair(pair) for pair in history]
+        assert all(text != own_text for role, text in stripped_history if role == "user")  # 剥前缀后也不得出现本轮输入
         later_texts = {f"m{j}" for j in range(index + 1, 4)}
         assert all(text not in later_texts for _, text in history)
-        history_ids = [msg_ids[item] for item in history]
+        assert all(text not in later_texts for _, text in stripped_history)
+        # user 行带时间锚点，按剥前缀后的文本查 msg_id 表；assistant 行无前缀，恒等。
+        history_ids = [msg_ids[(role, text)] for role, text in stripped_history]
         assert all(msg_id < msg_ids[("user", own_text)] for msg_id in history_ids)
-        assert [item for item in history if item[0] == "assistant"] == [
+        assert [pair for pair in stripped_history if pair[0] == "assistant"] == [
             ("assistant", f"a{j}") for j in range(1, index) if msg_ids[("assistant", f"a{j}")] < msg_ids[("user", own_text)]
         ]
 
     # The regression this guards: turn 2 must not see m3, nor carry m2 in both places.
     assert _call_history(calls[0]) == []
-    assert _call_history(calls[1]) == [("user", "m1")]
-    assert _call_history(calls[2]) == [("user", "m1"), ("user", "m2")]
+    assert [_strip_history_pair(pair) for pair in _call_history(calls[1])] == [("user", "m1")]
+    assert [_strip_history_pair(pair) for pair in _call_history(calls[2])] == [("user", "m1"), ("user", "m2")]
     assert _transcript(core) == [
         ("user", "m1"), ("user", "m2"), ("user", "m3"), ("assistant", "a1"), ("assistant", "a2"), ("assistant", "a3"),
     ]
@@ -492,7 +522,7 @@ def test_non_zero_window_preemption_keeps_whole_batch_in_window(session, monkeyp
     # Merged-batch semantics are unchanged: the batch rows already sit in the log, so the
     # window ends on the last row of the batch (m3) and it becomes the turn input; the
     # rows before it (m1, m2) are history. The joined query only feeds retrieval.
-    assert merged_history == [("user", "m1"), ("user", "m2")]
+    assert [_strip_history_pair(pair) for pair in merged_history] == [("user", "m1"), ("user", "m2")]
     assert merged_text.splitlines()[-1] == "m3"
     assert _call_history(core.client.call_log[0]) == []
     assert _transcript(core) == [("user", "m1"), ("user", "m2"), ("user", "m3"), ("assistant", "keep")]
@@ -514,5 +544,6 @@ def test_prompt_preview_after_turn_coordinator_commit(session):
         "tags": ["soul", "user_profile", "recalled_memories", "turn_context"],
     }
     assert preview["user_text"].splitlines()[-1] == "第二条"
-    assert preview["history"] == [{"role": "user", "text": "第一条"}, {"role": "assistant", "text": "r1"}]
+    stripped_history = [_strip_history_item(item) for item in preview["history"]]
+    assert stripped_history == [{"role": "user", "text": "第一条"}, {"role": "assistant", "text": "r1"}]
     assert core.client.calls == 2

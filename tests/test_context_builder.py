@@ -1,15 +1,17 @@
 import re
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from app import context_builder
 from app.config import load_config
-from app.context_builder import ContextBuildError, ContextBuilder, format_local_time, xml_escape
+from app.context_builder import ContextBuildError, ContextBuilder, format_gap, format_local_time, xml_escape
 from app.embedder import FakeEmbedder, FastEmbedEmbedder
 from app.llm import FakeClient, GeminiClient, OpenAICompatClient
 from app.rawlog import RawLog
@@ -17,11 +19,20 @@ from app.retrieval import Retriever
 from app.store import Store
 
 NOW = 1765082340
-SOUL = "  soul & <voice>\n"
-USER = "\nprofile > rules  "
+SOUL = "  soul <voice>v</voice>\n<protocol>x &amp; y</protocol>"
+USER = "\nprofile > rules <examples>e</examples> "
 QUERY = "current query"
 FACT = "fact & <tag>"
 EMPTY_RECALL = "<recalled_memories></recalled_memories>"
+PACE_REMINDER = (
+    "回复节奏：简短回应或收尾直接 1 条（不用 |||），日常 1~2 条为主，仅在需要展开或分步解释时才用 3 条。"
+)
+USER_PREFIX = re.compile(r"^\[(\d{2}-\d{2} \d{2}:\d{2})(?: · 距上一条 ([^\]]+))?\] ", re.DOTALL)
+
+
+def user_stamp(ts, tz="Asia/Shanghai"):
+    """The immutable prefix a *user* history row carries, computed independently of the module."""
+    return f"[{datetime.fromtimestamp(ts, ZoneInfo(tz)):%m-%d %H:%M}] "
 
 
 class GuardedEmbedder:
@@ -72,6 +83,25 @@ def add_matching_memory(store, embedder, query=QUERY):
     return store.insert(FACT, vector, memory_id="m1")
 
 
+def turn_context_lines(user_text):
+    root = ET.fromstring(f"<root>{user_text}</root>")
+    return root.find("turn_context").text.split("\n")[1:-1]
+
+
+_COUNTER = iter(range(1, 10_000))
+
+
+def make_builder(builder_args, rows, *, now=NOW, tz="Asia/Shanghai"):
+    """A builder over a fresh log seeded with ``(role, text, ts)`` rows, whose clock returns ``now``."""
+    stamps = iter(ts for _, _, ts in rows)
+    # A fresh file per builder: RawLog.append only ever appends, so reusing one path would stack seeds.
+    path = builder_args["raw_log"].path.with_name(f"seeded-{next(_COUNTER)}.jsonl")
+    raw_log = RawLog(path, clock=lambda: next(stamps))
+    messages = [raw_log.append(role, text) for role, text, _ in rows]
+    builder = ContextBuilder(**(builder_args | {"raw_log": raw_log, "timezone_name": tz, "clock": lambda: now}))
+    return builder, messages
+
+
 def test_build_passes_mark_accessed_flag(builder_args):
     calls = []
 
@@ -110,9 +140,13 @@ def test_system_instruction_contains_soul_and_profile_once(builder_args):
     si = ContextBuilder(**builder_args).build(QUERY).system_instruction
     root = ET.fromstring(f"<root>{si}</root>")
     assert [child.tag for child in root] == ["soul", "user_profile"]
-    assert root.find("soul").text == "\n" + SOUL + "\n"
-    assert root.find("user_profile").text == "\n" + USER + "\n"
-    assert si == f"<soul>\n{xml_escape(SOUL)}\n</soul>\n<user_profile>\n{xml_escape(USER)}\n</user_profile>"
+    # Trusted static documents are spliced verbatim: nested tags survive, nothing is escaped.
+    assert root.find("soul").text == "\n  soul "
+    assert root.find("soul/voice").text == "v" and root.find("soul/protocol").text == "x & y"
+    assert "".join(root.find("user_profile").itertext()) == "\n\nprofile > rules e \n"
+    assert root.find("user_profile").text == "\n\nprofile > rules "
+    assert root.find("user_profile/examples").text == "e"
+    assert si == f"<soul>\n{SOUL}\n</soul>\n<user_profile>\n{USER}\n</user_profile>"
 
 
 def test_dynamic_blocks_prepend_last_user_only(builder_args, store, embedder):
@@ -126,7 +160,7 @@ def test_dynamic_blocks_prepend_last_user_only(builder_args, store, embedder):
     ctx = ContextBuilder(**builder_args).build(text)
 
     assert ctx.history == [
-        {"role": "user", "text": "earlier <question>"},
+        {"role": "user", "text": user_stamp(NOW) + "earlier <question>"},
         {"role": "assistant", "text": "earlier answer & follow-up"},
     ]
     for item in ctx.history:
@@ -153,8 +187,8 @@ def test_history_cursor_boundaries(builder_args, store):
         assert ctx.window_msg_ids == expected_ids
         assert all(msg_id > cursor for msg_id in ctx.window_msg_ids)
         assert ctx.history == [
-            {"role": messages[msg_id - 1].role, "text": messages[msg_id - 1].text}
-            for msg_id in expected_ids
+            {"role": message.role, "text": user_stamp(message.ts) + message.text if message.role == "user" else message.text}
+            for message in map(messages.__getitem__, (msg_id - 1 for msg_id in expected_ids))
         ]
 
 
@@ -182,8 +216,10 @@ def test_all_xml_tags_closed_and_whitelisted(builder_args, store, embedder):
     root = ET.fromstring(f"<root>{ctx.system_instruction}{history}{ctx.user_text}</root>")
     assert {node.tag for node in root.iter()} == {
         "root", "soul", "user_profile", "recalled_memories", "turn_context",
+        "voice", "protocol", "examples",  # nested tags that live inside the trusted static SOUL / USER
     }
     assert root.find("recalled_memories").text == f"\n- {FACT}\n"
+    assert root.find("soul/protocol").text == "x & y" and root.find("user_profile/examples").text == "e"
 
 
 def test_zero_network_zero_llm(builder_args, embedder, monkeypatch):
@@ -211,9 +247,12 @@ def test_turn_context_uses_local_timezone(builder_args):
     assert format_local_time(NOW, "Asia/Shanghai") == expected
     ctx = ContextBuilder(**builder_args).build(QUERY)
     root = ET.fromstring(f"<root>{ctx.user_text}</root>")
-    assert root.find("turn_context").text == f"\n当前时间：{expected}\n"
-    with pytest.raises(ContextBuildError, match="invalid timezone"):
-        format_local_time(NOW, "Not/AZone")
+    # Empty log: no previous message, so no silence line — only the time line and the pace reminder.
+    assert root.find("turn_context").text == f"\n当前时间：{expected}\n{PACE_REMINDER}\n"
+    assert len(root.find("turn_context")) == 0  # still a plain text node
+    for formatter in (format_local_time, context_builder.format_history_stamp):
+        with pytest.raises(ContextBuildError, match="invalid timezone"):
+            formatter(NOW, "Not/AZone")
 
 
 def test_xml_escape_in_dynamic_text(builder_args):
@@ -275,11 +314,18 @@ def _history_pairs(ctx):
     return [(item["role"], item["text"]) for item in ctx.history]
 
 
-def _truncated_builder(builder_args, tmp_path, k):
+def _seed_pairs(k, ts=NOW):
+    """Expected history for the first k seeded rows; the window ends on an assistant row, so all of
+    them are history and only user rows carry the stamp (all ts equal → no silence marker)."""
+    return [(role, f"{user_stamp(ts)}t{i}" if role == "user" else f"t{i}")
+            for i, role in enumerate(SEEDED_ROLES, start=1) if i <= k]
+
+
+def _truncated_builder(builder_args, tmp_path, k, clock=lambda: NOW):
     """A second builder over a log that physically holds only rows with msg_id <= k."""
     directory = tmp_path / f"truncated-{k}"
     directory.mkdir()
-    truncated_log = RawLog(directory / "raw_logs.jsonl", clock=lambda: NOW)
+    truncated_log = RawLog(directory / "raw_logs.jsonl", clock=clock)
     for i, role in enumerate(SEEDED_ROLES, start=1):
         if i <= k:
             truncated_log.append(role, f"t{i}")
@@ -316,6 +362,35 @@ def test_build_last_msg_id_equals_physically_truncated_log(builder_args, tmp_pat
     assert all(msg_id <= k for msg_id in filtered.window_msg_ids)
 
 
+def test_build_last_msg_id_equals_physically_truncated_log_with_staggered_timestamps(builder_args, tmp_path):
+    # Same equivalence, but with real silence gaps in the log: the "previous message" used for both
+    # the history marker and the <turn_context> line must be the predecessor inside the *filtered*
+    # window, not the physical neighbour in the full log.
+    # (t3 is 65 min after t2 → history marker; the last row sits 3 h before NOW → turn_context line.)
+    offsets = (-3 * 3600 - 130 - 3600 - 60, -3 * 3600 - 130 - 3600, -3 * 3600 - 130, -3 * 3600, -60)
+    stamps = iter(NOW + o for o in offsets)  # one shared iterator: each append consumes the next ts
+    builder_args = builder_args | {"raw_log": RawLog(builder_args["raw_log"].path, clock=lambda: next(stamps))}
+    _seed_alternating(builder_args["raw_log"])
+    full_builder = ContextBuilder(**builder_args)
+    for k in range(0, 6):
+        stamps = iter(NOW + o for o in offsets)
+        truncated_builder = _truncated_builder(builder_args, tmp_path, k, clock=lambda: next(stamps))
+        assert full_builder.build(QUERY, last_msg_id=k) == truncated_builder.build(QUERY)
+    ctx = full_builder.build(QUERY, last_msg_id=4)
+    rows = builder_args["raw_log"].read_all()
+    assert _history_pairs(ctx) == [
+        ("user", f"{user_stamp(rows[0].ts)}t1"),
+        ("assistant", "t2"),
+        ("user", f"{user_stamp(rows[2].ts)[:-2]} · 距上一条 {format_gap(rows[2].ts - rows[1].ts)}] t3"),
+        ("assistant", "t4"),
+    ]
+    assert turn_context_lines(ctx.user_text) == [
+        f"当前时间：{format_local_time(NOW, 'Asia/Shanghai')}",
+        f"距上一条消息：{format_gap(NOW - rows[3].ts)}",
+        PACE_REMINDER,
+    ]
+
+
 def test_build_last_msg_id_shapes_on_user_and_assistant_rows(builder_args):
     raw_log = builder_args["raw_log"]
     messages = _seed_alternating(raw_log)
@@ -323,13 +398,13 @@ def test_build_last_msg_id_shapes_on_user_and_assistant_rows(builder_args):
 
     at_user = builder.build(QUERY, last_msg_id=3)
     assert at_user.window_msg_ids == (1, 2, 3)
-    assert _history_pairs(at_user) == [("user", "t1"), ("assistant", "t2")]
+    assert _history_pairs(at_user) == _seed_pairs(2)
     assert at_user.user_text.rsplit("\n", 1)[-1] == xml_escape("t3")
     assert messages[2].text == "t3"
 
     at_assistant = builder.build(QUERY, last_msg_id=4)
     assert at_assistant.window_msg_ids == (1, 2, 3, 4)
-    assert _history_pairs(at_assistant) == [("user", "t1"), ("assistant", "t2"), ("user", "t3"), ("assistant", "t4")]
+    assert _history_pairs(at_assistant) == _seed_pairs(4)
     assert at_assistant.user_text.rsplit("\n", 1)[-1] == xml_escape(QUERY)
 
     empty = builder.build(QUERY, last_msg_id=0)
@@ -370,3 +445,192 @@ def test_build_last_msg_id_does_not_leak_into_search_kwargs(builder_args):
         builder.build("x", last_msg_id=k)
         builder.build("x", mark_accessed=False, last_msg_id=k)
     assert calls == [("x", {"mark_accessed": True}), ("x", {"mark_accessed": False})] * 4
+
+
+# ---------------------------------------------------------------------------
+# v0.2 B1.5: immutable time anchors on user rows, silence gaps, pace reminder.
+# Invariants are stated independently of the implementation: stamps come from
+# user_stamp()/datetime, gap wording from format_gap() (pinned below by examples).
+# ---------------------------------------------------------------------------
+
+GAP = context_builder._TIME_GAP_SECONDS
+DAY = 86400
+# (role, text, ts): a long-lived window with two silences (65 min before u2, 150 min before u3).
+STAGGERED_ROWS = (
+    ("user", "u1", NOW - 5 * DAY),
+    ("assistant", "[12-01 00:00] fake prefix & <b>", NOW - 5 * DAY + 60),
+    ("user", "u2 <q>&", NOW - 5 * DAY + 60 + 65 * 60),
+    ("assistant", "a2", NOW - 5 * DAY + 60 + 65 * 60 + 30),
+    ("user", "u3", NOW - 5 * DAY + 60 + 65 * 60 + 30 + 150 * 60),
+    ("assistant", "a3", NOW - 5 * DAY + 60 + 65 * 60 + 30 + 150 * 60 + 30),
+)
+
+
+def expected_rows(rows):
+    """User rows carry ``[stamp] text`` (plus a silence marker after a long gap); assistant rows are raw."""
+    expected = []
+    for index, (role, text, ts) in enumerate(rows):
+        if role != "user":
+            expected.append((role, text))
+            continue
+        marker = ""
+        if index and ts - rows[index - 1][2] >= GAP:
+            marker = f" · 距上一条 {format_gap(ts - rows[index - 1][2])}"
+        expected.append((role, f"[{datetime.fromtimestamp(ts, ZoneInfo('Asia/Shanghai')):%m-%d %H:%M}{marker}] {text}"))
+    return expected
+
+
+def test_format_gap_wording_is_deterministic():
+    # Pinned examples from the spec: <120 min → "N 分钟"; >=120 → "X 小时 Y 分钟", omitting a zero part.
+    assert [(seconds, format_gap(seconds)) for seconds in (0, 59, 60, 119 * 60 + 59, 120 * 60, 120 * 60 + 59,
+                                                            150 * 60, 2 * 3600, 25 * 3600)] == [
+        (0, "0 分钟"), (59, "0 分钟"), (60, "1 分钟"), (119 * 60 + 59, "119 分钟"),
+        (120 * 60, "2 小时"), (120 * 60 + 59, "2 小时"), (150 * 60, "2 小时 30 分钟"),
+        (2 * 3600, "2 小时"), (25 * 3600, "25 小时"),
+    ]
+    assert format_gap(GAP) == "20 分钟"
+
+
+def test_history_role_isolation_user_stamped_assistant_verbatim(builder_args):
+    # A: every user row matches the stamp grammar and equals its original text once the prefix is stripped;
+    #    assistant rows are byte-identical, never start with "[" and never carry a marker.
+    builder, messages = make_builder(builder_args, STAGGERED_ROWS)
+    ctx = builder.build("current turn")
+
+    assert _history_pairs(ctx) == expected_rows(STAGGERED_ROWS)
+    for item, message in zip(ctx.history, messages, strict=True):
+        assert set(item) == {"role", "text"} and item["role"] == message.role
+        if message.role == "user":
+            match = USER_PREFIX.match(item["text"])
+            assert match, item["text"]
+            assert item["text"][match.end():] == message.text
+            assert match.group(1) == user_stamp(message.ts)[1:-2]
+        else:
+            # Byte-for-byte untouched — even for the adversarial row that already looks timestamped.
+            assert item["text"] == message.text
+            if not message.text.startswith("["):
+                assert not item["text"].startswith("[")
+            if "距上一条" not in message.text:
+                assert "距上一条" not in item["text"]
+    # The first window row has no predecessor: it gets a stamp but never a marker, however old it is.
+    assert ctx.history[0]["text"] == user_stamp(STAGGERED_ROWS[0][2]) + "u1"
+
+
+@pytest.mark.parametrize("offset, marker", [
+    (GAP - 1, None),            # 19:59 → below threshold
+    (GAP, "20 分钟"),           # exactly 20:00 → threshold is inclusive
+    (GAP + 59, "20 分钟"),      # still rounds down to whole minutes
+    (150 * 60, "2 小时 30 分钟"),
+    (120 * 60, "2 小时"),
+])
+def test_silence_gap_threshold_boundary_in_history_and_turn_context(builder_args, offset, marker):
+    # B: history marker (curr.ts - prev.ts) and <turn_context> line (now - prev.ts) share the same
+    #    threshold (>= 20 min, inclusive) and the same wording; below it the whole line is absent.
+    rows = (("user", "first", NOW - offset - 3600), ("assistant", "reply", NOW - offset), ("user", "second", NOW))
+    builder, _ = make_builder(builder_args, rows, now=NOW)
+    ctx = builder.build("second")
+
+    history_marker = f" · 距上一条 {marker}" if marker else ""
+    assert _history_pairs(ctx) == [
+        ("user", user_stamp(rows[0][2]) + "first"),
+        ("assistant", "reply"),
+    ]
+    # The window ends on "second" (this turn's input). Its predecessor is "reply": both the history
+    # marker (second.ts - reply.ts) and the <turn_context> line (now - reply.ts) equal `offset`, so they
+    # must agree on the inclusive threshold and on the wording; below it the whole line is absent.
+    assert ctx.user_text.endswith("</turn_context>\nsecond")
+    context_line = f"距上一条消息：{marker}" if marker else None
+    assert turn_context_lines(ctx.user_text) == [
+        f"当前时间：{format_local_time(NOW, 'Asia/Shanghai')}", *([context_line] if context_line else []), PACE_REMINDER,
+    ]
+    assert ("距上一条消息：" in ctx.user_text) == (offset >= GAP)
+    # Make "second" a history row (append a later assistant reply): same gap, now spelled in the history.
+    builder, _ = make_builder(builder_args, rows + (("assistant", "ack", NOW),), now=NOW)
+    ctx = builder.build("current")
+    assert _history_pairs(ctx) == [
+        ("user", user_stamp(rows[0][2]) + "first"),
+        ("assistant", "reply"),
+        ("user", f"{user_stamp(NOW)[:-2]}{history_marker}] second"),
+        ("assistant", "ack"),
+    ]
+    assert turn_context_lines(ctx.user_text) == [f"当前时间：{format_local_time(NOW, 'Asia/Shanghai')}", PACE_REMINDER]
+
+
+def test_turn_context_gap_line_uses_previous_row_and_threshold(builder_args):
+    # B (turn_context side): prev = window[-2] when the window ends on the user row, else window[-1].
+    base = NOW - 10_000
+    ends_on_assistant = (
+        ("user", "q", base - 3 * 3600), ("assistant", "a", base - 3 * 3600 + 60),
+        ("assistant", "late reply", NOW - GAP),
+    )
+    builder, _ = make_builder(builder_args, ends_on_assistant, now=NOW)
+    assert turn_context_lines(builder.build("current").user_text)[1] == "距上一条消息：20 分钟"
+
+    builder, _ = make_builder(builder_args, ends_on_assistant, now=NOW - 1)
+    assert turn_context_lines(builder.build("current").user_text) == [
+        f"当前时间：{format_local_time(NOW - 1, 'Asia/Shanghai')}", PACE_REMINDER,
+    ]
+
+    # Window of a single user row (that row *is* the input) and empty window: no previous row → no line.
+    for rows in ((("user", "only", NOW - 30 * DAY),), ()):
+        builder, _ = make_builder(builder_args, rows, now=NOW)
+        ctx = builder.build("current")
+        assert ctx.history == []
+        assert turn_context_lines(ctx.user_text) == [f"当前时间：{format_local_time(NOW, 'Asia/Shanghai')}", PACE_REMINDER]
+
+
+def test_history_prefix_is_invariant_to_now_but_turn_context_is_not(builder_args):
+    # C: KV-cache prefix invariance — history depends only on stored ts, never on now.
+    builder, _ = make_builder(builder_args, STAGGERED_ROWS)
+    prev_ts = STAGGERED_ROWS[-1][2]
+    builder._clock = lambda: prev_ts + 3 * DAY
+    far = builder.build("current turn")
+    builder._clock = lambda: prev_ts + 10 * 60
+    near = builder.build("current turn")
+    builder._clock = lambda: prev_ts + 20 * 60
+    edge = builder.build("current turn")
+
+    texts = lambda ctx: [item["text"] for item in ctx.history]  # noqa: E731
+    assert texts(far) == texts(near) == texts(edge) == [text for _, text in expected_rows(STAGGERED_ROWS)]
+    assert far.system_instruction is near.system_instruction is edge.system_instruction is builder.system_instruction
+    assert len({far.user_text, near.user_text, edge.user_text}) == 3
+    # now really differs between the calls, and the gap line tracks *now*, not any stored value.
+    now_line = lambda ctx: turn_context_lines(ctx.user_text)[0]  # noqa: E731
+    assert now_line(far) == f"当前时间：{format_local_time(prev_ts + 3 * DAY, 'Asia/Shanghai')}"
+    assert now_line(near) == f"当前时间：{format_local_time(prev_ts + 600, 'Asia/Shanghai')}"
+    gap_line = lambda ctx: [line for line in turn_context_lines(ctx.user_text) if line.startswith("距上一条消息：")]  # noqa: E731
+    assert gap_line(far) == ["距上一条消息：72 小时"]
+    assert gap_line(near) == []  # 10 min after prev.ts → below threshold, whole line absent
+    assert gap_line(edge) == ["距上一条消息：20 分钟"]  # exactly at threshold → inclusive
+
+
+def test_pace_reminder_placement_and_static_documents_are_not_escaped(builder_args, store, embedder):
+    # D: the reminder lives verbatim inside <turn_context>, after the time line and before the closing
+    #    tag; it never enters system_instruction; static SOUL/USER tags stay raw while dynamic areas stay escaped.
+    text = "hello <tag> & bye"
+    builder, _ = make_builder(builder_args, (("assistant", "earlier", NOW - 150 * 60),), now=NOW)
+    add_matching_memory(store, embedder, text)
+    ctx = builder.build(text)
+
+    lines = turn_context_lines(ctx.user_text)
+    assert len(lines) == 3
+    assert lines[0] == f"当前时间：{format_local_time(NOW, 'Asia/Shanghai')}"
+    assert lines[1] == "距上一条消息：2 小时 30 分钟"  # prev = window[-1] (assistant), gap 150 min
+    assert lines[-1] == PACE_REMINDER
+    turn_context = ctx.user_text.split("<turn_context>\n", 1)[1].split("\n</turn_context>", 1)[0]
+    assert turn_context.endswith("\n" + PACE_REMINDER) and PACE_REMINDER in turn_context
+    assert ctx.user_text.index("当前时间：") < ctx.user_text.index(PACE_REMINDER) < ctx.user_text.index("</turn_context>")
+
+    si = ctx.system_instruction
+    assert si is builder.system_instruction
+    assert si == ContextBuilder(**builder_args).build("other").system_instruction
+    assert "&lt;" not in si and "&gt;" not in si
+    assert "<voice>" in si and "<protocol>x &amp; y</protocol>" in si and "<examples>e</examples>" in si
+    assert "节奏" not in si and "回复节奏" not in si and PACE_REMINDER not in si
+    # Dynamic areas are still escaped.
+    assert f"\n- {xml_escape(FACT)}\n" in ctx.user_text
+    assert ctx.user_text.endswith(xml_escape(text))
+    root = ET.fromstring(f"<root>{si}{''.join(escape(i['text']) for i in ctx.history)}{ctx.user_text}</root>")
+    assert {node.tag for node in root.iter()} == {
+        "root", "soul", "user_profile", "voice", "protocol", "examples", "recalled_memories", "turn_context",
+    }
