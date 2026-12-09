@@ -210,3 +210,91 @@ def test_history_media_refs_are_ignored(fake_config):
     client = OpenAICompatClient(api_key="k", model=fake_config.models.fast_worker_a, client_factory=lambda **kw: sdk)
     client.chat(system_instruction="S", history=[{"role": "user", "text": "a", "media_refs": ["x.png"]}], user_text="c")
     assert "media_refs" not in sdk.messages[1]
+
+
+class _SequenceSDK:
+    def __init__(self, outcomes):
+        self.models = SimpleNamespace(generate_content=self._generate)
+        self._outcomes = iter(outcomes)
+        self.calls = 0
+
+    def _generate(self, *, model, contents, config):
+        self.calls += 1
+        outcome = next(self._outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return SimpleNamespace(text=outcome)
+
+
+@pytest.fixture
+def gemini_retry_client():
+    def make_client(*outcomes):
+        sdk = _SequenceSDK(outcomes)
+        sleeps = []
+        jitter_calls = []
+
+        def uniform(low, high):
+            jitter_calls.append((low, high))
+            return 0.25
+
+        client = GeminiClient(
+            api_key="k",
+            model="test-model",
+            client_factory=lambda **kw: sdk,
+            sleep=sleeps.append,
+            random_uniform=uniform,
+        )
+        return client, sdk, sleeps, jitter_calls
+
+    return make_client
+
+
+def test_gemini_retries_503_then_succeeds(gemini_retry_client):
+    client, sdk, sleeps, jitter_calls = gemini_retry_client(
+        RuntimeError("503: The service is currently overloaded."),
+        RuntimeError("UNAVAILABLE: The service is currently overloaded."),
+        "recovered",
+    )
+    assert client.chat(**_call_args()) == "recovered"
+    assert sdk.calls == 3
+    assert sleeps == [1.25, 2.25]
+    assert jitter_calls == [(0, 0.5), (0, 0.5)]
+
+
+def test_gemini_gives_up_after_three_503(gemini_retry_client):
+    errors = [RuntimeError(f"503 UNAVAILABLE: attempt {i}") for i in range(3)]
+    client, sdk, sleeps, jitter_calls = gemini_retry_client(*errors)
+    with pytest.raises(LLMError, match="^gemini call failed") as caught:
+        client.chat(**_call_args())
+    assert caught.value.__cause__ is errors[-1]
+    assert sdk.calls == 3
+    assert len(sleeps) == len(jitter_calls) == 2
+
+
+@pytest.mark.parametrize("message", ["400 INVALID_ARGUMENT: bad request.", "429 RESOURCE_EXHAUSTED"])
+def test_gemini_non_503_not_retried(gemini_retry_client, message):
+    error = RuntimeError(message)
+    client, sdk, sleeps, jitter_calls = gemini_retry_client(error)
+    with pytest.raises(LLMError, match="^gemini call failed") as caught:
+        client.chat(**_call_args())
+    assert caught.value.__cause__ is error
+    assert sdk.calls == 1
+    assert sleeps == []
+    assert jitter_calls == []
+
+
+def test_gemini_first_success_no_delay(gemini_retry_client):
+    client, sdk, sleeps, jitter_calls = gemini_retry_client("ok")
+    assert client.chat(**_call_args()) == "ok"
+    assert sdk.calls == 1
+    assert sleeps == []
+    assert jitter_calls == []
+
+
+def test_gemini_retry_defaults():
+    import random
+    import time
+
+    client = GeminiClient(api_key="k", model="test-model")
+    assert client._sleep is time.sleep
+    assert client._random_uniform is random.uniform
