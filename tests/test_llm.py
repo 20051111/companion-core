@@ -582,3 +582,64 @@ def test_agy_cli_client_exposes_read_only_model_for_archive_provenance(tmp_path)
         client.model = "other"
     # Match the model fallback in MemoryPager._write_backup.
     assert (getattr(client, "model", None) or getattr(client, "name", None) or "unknown") == "test-purify"
+
+
+# ---- B1.6 hotfix 2: real agy 1.5.27 stream-json envelopes (verified against live output) ----
+
+def _agy_stream(facts, *, tool_steps=0, finished_reason=None, status="SUCCESS"):
+    """Build a stream in the *real* nested envelope shape agy emits with --output-format stream-json."""
+    lines = [
+        json.dumps({"event": "init", "conversation_id": "c1", "init": {"model": "m", "cwd": "w", "tools": ["run_command"], "permission_mode": "strict"}}),
+        json.dumps({"event": "step_update", "step_update": {"step_index": 0, "state": "DONE", "step_type": "user_input", "text_delta": None}}),
+    ]
+    for i in range(tool_steps):
+        lines.append(json.dumps({"event": "step_update", "step_update": {"step_index": i + 1, "state": "ERROR", "step_type": "tool", "tool_info": {"name": "run_command"}}}))
+    lines.append(json.dumps({"event": "step_update", "step_update": {"step_index": 99, "state": "DONE", "step_type": "agent_response", "text_delta": "{\"facts\":[]}"}}))
+    result = {"conversation_id": "c1", "status": status, "response": "```json\n{}\n```", "duration_seconds": 1.5, "num_turns": 2,
+              "structured_output": {"facts": facts}, "json_schema": {"type": "object"},
+              "usage": {"input_tokens": 1, "output_tokens": 1, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 2}}
+    if finished_reason is not None:
+        result["finished_reason"] = finished_reason
+    lines.append(json.dumps({"event": "result", "result": result}))
+    return "\n".join(lines)
+
+
+def test_agy_parses_real_stream_json_nested_envelopes(tmp_path):
+    facts = [{"fact": "用户住在学校宿舍", "category": "fact", "importance": 4}]
+    client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=_agy_stream(facts))))
+    assert json.loads(_agy_chat(client)) == facts
+
+
+def test_agy_counts_tool_steps_inside_nested_step_update(tmp_path):
+    client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=_agy_stream([], tool_steps=2))))
+    with pytest.raises(LLMError) as info:
+        _agy_chat(client)
+    assert info.value.kind == "tool_attempt"
+
+
+def test_agy_nested_result_finished_reason_is_a_timeout(tmp_path):
+    client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=_agy_stream([], finished_reason="print_timeout"))))
+    with pytest.raises(LLMError) as info:
+        _agy_chat(client)
+    assert info.value.kind == "timeout"
+
+
+def test_agy_parses_live_captured_stream_sample():
+    """Regression for the 2026-12-09 /purify failure: a real 144-event stream whose final line is
+    {"event":"result","result":{...}} must yield the result (content trimmed; structure preserved)."""
+    from app.llm import _parse_agy_output
+
+    sample = (
+        '{"event":"init","conversation_id":"x","init":{"model":"gemini-4-neon-medium","cwd":"w","tools":["a","b"],"permission_mode":"strict","json_schema":{}}}\n'
+        '{"event":"step_update","step_update":{"conversation_id":"x","step_index":0,"state":"DONE","step_type":"user_input","text_delta":null}}\n'
+        '{"event":"step_update","step_update":{"conversation_id":"x","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"{\\"facts\\":"}}\n'
+        '{"event":"step_update","step_update":{"conversation_id":"x","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"[]}"}}\n'
+        '{"event":"result","result":{"conversation_id":"x","status":"SUCCESS","response":"{}","duration_seconds":0.5,"num_turns":2,'
+        '"structured_output":{"facts":[{"fact":"f","category":"fact","importance":3}]},"json_schema":{"type":"object"},'
+        '"usage":{"input_tokens":1,"output_tokens":1,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":2}}}\n'
+    )
+    result, tool_steps = _parse_agy_output(sample)
+    assert result is not None and result["status"] == "SUCCESS"
+    assert result["structured_output"]["facts"][0]["fact"] == "f"
+    assert "finished_reason" not in result
+    assert tool_steps == 0

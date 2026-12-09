@@ -195,43 +195,100 @@ def _agy_failure_kind(stderr: str) -> str:
     return "api_error"
 
 
-def _parse_agy_output(stdout: str) -> tuple[dict | None, int]:
-    events = []
-    structured_result = final_result = None
+def _iter_json_lines(stdout: str):
+    """Yield every parseable JSON document in a stream-json / ndjson stdout (non-JSON lines skipped)."""
+    # Split on "\n" only: U+2028/U+2029 inside JSON strings are content, not line breaks.
     for line in stdout.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
         try:
-            event = json.loads(line)
+            yield json.loads(line)
         except json.JSONDecodeError:
             continue
-        events.append(event)
-        if isinstance(event, dict):
-            if "structured_output" in event:
-                structured_result = event
-            if event.get("type") == "result":
-                final_result = event
 
-    result = structured_result if structured_result is not None else final_result
-    if result is None:
-        try:
-            document = json.loads(stdout)
-        except json.JSONDecodeError:
-            document = None
-        if isinstance(document, dict):
-            result = document
-            events = [document]
 
+def _count_tool_steps(documents) -> int:
+    """Count tool steps anywhere in the documents (nested envelopes, flat events, or arbitrary nesting)."""
     tool_steps = 0
-    while events:
-        node = events.pop()
+    stack = list(documents)
+    while stack:
+        node = stack.pop()
         if isinstance(node, dict):
-            tool_steps += node.get("step_type") == "tool"
-            events.extend(node.values())
+            if node.get("step_type") == "tool":
+                tool_steps += 1
+            stack.extend(node.values())
         elif isinstance(node, list):
-            events.extend(node)
-    return result, tool_steps
+            stack.extend(node)
+    return tool_steps
+
+
+def _parse_agy_output(stdout: str) -> tuple[dict | None, int]:
+    """Parse agy output and return (result, tool_steps).
+
+    agy 1.5.27 ``--output-format stream-json`` (the shape this client always asks for) emits one JSON
+    document per line, in nested envelopes (captured from a live run on 2026-12-09)::
+
+        {"event":"init","conversation_id":"...","init":{...}}
+        {"event":"step_update","step_update":{"step_type":"user_input|agent_response|tool|...", ...}}
+        {"event":"result","result":{"conversation_id":"...","status":"SUCCESS","response":"...",
+                                    "structured_output":{...},"finished_reason"?: "...","usage":{...}}}
+
+    Selection rule, in order:
+      1. the LAST payload carrying ``structured_output`` — either the ``result`` payload of a real
+         stream-json ``event:"result"`` envelope, or a flat document (legacy single-JSON ``json`` mode
+         envelope and the historical fake-CLI shape); whichever comes last wins;
+      2. otherwise the LAST document whose ``event``/``type`` is ``result`` (no structured_output anywhere).
+    If nothing matches, the whole stdout is tried as one JSON document. ``None`` means "no result".
+    """
+    documents: list[Any] = []
+    last_result_payload: dict | None = None
+    last_structured: dict | None = None
+    last_flat_result: dict | None = None
+    for doc in _iter_json_lines(stdout):
+        documents.append(doc)
+        if not isinstance(doc, dict):
+            continue
+        kind = doc.get("event") or doc.get("type")
+        if kind == "result":
+            payload = doc.get("result")
+            if isinstance(payload, dict):
+                last_result_payload = payload if "structured_output" in payload else last_result_payload
+                last_flat_result = payload
+            else:
+                last_flat_result = doc
+        elif isinstance(doc.get("result"), dict) and "structured_output" in doc["result"]:
+            last_structured = doc["result"]
+        if "structured_output" in doc:
+            last_structured = doc
+
+    result = last_structured or last_result_payload or last_flat_result
+    if result is None:
+        # Single pretty-printed JSON document spanning several lines (json mode / fake CLI).
+        try:
+            whole = json.loads(stdout)
+        except json.JSONDecodeError:
+            whole = None
+        if isinstance(whole, dict):
+            documents.append(whole)
+            if "structured_output" in whole or "status" in whole:
+                result = whole
+    return result, _count_tool_steps(documents)
 
 
 class AgyCliClient:
+    """Purify backend that drives the Antigravity CLI (``agy``) in headless stream-json mode.
+
+    Behaviour pinned by live probes against agy 1.5.27 (see PLAN §10.2.2):
+      * the prompt is fed on stdin as ONE NDJSON line; NO ``--print``/``-p`` on the command line
+        (agy rejects a command-line prompt in stream-json input mode with exit code 2);
+      * ``--json-schema`` must have an ``object`` root; facts are read from ``structured_output.facts``;
+      * cwd / USERPROFILE / HOME are pointed at one persistent workdir so global ``~/.gemini`` rules
+        and plugins are not injected, and the eligibility cache stays warm;
+      * ``--settings`` is passed as a FILE (inline JSON loses its quotes through argv);
+      * a print timeout is reported as exit 0 + ``status:"SUCCESS"`` + ``finished_reason:"print_timeout"``.
+    """
+
     def __init__(
         self,
         *,
@@ -276,22 +333,15 @@ class AgyCliClient:
         """Configured model name, mirrored for archive provenance (read-only)."""
         return self._model
 
-    def chat(self, *, system_instruction: str, history: list[dict], user_text: str) -> str:
-        if history:
-            raise LLMError("agy cli does not accept history", kind="history_unsupported")
+    def _prepare_workdir(self) -> tuple[str, Path]:
+        workdir = self._workdir.resolve()
+        workdir.mkdir(parents=True, exist_ok=True)
+        settings_file = workdir / "agy-settings.json"
+        settings_file.write_text(json.dumps(self._settings, ensure_ascii=False), encoding="utf-8")
+        return str(workdir), settings_file
 
-        try:
-            workdir = self._workdir.resolve()
-            workdir.mkdir(parents=True, exist_ok=True)
-            settings_file = workdir / "agy-settings.json"
-            settings_file.write_text(json.dumps(self._settings, ensure_ascii=False), encoding="utf-8")
-        except (OSError, ValueError) as exc:
-            raise _agy_error("api_error", f"agy cli workdir setup failed: {exc}") from exc
-
-        cwd = str(workdir)
-        env = dict(os.environ)
-        env.update(USERPROFILE=cwd, HOME=cwd, AGY_CLI_DISABLE_AUTO_UPDATE="true")
-        argv = [
+    def _argv(self, settings_file: Path, workdir: Path) -> list[str]:
+        return [
             *self._command,
             "--model", self._model,
             "--effort", self._effort,
@@ -303,13 +353,34 @@ class AgyCliClient:
             "--print-timeout", self._print_timeout,
             "--log-file", str(workdir / "agy.log"),
         ]
+
+    @staticmethod
+    def _environment(cwd: str) -> dict[str, str]:
+        env = dict(os.environ)
+        env.update(USERPROFILE=cwd, HOME=cwd, AGY_CLI_DISABLE_AUTO_UPDATE="true")
+        return env
+
+    @staticmethod
+    def _stdin_payload(system_instruction: str, user_text: str, tail: str) -> str:
         parts = [system_instruction, user_text]
-        if self._tail:
-            parts.append(self._tail)
-        payload = {"event": "user", "message": {"content": "\n\n".join(parts)}}
+        if tail:
+            parts.append(tail)
+        message = {"event": "user", "message": {"content": "\n\n".join(parts)}}
+        return json.dumps(message, ensure_ascii=False) + "\n"
+
+    def chat(self, *, system_instruction: str, history: list[dict], user_text: str) -> str:
+        if history:
+            raise LLMError("agy cli does not accept history", kind="history_unsupported")
+
+        try:
+            cwd, settings_file = self._prepare_workdir()
+        except (OSError, ValueError) as exc:
+            raise _agy_error("api_error", f"agy cli workdir setup failed: {exc}") from exc
+
         try:
             process = subprocess.run(
-                argv, cwd=cwd, env=env, input=json.dumps(payload, ensure_ascii=False) + "\n",
+                self._argv(settings_file, Path(cwd)), cwd=cwd, env=self._environment(cwd),
+                input=self._stdin_payload(system_instruction, user_text, self._tail),
                 capture_output=True, text=True, encoding="utf-8", timeout=self._timeout_seconds,
             )
         except subprocess.TimeoutExpired as exc:
@@ -323,16 +394,17 @@ class AgyCliClient:
 
         stderr = process.stderr
         if process.returncode != 0:
-            kind = _agy_failure_kind(stderr)
-            raise _agy_error(kind, f"agy cli exited with code {process.returncode}", stderr)
+            raise _agy_error(_agy_failure_kind(stderr), f"agy cli exited with code {process.returncode}", stderr)
 
         result, tool_steps = _parse_agy_output(process.stdout)
-        if result is not None and result.get("finished_reason") is not None:
+        if result is None:
+            if "AGY_ERROR" in stderr:
+                raise _agy_error("api_error", "agy cli reported an API error", stderr)
+            raise _agy_error("bad_output", "agy cli returned no JSON result", stderr)
+        if result.get("finished_reason") is not None:
             raise _agy_error("timeout", "agy cli reported an unfinished result", stderr)
         if "AGY_ERROR" in stderr:
             raise _agy_error("api_error", "agy cli reported an API error", stderr)
-        if result is None:
-            raise _agy_error("bad_output", "agy cli returned no JSON result", stderr)
         if result.get("status") != "SUCCESS":
             raise _agy_error("api_error", "agy cli result status was not SUCCESS", stderr)
         if tool_steps:
