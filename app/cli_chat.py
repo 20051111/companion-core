@@ -27,15 +27,17 @@ from app.config import ConfigError, LoggingCfg, find_repo_root, load_config
 from app.context_builder import ContextBuildError, ContextBuilder, format_local_time
 from app.core import CompanionCore, CoreError, split_bubbles
 from app.embedder import Embedder, FastEmbedEmbedder
-from app.llm import GeminiClient, LLMError, OpenAICompatClient
-from app.memory_pager import EvictResult, MemoryPager
+from app.llm import AgyCliClient, GeminiClient, LLMError, OpenAICompatClient
+from app.memory_pager import EvictResult, MemoryPager, PURIFY_DRAIN_INTERVAL_SECONDS
 from app.rawlog import RawLog, RawLogError, RawMessage
 from app.retrieval import Hit, Retriever
 from app.session import TurnCoordinator
 from app.store import Store, StoreError
 from app.commands import build_default_registry
 from app.snapshot import SnapshotError, SnapshotMetadata, SnapshotService, load_snapshot_config
-from app.prompts import PURIFY_INSTRUCTION
+from app.prompts import PURIFY_AGY_TAIL, PURIFY_INSTRUCTION
+
+logger = logging.getLogger(__name__)
 _interactive = False
 NOISY_LOG_PREFIXES = ("httpx", "httpcore", "openai", "urllib3")
 
@@ -49,6 +51,10 @@ class _DropNoisyHTTP(logging.Filter):
 
 def _now() -> int:
     return int(time.time())
+
+
+def _alert(message: str) -> None:
+    logger.warning("提纯积压告警：%s", message)
 
 
 def build_core(
@@ -65,11 +71,19 @@ def build_core(
             base_url=cfg.endpoints.gemini, provider="gemini",
             disable_thinking_kwargs=cfg.models.disable_thinking_kwargs,
         )
-    purify_client = OpenAICompatClient(
-        api_key=cfg.api_keys.glm, model=cfg.models.fast_worker_a,
-        base_url=cfg.endpoints.glm, provider="glm",
-        disable_thinking_kwargs=cfg.models.disable_thinking_kwargs,
-    )
+    if cfg.purify_backend.kind == "agy_cli":
+        purify_client = AgyCliClient(
+            command=cfg.purify_backend.command, model=cfg.models.fast_worker_a,
+            effort=cfg.models.fast_worker_a_effort, workdir=cfg.purify_backend.workdir,
+            timeout_seconds=cfg.purify_backend.timeout_seconds, print_timeout=cfg.purify_backend.print_timeout,
+            tail=PURIFY_AGY_TAIL,
+        )
+    else:  # Explicitly configured "openai" backend, not a fallback.
+        purify_client = OpenAICompatClient(
+            api_key=cfg.api_keys.glm, model=cfg.models.fast_worker_a,
+            base_url=cfg.endpoints.glm, provider="glm",
+            disable_thinking_kwargs=cfg.models.disable_thinking_kwargs,
+        )
     if embedder is None:
         embedder = FastEmbedEmbedder(cfg.models.embedding)
 
@@ -85,6 +99,7 @@ def build_core(
         pager = MemoryPager(
             raw_log=raw_log, store=store, embedder=embedder, client=purify_client,
             config=cfg, clock=_now, purify_instruction=PURIFY_INSTRUCTION,
+            alert_callback=_alert, probe=None,
         )
         return CompanionCore(
             config=cfg, raw_log=raw_log, store=store, retriever=retriever,
@@ -137,6 +152,15 @@ def format_evict(result: EvictResult) -> str:
         f"evict: {result.reason}; evicted_count: {result.evicted_count}; "
         f"inserted: {len(result.inserted_ids)}; updated: {len(result.updated_ids)}; backup: {result.backup_path}"
     )
+
+
+def format_purify(result: tuple[int, int]) -> str:
+    succeeded, failed = result
+    if failed:
+        return f"purify: 已补齐 {succeeded} 条归档记忆；仍有 {failed} 条失败，已继续缓存"
+    if succeeded:
+        return f"purify: 已补齐 {succeeded} 条归档记忆"
+    return "purify: 没有待补的记忆"
 
 
 def format_search(hits: list[Hit]) -> str:
@@ -597,6 +621,8 @@ def run_repl(
                     emit(format_stats(core.stats()))
                 elif command == "/evict":
                     emit(format_evict(core.evict(force=True)))
+                elif command == "/purify":
+                    emit(format_purify(core.pager.drain_pending()))
                 elif command == "/search":
                     emit(format_search(core.search(arguments[0])) if arguments else "用法：/search <关键词>")
                 elif command == "/prompt":
@@ -656,20 +682,39 @@ def _configure_logging(cfg: LoggingCfg) -> None:
             logging.getLogger(name).setLevel(logging.WARNING)
 
 
+def _start_purify_drain_timer(pager: MemoryPager) -> threading.Event:
+    """Start the daemon periodic-drain thread; the returned Event stops it."""
+    stop_event = threading.Event()
+
+    def drain_loop() -> None:
+        while not stop_event.wait(PURIFY_DRAIN_INTERVAL_SECONDS):
+            try:
+                pager.periodic_drain()
+            except Exception as exc:
+                logger.warning("后台提纯补齐失败：%s", exc)
+
+    threading.Thread(target=drain_loop, name="purify-drain", daemon=True).start()
+    return stop_event
+
+
 def main() -> int:
     try:
         core = build_core()
         with core.store:
             _configure_logging(core.config.logging)
             set_interactive(sys.stdout.isatty())
-            run_repl(
-                core,
-                replay=20,
-                assistant_name=read_assistant_name(core.config.paths.memory_dir),
-                user_name=read_user_name(core.config.paths.memory_dir),
-                base_window=2.0,
-                snapshot_service=build_snapshot_service(core, find_repo_root()),
-            )
+            timer_stop = _start_purify_drain_timer(core.pager)
+            try:
+                run_repl(
+                    core,
+                    replay=20,
+                    assistant_name=read_assistant_name(core.config.paths.memory_dir),
+                    user_name=read_user_name(core.config.paths.memory_dir),
+                    base_window=2.0,
+                    snapshot_service=build_snapshot_service(core, find_repo_root()),
+                )
+            finally:
+                timer_stop.set()
     except (ConfigError, ContextBuildError, CoreError, StoreError, OSError) as exc:
         print(f"启动失败：{exc}", file=sys.stderr)
         return 1

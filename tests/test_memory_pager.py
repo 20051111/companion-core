@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import urllib.error
+import urllib.request
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -16,9 +19,10 @@ import pytest
 from app import memory_pager
 from app.config import load_config
 from app.embedder import FakeEmbedder
-from app.llm import FakeClient
+from app.llm import FakeClient, LLMError
 from app.memory_pager import (
     Boundary,
+    EvictResult,
     MemoryPager,
     PagerError,
     TokenEstimator,
@@ -42,21 +46,45 @@ def _config(example_yaml_path, tmp_path, *, hard=400, target=150):
 def _pager(
     tmp_path, example_yaml_path, *, responses, hard=400, target=150, vectors=None, clock=None,
     archive_backups=None, memory_dir=None, purify_instruction=PURIFY_INSTR,
+    sleep=None, probe=None, alert_callback=None, client=None, backend_overrides=None,
 ):
     cfg = _config(example_yaml_path, tmp_path, hard=hard, target=target)
     cfg = replace(cfg, paths=replace(cfg.paths, memory_dir=str(tmp_path if memory_dir is None else memory_dir)))
     if archive_backups is not None:
         cfg = replace(cfg, window=replace(cfg.window, archive_backups=archive_backups))
+    if backend_overrides is not None:
+        cfg = replace(cfg, purify_backend=replace(cfg.purify_backend, **backend_overrides))
     now = [1765121400] if clock is None else clock
     raw = RawLog(tmp_path / "raw_logs.jsonl", clock=lambda: now[0])
     store = Store(tmp_path / "episodic.db", categories=cfg.pager.categories, clock=lambda: now[0])
     embedder = FakeEmbedder(dim=8, vectors=vectors)
-    client = FakeClient(responses)
+    client = FakeClient(responses) if client is None else client
+    sleeps: list[float] = []
     pager = MemoryPager(
         raw_log=raw, store=store, embedder=embedder, client=client,
         config=cfg, clock=lambda: now[0], purify_instruction=purify_instruction,
+        sleep=sleeps.append if sleep is None else sleep, probe=probe, alert_callback=alert_callback,
     )
     return cfg, now, raw, store, embedder, client, pager
+
+
+class _ScriptedClient:
+    name = model = "scripted-fake"
+
+    def __init__(self, responses):
+        self.responses = iter(responses)
+        self.calls = 0
+        self.call_log = []
+
+    def chat(self, **kwargs):
+        self.calls += 1
+        self.call_log.append(kwargs)
+        response = next(self.responses, None)
+        if response is None:
+            pytest.fail("unexpected scripted client call")
+        if isinstance(response, Exception):
+            raise response
+        return response
 
 
 def _append_turns(raw, now, turns, *, step=60, text_size=80):
@@ -193,23 +221,39 @@ def test_d11_cross_midnight_date_stamp(tmp_path, example_yaml_path):
 
 
 def test_purify_retry_once_then_give_up(tmp_path, example_yaml_path):
-    _, now, raw, store, _, client, pager = _pager(
+    """B1.6 新语义：第二次成功即停止；三次耗尽则归档并推进游标。"""
+    sleeps = []
+    cfg, now, raw, store, _, client, pager = _pager(
         tmp_path, example_yaml_path, responses=["not json", _valid_facts()], hard=50, target=20,
+        sleep=sleeps.append,
     )
-    _append_turns(raw, now, 4, text_size=100)
-    assert not pager.evict().skipped
-    assert client.calls == 2
-    store.close()
+    with store:
+        _append_turns(raw, now, 4, text_size=100)
+        result = pager.evict()
+        assert result.skipped is result.deferred is False
+        assert client.calls == 2
+        assert sleeps == list(cfg.purify_backend.backoff_seconds[:1])
+        assert store.count() == 1
+        assert _read_archive(result.backup_path).get("pending", False) is False
 
-    _, now, raw, store, _, client, pager = _pager(
-        tmp_path / "failed", example_yaml_path, responses=["bad", "bad"], hard=50, target=20,
+    sleeps.clear()
+    cfg, now, raw, store, _, client, pager = _pager(
+        tmp_path / "failed", example_yaml_path, responses=["bad"] * 3, hard=50, target=20,
+        sleep=sleeps.append,
     )
-    _append_turns(raw, now, 4, text_size=100)
-    assert pager.evict().reason == "purify_failed"
-    assert client.calls == 2
-    assert store.count() == 0
-    assert store.get_active_cursor() == 0
-    store.close()
+    with store:
+        _append_turns(raw, now, 4, text_size=100)
+        result = pager.evict()
+        assert result.reason == "deferred"
+        assert result.deferred is True and result.skipped is False
+        assert result.evicted_count == len(raw.active_window(0)[:result.cut.cut_index])
+        assert result.inserted_ids == result.updated_ids == ()
+        archive = _read_archive(result.backup_path)
+        assert archive["pending"] is True and archive["attempts"] == 3
+        assert client.calls == 3
+        assert sleeps == list(cfg.purify_backend.backoff_seconds[:2])
+        assert store.count() == 0
+        assert store.get_active_cursor() == result.cut.cut_msg_id
 
 
 def test_dedup_threshold_boundary(tmp_path, example_yaml_path):
@@ -252,6 +296,9 @@ def test_cursor_advances_to_cut(tmp_path, example_yaml_path):
     assert pager.window_tokens() == 500
 
     result = pager.evict()
+    assert result.deferred is False
+    assert store.count() == 1
+    assert _read_archive(result.backup_path).get("pending", False) is False
     assert store.get_active_cursor() == result.cut.cut_msg_id
     assert result.cut.cut_msg_id == raw.active_window(0)[result.cut.cut_index - 1].msg_id
     assert result.cut.cut_index == 6
@@ -472,17 +519,19 @@ def test_evict_does_not_modify_raw_log(tmp_path, example_yaml_path):
 
 
 def test_purify_failure_keeps_complete_backup(tmp_path, example_yaml_path):
-    _, now, raw, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=["bad", "bad"])
+    """B1.6 新语义：三次失败后归档完整，游标推进但不入库。"""
+    _, now, raw, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=["bad"] * 3)
     with store:
         _append_turns(raw, now, 2)
         original = _raw_payloads(raw)
         result = pager.evict(force=True)
-        assert result.skipped and result.reason == "purify_failed"
+        assert result.deferred is True and result.skipped is False and result.reason == "deferred"
         [backup] = (tmp_path / "archive").iterdir()
         assert result.cut is not None
         assert result.backup_path == str(backup)
-        assert store.get_active_cursor() == store.count() == 0
-        assert client.calls == 2
+        assert store.get_active_cursor() == result.cut.cut_msg_id
+        assert store.count() == 0
+        assert client.calls == 3
         assert backup.suffix == ".json"
         archive = _read_archive(backup)
         assert archive["messages"] == original[:result.cut.cut_index]
@@ -530,8 +579,9 @@ def test_archive_prune_ignores_unrelated_names(tmp_path, example_yaml_path):
 
 
 def test_same_timestamp_does_not_overwrite_existing_backup(tmp_path, example_yaml_path):
+    """B1.6 新语义：首次 defer 推进游标；碰撞时自动补齐旧归档，不覆盖旧块。"""
     _, now, raw, store, _, client, pager = _pager(
-        tmp_path, example_yaml_path, responses=["bad", "bad", _valid_facts(), _valid_facts()],
+        tmp_path, example_yaml_path, responses=["bad"] * 3 + ["[]", _valid_facts(), _valid_facts()],
     )
     with store:
         for _ in range(2):
@@ -540,13 +590,15 @@ def test_same_timestamp_does_not_overwrite_existing_backup(tmp_path, example_yam
         ts = now[0]
         archive = tmp_path / "archive"
         first = pager.evict(force=True)
-        assert first.skipped and first.reason == "purify_failed" and first.cut is not None
-        assert store.get_active_cursor() == store.count() == 0
-        assert client.calls == 2
+        assert first.deferred is True and first.skipped is False and first.reason == "deferred"
+        assert first.cut is not None
+        assert store.get_active_cursor() == first.cut.cut_msg_id
+        assert store.count() == 0
+        assert client.calls == 3
         backup = archive / f"{ts}.json"
         assert first.backup_path == str(backup)
-        before = backup.read_bytes()
-        first_chunk = json.loads(before)["messages"]
+        before = _read_archive(backup)
+        first_chunk = before["messages"]
         assert first_chunk == _raw_payloads(raw)[:first.cut.cut_index]
 
         raw.append("user", "question")
@@ -555,10 +607,14 @@ def test_same_timestamp_does_not_overwrite_existing_backup(tmp_path, example_yam
         second_backup = archive / f"{ts}-1.json"
         assert not second.skipped and second.cut is not None
         assert second.backup_path == str(second_backup)
-        second_chunk = _raw_payloads(raw)[:second.cut.cut_index]
+        start = first.cut.cut_index
+        second_chunk = _raw_payloads(raw)[start:start + second.cut.cut_index]
         assert second_chunk != first_chunk
         assert _read_archive(second_backup)["messages"] == second_chunk
-        assert backup.read_bytes() == before
+        assert _read_archive(backup) == {
+            **before, "purify_raw": "[]", "purify_error": None, "pending": False, "drained_at": ts,
+        }
+        assert client.calls == 5
 
         now[0] += 1
         raw.append("user", "question")
@@ -700,7 +756,8 @@ def test_archive_placeholder_written_before_purify_call(tmp_path, example_yaml_p
         archive_dir.mkdir()
         (archive_dir / "1.json").write_text("{}", encoding="utf-8")
         backup = archive_dir / f"{now[0]}.json"
-        purify = pager._purify
+        # B1.6 新语义：evict 走能记录尝试次数的提纯入口。
+        purify = pager._purify_with_attempts
         seen = []
 
         def inspect_placeholder(chunk):
@@ -714,7 +771,7 @@ def test_archive_placeholder_written_before_purify_call(tmp_path, example_yaml_p
             seen.append(backup)
             return purify(chunk)
 
-        monkeypatch.setattr(pager, "_purify", inspect_placeholder)
+        monkeypatch.setattr(pager, "_purify_with_attempts", inspect_placeholder)
         result = pager.evict(force=True)
         assert not result.skipped and seen == [Path(result.backup_path)]
 
@@ -770,6 +827,7 @@ def test_clock_rollback_keeps_current_archive_within_limit(tmp_path, example_yam
 
 
 def test_purify_call_exception_records_error_and_null_raw(tmp_path, example_yaml_path, monkeypatch):
+    """B1.6 新语义：调用异常耗尽新重试上限后推进游标并缓存。"""
     cfg, now, raw, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=[_valid_facts()])
     with store:
         _append_turns(raw, now, 2)
@@ -780,13 +838,14 @@ def test_purify_call_exception_records_error_and_null_raw(tmp_path, example_yaml
 
         monkeypatch.setattr(client, "chat", fail_chat)
         result = pager.evict(force=True)
-        assert result.skipped and result.reason == "purify_failed"
-        assert client.calls == 1 + cfg.pager.purify_max_retries
+        assert result.deferred is True and result.skipped is False and result.reason == "deferred"
+        assert client.calls == cfg.purify_backend.max_attempts
         archive = _read_archive(result.backup_path)
         assert archive["purify_error"] == "RuntimeError: boom"
         assert archive["purify_raw"] is None
         assert archive["facts"] == []
-        assert store.count() == store.get_active_cursor() == 0
+        assert store.count() == 0
+        assert store.get_active_cursor() == result.cut.cut_msg_id
 
 
 def test_transaction_rollback_leaves_no_facts_in_archive(tmp_path, example_yaml_path, monkeypatch):
@@ -863,17 +922,19 @@ def test_user_facts_pass_assistant_speech_guard(tmp_path, example_yaml_path, fac
 
 
 def test_assistant_speech_failure_keeps_state_untouched(tmp_path, example_yaml_path):
+    """B1.6 新语义：仍拒绝助手发言，不改日志或入库，仅推进游标。"""
     cfg, now, raw, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=[
         json.dumps([{"fact": "助手表示届时会翻记录对账", "category": "fact", "importance": 3}]),
-    ] * 2)
+    ] * 3)
     with store:
         _append_turns(raw, now, 2)
         before_raw = raw.path.read_bytes()
         original = _raw_payloads(raw)
         result = pager.evict(force=True)
-        assert result.skipped and result.reason == "purify_failed"
-        assert client.calls == 1 + cfg.pager.purify_max_retries == 2
-        assert store.count() == store.get_active_cursor() == 0
+        assert result.deferred is True and result.skipped is False and result.reason == "deferred"
+        assert client.calls == cfg.purify_backend.max_attempts == 3
+        assert store.count() == 0
+        assert store.get_active_cursor() == result.cut.cut_msg_id
         assert raw.path.read_bytes() == before_raw
         archive = _read_archive(result.backup_path)
         assert archive["messages"] == original[:result.cut.cut_index]
@@ -884,12 +945,13 @@ def test_assistant_speech_failure_keeps_state_untouched(tmp_path, example_yaml_p
 
 
 def test_assistant_speech_retries_like_invalid_json(tmp_path, example_yaml_path):
+    """B1.6 新语义：校验失败按后端配置共尝试三次。"""
     _, _, _, _, _, client, pager = _pager(
         tmp_path, example_yaml_path,
-        responses=[json.dumps([{"fact": "AI 表示会记住", "category": "fact", "importance": 3}])] * 2,
+        responses=[json.dumps([{"fact": "AI 表示会记住", "category": "fact", "importance": 3}])] * 3,
     )
     chunk = [RawMessage(1, 1765121400, "user", "hi", ())]
-    assert pager._purify(chunk) is None and client.calls == 2
+    assert pager._purify(chunk) is None and client.calls == 3
     _, _, _, _, _, client, pager = _pager(tmp_path / "bad", example_yaml_path, responses=["not json", _valid_facts()])
     assert pager._purify(chunk) is not None and client.calls == 2
 
@@ -903,12 +965,13 @@ def test_purify_instruction_v5_fingerprint_changed():
 
 
 def test_purify_rejects_lone_surrogate_fact(tmp_path, example_yaml_path):
+    """B1.6 新语义：所有后端尝试均校验并拒绝孤立代理项。"""
     response = json.dumps([{"fact": "emoji \ud83d", "category": "fact", "importance": 3}], ensure_ascii=False)
     assert any(0xD800 <= ord(char) <= 0xDFFF for char in response)  # ensure_ascii=False keeps it raw.
-    cfg, _, _, _, _, client, pager = _pager(tmp_path, example_yaml_path, responses=[response] * 2)
+    cfg, _, _, _, _, client, pager = _pager(tmp_path, example_yaml_path, responses=[response] * 3)
     chunk = [RawMessage(1, 1765121400, "user", "hi", ())]
     assert pager._purify(chunk) is None
-    assert client.calls == 1 + cfg.pager.purify_max_retries
+    assert client.calls == cfg.purify_backend.max_attempts
     assert pager._last_purify_error.startswith("ValueError: fact contains lone surrogate")
 
     # Control: a well-formed surrogate pair (real emoji) is not touched by the guard.
@@ -923,16 +986,17 @@ def test_purify_rejects_lone_surrogate_fact(tmp_path, example_yaml_path):
 
 
 def test_evict_lone_surrogate_response_falls_back_to_purify_failed(tmp_path, example_yaml_path):
+    """B1.6 新语义：原样缓存失败响应，只推进游标，不入库。"""
     response = json.dumps([{"fact": "emoji \ud83d", "category": "fact", "importance": 3}], ensure_ascii=False)
-    cfg, now, raw, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=[response] * 2)
+    cfg, now, raw, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=[response] * 3)
     with store:
         _append_turns(raw, now, 2)
         before_raw = raw.path.read_bytes()
         result = pager.evict(force=True)
-        assert result.skipped and result.reason == "purify_failed"
+        assert result.deferred is True and result.skipped is False and result.reason == "deferred"
         assert result.backup_path and Path(result.backup_path).is_file()
-        assert client.calls == 1 + cfg.pager.purify_max_retries
-        assert store.count() == 0 and store.get_active_cursor() == 0
+        assert client.calls == cfg.purify_backend.max_attempts
+        assert store.count() == 0 and store.get_active_cursor() == result.cut.cut_msg_id
         assert raw.path.read_bytes() == before_raw
         archive = _read_archive(result.backup_path)
         assert archive["facts"] == []
@@ -961,3 +1025,455 @@ def test_atomic_write_json_is_byte_identical_for_clean_text(tmp_path):
         assert actual.read_bytes() == expected.read_bytes(), index
         assert json.loads(actual.read_text(encoding="utf-8"))["purify_raw"] == sample
         assert list(tmp_path.glob("*.tmp")) == []
+
+
+def _seed_pending(archive, name, *, archived_at, text="deferred user", deferred_at=None):
+    archive.mkdir(exist_ok=True)
+    path = archive / name
+    payload = {
+        "archived_at": archived_at, "pending": True, "attempts": 1,
+        "deferred_at": archived_at if deferred_at is None else deferred_at,
+        "messages": [
+            {"msg_id": 1, "ts": archived_at - 2, "role": "user", "text": text, "media_refs": ["a.png"]},
+            {"msg_id": 2, "ts": archived_at - 1, "role": "assistant", "text": "reply", "media_refs": []},
+        ],
+        "facts": [], "purify_raw": None, "purify_error": "offline",
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("kind", ["auth", "quota", "region", "not_found"])
+def test_non_retryable_purification_errors_defer_without_sleep(tmp_path, example_yaml_path, kind):
+    sleeps = []
+    client = _ScriptedClient([LLMError("unavailable", kind=kind), _valid_facts()])
+    _, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[], client=client, sleep=sleeps.append,
+    )
+    with store:
+        _append_turns(raw, now, 2)
+        result = pager.evict(force=True)
+        assert result.deferred is True and result.reason == "deferred" and result.skipped is False
+        assert store.get_active_cursor() == result.cut.cut_msg_id and store.count() == 0
+        assert client.calls == 1 and sleeps == []
+        archive = _read_archive(result.backup_path)
+        assert archive["pending"] is True and archive["attempts"] == 1
+        assert archive["last_error"] == f"LLMError: {kind}"
+        assert archive["last_error_detail"] == "unavailable"
+
+
+def test_purification_uses_last_delay_when_backoff_is_shorter(tmp_path, example_yaml_path):
+    sleeps = []
+    _, now, raw, store, _, client, pager = _pager(
+        tmp_path, example_yaml_path, responses=["bad"] * 4, sleep=sleeps.append,
+        backend_overrides={"max_attempts": 4, "backoff_seconds": (0.125,)},
+    )
+    with store:
+        _append_turns(raw, now, 2)
+        result = pager.evict(force=True)
+        assert result.deferred is True and client.calls == 4
+        assert sleeps == [0.125] * 3
+        assert _read_archive(result.backup_path)["attempts"] == 4
+
+
+def test_drain_reads_archive_only_and_does_not_replay_completed_work(tmp_path, example_yaml_path, monkeypatch):
+    client = _ScriptedClient([LLMError("offline", kind="auth"), _valid_facts()])
+    _, now, raw, store, _, _, pager = _pager(tmp_path, example_yaml_path, responses=[], client=client)
+    with store:
+        raw.append("user", "影像\n说明", media_refs=["a.png"])
+        now[0] += 60
+        raw.append("assistant", "收到")
+        _append_turns(raw, now, 1)
+        raw_before = raw.path.read_bytes()
+        result = pager.evict(force=True)
+        archived = _read_archive(result.backup_path)
+        cursor = result.cut.cut_msg_id
+        assert store.get_active_cursor() == cursor and pager.pending_count() == 1
+        assert archived["pending"] is True and store.count() == 0
+
+        def forbid_raw_read(*args):
+            pytest.fail("drain must reconstruct the chunk only from the pending archive")
+
+        monkeypatch.setattr(raw, "active_window", forbid_raw_read)
+        monkeypatch.setattr(raw, "read_all", forbid_raw_read)
+        now[0] += 100
+        assert pager.drain_pending() == (1, 0)
+        assert pager.pending_count() == 0 and store.get_active_cursor() == cursor
+        assert client.call_log[-1]["user_text"] == "[user] 影像\n说明\n[assistant] 收到"
+        drained = _read_archive(result.backup_path)
+        assert drained["pending"] is False and drained["drained_at"] == now[0]
+        assert drained["purify_raw"] == _valid_facts() and drained["purify_error"] is None
+        [fact] = drained["facts"]
+        [memory] = store.all_memories()
+        assert fact["inserted_id"] == memory.id and fact["stamped"] == memory.fact_text
+        assert memory.created_at == archived["messages"][0]["ts"]
+        assert memory.fact_text == pager._stamp_date("user fact 0", memory.created_at)
+        drained_before = Path(result.backup_path).read_bytes()
+
+        assert pager.drain_pending() == (0, 0)
+        assert client.calls == 2 and store.count() == 1
+        assert store.get_active_cursor() == cursor and raw.path.read_bytes() == raw_before
+        assert Path(result.backup_path).read_bytes() == drained_before
+
+
+def test_drain_failure_adds_attempts_and_preserves_deferred_at(tmp_path, example_yaml_path):
+    sleeps = []
+    detail = "offline " * 100
+    client = _ScriptedClient([LLMError("not signed in", kind="auth"), "bad", "bad",
+                              LLMError(detail, kind="api_error")])
+    cfg, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[], client=client, sleep=sleeps.append,
+    )
+    with store:
+        _append_turns(raw, now, 2)
+        result = pager.evict(force=True)
+        before = _read_archive(result.backup_path)
+        assert before["attempts"] == 1 and before["deferred_at"] == now[0]
+        now[0] += 60
+        assert pager.drain_pending() == (0, 1)
+        assert client.calls == 4 and sleeps == list(cfg.purify_backend.backoff_seconds[:2])
+        assert pager.pending_count() == 1 and store.count() == 0
+        assert store.get_active_cursor() == result.cut.cut_msg_id
+        assert _read_archive(result.backup_path) == {
+            **before, "attempts": 4, "last_error": "LLMError: api_error", "last_error_detail": detail[:500],
+            "purify_raw": None, "purify_error": f"LLMError: {detail}",
+        }
+
+
+def test_drain_orders_by_archived_at_then_numeric_name(tmp_path, example_yaml_path, caplog):
+    client = _ScriptedClient(["[]"] * 4)
+    _, now, _, store, _, _, pager = _pager(tmp_path, example_yaml_path, responses=[], client=client)
+    with store:
+        archive = tmp_path / "archive"
+        for name, age, label in (
+            ("9-10.json", 100, "suffix 10"), ("9-2.json", 100, "suffix 2"),
+            ("1.json", 0, "last"), ("500.json", 200, "first"),
+        ):
+            _seed_pending(archive, name, archived_at=now[0] - age, text=label)
+        (archive / "2.json").write_bytes(b"invalid JSON")
+        (archive / "3.json").write_bytes(b"[]")
+        ignored = _seed_pending(archive, "pending.json", archived_at=now[0])
+        assert pager.pending_count() == 4
+        assert pager.drain_pending() == (4, 0)
+        assert [call["user_text"] for call in client.call_log] == [
+            f"[user] {label}\n[assistant] reply" for label in ("first", "suffix 2", "suffix 10", "last")
+        ]
+        assert pager.pending_count() == 0 and _read_archive(ignored)["pending"] is True
+        assert all(name in caplog.text for name in ("2.json", "3.json"))
+
+
+def test_defer_writes_pending_before_cursor_and_preserves_messages(tmp_path, example_yaml_path, monkeypatch):
+    client = _ScriptedClient([LLMError("offline", kind="auth")])
+    _, now, raw, store, _, _, pager = _pager(tmp_path, example_yaml_path, responses=[], client=client)
+    with store:
+        raw.append("user", "图片\n说明", media_refs=["a.png"])
+        raw.append("assistant", "收到")
+        _append_turns(raw, now, 1)
+        backfill = pager._backfill
+        serialized = []
+
+        def inspect_backfill(path, **kwargs):
+            assert store.get_active_cursor() == 0
+            serialized.append(json.dumps(_read_archive(path)["messages"], ensure_ascii=False).encode("utf-8"))
+            backfill(path, **kwargs)
+            assert store.get_active_cursor() == 0 and _read_archive(path)["pending"] is True
+
+        monkeypatch.setattr(pager, "_backfill", inspect_backfill)
+        result = pager.evict(force=True)
+        assert serialized == [json.dumps(_read_archive(result.backup_path)["messages"],
+                                         ensure_ascii=False).encode("utf-8")]
+        assert store.get_active_cursor() == result.cut.cut_msg_id
+
+
+def test_failed_pending_backfill_does_not_advance_cursor(tmp_path, example_yaml_path, monkeypatch):
+    client = _ScriptedClient([LLMError("offline", kind="auth")])
+    _, now, raw, store, _, _, pager = _pager(tmp_path, example_yaml_path, responses=[], client=client)
+    with store:
+        _append_turns(raw, now, 2)
+        before = pager.window_tokens()
+        write_json = pager._atomic_write_json
+
+        def fail_pending(path, payload, *, replace_existing):
+            if replace_existing:
+                assert payload["pending"] is True
+                raise OSError("injected pending write failure")
+            return write_json(path, payload, replace_existing=replace_existing)
+
+        monkeypatch.setattr(pager, "_atomic_write_json", fail_pending)
+        with pytest.raises(PagerError, match="injected pending write failure"):
+            pager.evict(force=True)
+        assert pager.window_tokens() == before and store.get_active_cursor() == store.count() == 0
+        [path] = (tmp_path / "archive").iterdir()
+        assert _read_archive(path)["messages"] == _raw_payloads(raw)[:2]
+        assert pager.pending_count() == 0
+
+
+def test_cursor_transaction_failure_keeps_durable_pending_archive(tmp_path, example_yaml_path):
+    client = _ScriptedClient([LLMError("offline", kind="auth")])
+    _, now, raw, store, _, _, pager = _pager(tmp_path, example_yaml_path, responses=[], client=client)
+    with store:
+        _append_turns(raw, now, 2)
+        store._conn.execute("""
+            CREATE TRIGGER fail_cursor BEFORE INSERT ON system_state
+            BEGIN SELECT RAISE(ABORT, 'injected cursor failure'); END
+        """)
+        with pytest.raises(PagerError, match="injected cursor failure"):
+            pager.evict(force=True)
+        assert store._conn.in_transaction is False
+        assert store.get_active_cursor() == store.count() == 0
+        [path] = (tmp_path / "archive").iterdir()
+        assert _read_archive(path)["pending"] is True
+        assert _read_archive(path)["messages"] == _raw_payloads(raw)[:2]
+
+
+def test_drain_rolls_back_partial_facts_and_continues(tmp_path, example_yaml_path, monkeypatch):
+    client = _ScriptedClient([_valid_facts(2), "[]"])
+    _, now, _, store, embedder, _, pager = _pager(tmp_path, example_yaml_path, responses=[], client=client)
+    with store:
+        archive = tmp_path / "archive"
+        failed = _seed_pending(archive, "1.json", archived_at=now[0] - 1)
+        succeeded = _seed_pending(archive, "2.json", archived_at=now[0])
+        original = failed.read_bytes()
+        store.set_active_cursor(7)
+        embed = embedder.embed
+
+        def fail_second(texts):
+            if texts[0].endswith("user fact 1"):
+                raise RuntimeError("injected drain failure")
+            return embed(texts)
+
+        monkeypatch.setattr(embedder, "embed", fail_second)
+        assert pager.drain_pending() == (1, 1)
+        assert store.count() == 0 and store.get_active_cursor() == 7
+        assert failed.read_bytes() == original and _read_archive(succeeded)["pending"] is False
+
+
+@pytest.mark.parametrize("probe_result", [True, False, RuntimeError("probe failed")])
+def test_periodic_drain_gates_backend_calls(tmp_path, example_yaml_path, probe_result, caplog):
+    probes = []
+
+    def probe():
+        probes.append(True)
+        if isinstance(probe_result, Exception):
+            raise probe_result
+        return probe_result
+
+    _, now, _, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=[_valid_facts()], probe=probe)
+    with store:
+        _seed_pending(tmp_path / "archive", "1.json", archived_at=now[0])
+        success = int(probe_result is True)
+        assert pager.periodic_drain() == (success, 0)
+        assert probes == [True] and client.calls == store.count() == success
+        assert pager.pending_count() == 1 - success
+        if isinstance(probe_result, Exception):
+            assert "probe failed" in caplog.text
+
+
+@pytest.mark.parametrize(("error", "reachable"), [
+    (None, True),
+    (urllib.error.HTTPError("https://unused.invalid", 403, "forbidden", {}, None), True),
+    (urllib.error.URLError("offline"), False), (OSError("offline"), False),
+    (TimeoutError("timed out"), False), (RuntimeError("test network disabled"), False),
+])
+def test_default_connectivity_probe_classifies_transport(monkeypatch, error, reachable, caplog):
+    requests = []
+
+    def fake_urlopen(request, *, timeout):
+        requests.append((request.get_method(), request.full_url, request.data, request.headers, timeout))
+        if error is not None:
+            raise error
+        return nullcontext()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    assert memory_pager.default_connectivity_probe() is reachable
+    assert requests == [("POST", "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+                         b"{}", {"Content-type": "application/json"}, 10.0)]
+    if isinstance(error, RuntimeError):
+        assert "test network disabled" in caplog.text
+
+
+def test_pending_alert_threshold_and_callback_isolation(tmp_path, example_yaml_path, caplog):
+    messages = []
+
+    def alert(message):
+        messages.append(message)
+        raise RuntimeError("injected alert failure")
+
+    error = LLMError("offline", kind="auth")
+    client = _ScriptedClient([error] * 10)
+    _, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[], client=client, alert_callback=alert,
+    )
+    with store:
+        for index in range(1, memory_pager.PENDING_ALERT_COUNT):
+            _seed_pending(tmp_path / "archive", f"{index}.json", archived_at=now[0])
+        _append_turns(raw, now, 2)
+        result = pager.evict(force=True)
+        # Its pre-evict drain sees four recent archives and does not alert.
+        assert client.calls == 5 and result.deferred is True
+        assert pager.pending_count() == 5
+        assert messages == ["记忆提纯仍有 5 条归档待补齐，最老已等待 0.1 小时。"]
+        assert pager.drain_pending() == (0, 5)
+        assert client.calls == 10
+        assert messages == [messages[0]] * 2
+        assert "injected alert failure" in caplog.text
+
+
+@pytest.mark.parametrize("keep", [1, 2])
+def test_archive_prune_keeps_pending_outside_completed_quota(tmp_path, example_yaml_path, keep):
+    client = _ScriptedClient([LLMError("offline", kind="auth"), _valid_facts()])
+    _, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[], client=client, archive_backups=keep,
+    )
+    with store:
+        archive = tmp_path / "archive"
+        pending = _seed_pending(archive, "100.json", archived_at=now[0])
+        for ts in (1, 2, 3):
+            (archive / f"{ts}.json").write_text("{}", encoding="utf-8")
+        unreadable = archive / "4.json"
+        unreadable.write_text("not json", encoding="utf-8")
+        _append_turns(raw, now, 2)
+        result = pager.evict(force=True)
+        assert result.deferred is False and store.count() == 1
+        assert _read_archive(pending)["pending"] is True and _read_archive(pending)["attempts"] == 2
+        assert set(archive.iterdir()) == {
+            pending, unreadable, Path(result.backup_path), *(archive / f"{ts}.json" for ts in range(4 - keep, 4)),
+        }
+
+
+def test_empty_archive_and_evict_result_defaults(tmp_path, example_yaml_path):
+    _, _, _, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=["[]"])
+    with store:
+        assert pager.drain_pending() == (0, 0) and pager.pending_count() == client.calls == 0
+        assert not (tmp_path / "archive").exists()
+        result = EvictResult(cut=None, evicted_count=0, inserted_ids=(), updated_ids=(), skipped=True,
+                             reason="no_boundary", backup_path=None)
+        assert result.deferred is False
+
+
+def test_pre_evict_drain_error_is_isolated(tmp_path, example_yaml_path, monkeypatch, caplog):
+    _, now, raw, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=[_valid_facts()])
+    with store:
+        calls = []
+
+        def fail_drain():
+            calls.append(True)
+            raise RuntimeError("injected drain error")
+
+        monkeypatch.setattr(pager, "drain_pending", fail_drain)
+        assert pager.evict().reason == "below_threshold" and calls == []
+        assert pager.evict(force=True).reason == "no_boundary" and calls == [True]
+        _append_turns(raw, now, 2)
+        result = pager.evict(force=True)
+        assert result.reason == "ok" and result.deferred is False
+        assert calls == [True, True] and client.calls == store.count() == 1
+        assert "injected drain error" in caplog.text
+
+
+def test_d3_offline_defer_shrinks_window_and_recovers(tmp_path, example_yaml_path):
+    sleeps, alerts = [], []
+    client = _ScriptedClient([LLMError("network offline", kind="api_error")] * 3)
+    cfg, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[], client=client, sleep=sleeps.append,
+        alert_callback=alerts.append, probe=lambda: False,
+    )
+    with store:
+        _append_turns(raw, now, 2)
+        before = pager.window_tokens()
+        result = pager.evict(force=True)
+        assert result.deferred is True and result.reason == "deferred"
+        assert client.calls == 3 and sleeps == list(cfg.purify_backend.backoff_seconds[:2])
+        assert _read_archive(result.backup_path)["pending"] is True
+        cursor = result.cut.cut_msg_id
+        assert store.get_active_cursor() == cursor and store.count() == 0
+        [user, assistant] = raw.active_window(cursor)
+        assert pager.window_tokens() == pager._estimator(user.text) + pager._estimator(assistant.text) < before
+
+        now[0] += memory_pager.PENDING_ALERT_AGE_SECONDS
+        assert pager.periodic_drain() == (0, 0) and alerts == []
+        now[0] += 360
+        assert pager.periodic_drain() == (0, 0) and client.calls == 3
+        assert alerts == ["记忆提纯仍有 1 条归档待补齐，最老已等待 24.1 小时。"]
+
+        pager._client = _ScriptedClient([_valid_facts()])
+        assert pager.drain_pending() == (1, 0)
+        assert pager._client.calls == 1 and pager.pending_count() == 0
+        assert store.get_active_cursor() == cursor and store.count() == 1
+
+
+import yaml
+
+from app import cli_chat
+from app.llm import AgyCliClient, GeminiClient, OpenAICompatClient
+from app.prompts import PURIFY_AGY_TAIL
+from tests.test_core import _write_profiles
+
+
+@pytest.fixture
+def build_core_with_purify_config(tmp_path, example_yaml_path, monkeypatch):
+    profiles = tmp_path / "profiles"
+    _write_profiles(profiles)
+    cfg = yaml.safe_load(example_yaml_path.read_text(encoding="utf-8"))
+    cfg["paths"] = {"memory_dir": str(profiles), "db_path": str(tmp_path / "episodic.db")}
+    cfg["api_keys"].update(gemini="unused-test-key", glm="unused-test-key")
+    cfg["models"].update(main_chat="test-main", fast_worker_a="test-purify")
+    cfg["purify_backend"]["workdir"] = str(tmp_path / "agy-workdir")
+
+    def blocked(*args, **kwargs):
+        pytest.fail("Wiring tests must not construct FastEmbed or call a real chat client")
+
+    monkeypatch.setattr(cli_chat, "FastEmbedEmbedder", blocked)
+    for client_type in (AgyCliClient, GeminiClient, OpenAICompatClient):
+        monkeypatch.setattr(client_type, "chat", blocked)
+
+    def build(*, effort=None, **backend_overrides):
+        if effort is not None:
+            cfg["models"]["fast_worker_a_effort"] = effort
+        cfg["purify_backend"].update(backend_overrides)
+        path = tmp_path / "config.yaml"
+        path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        return cli_chat.build_core(path, embedder=FakeEmbedder(8))
+
+    return build
+
+
+def test_build_core_wires_agy_cli_purify_client(build_core_with_purify_config):
+    core = build_core_with_purify_config()
+    with core.store:
+        assert isinstance(core.purify_client, AgyCliClient)
+        assert core.pager._client is core.purify_client
+        # AgyCliClient 未暴露公开 model，用 _model 等价断言（L2 已核实）
+        assert core.purify_client._model == core.config.models.fast_worker_a == "test-purify"
+        assert core.config.purify_backend.kind == "agy_cli"
+
+
+def test_build_core_wires_agy_cli_effort_and_tail(build_core_with_purify_config):
+    core = build_core_with_purify_config(effort="medium")
+    with core.store:
+        assert core.purify_client._effort == "medium"
+        assert core.purify_client._tail == PURIFY_AGY_TAIL
+        assert PURIFY_AGY_TAIL not in core.pager._purify_instruction
+        assert core.pager._purify_instruction_sha == "13649610bc7a"
+
+
+def test_build_core_wires_agy_cli_workdir_and_timeouts(build_core_with_purify_config):
+    core = build_core_with_purify_config(command="test-agy", timeout_seconds=42, print_timeout="30s")
+    with core.store:
+        assert str(core.purify_client._workdir) == core.config.purify_backend.workdir
+        assert core.purify_client._timeout_seconds == core.config.purify_backend.timeout_seconds
+        assert core.purify_client._print_timeout == core.config.purify_backend.print_timeout
+        assert core.purify_client._command == (core.config.purify_backend.command,)
+
+
+def test_build_core_wires_agy_cli_openai_kind_still_selectable(build_core_with_purify_config):
+    core = build_core_with_purify_config(kind="openai")
+    with core.store:
+        assert isinstance(core.purify_client, OpenAICompatClient)
+        assert core.purify_client.model == "test-purify"
+
+
+def test_build_core_wires_agy_cli_pager_has_alert_callback(build_core_with_purify_config):
+    core = build_core_with_purify_config()
+    with core.store:
+        assert core.pager._alert_callback is not None
+        assert callable(core.pager._alert_callback)

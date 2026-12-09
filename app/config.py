@@ -41,6 +41,7 @@ class EndpointsCfg:
 class ModelsCfg:
     main_chat: str
     fast_worker_a: str
+    fast_worker_a_effort: str
     fast_worker_b: str
     main_chat_protocol: str
     disable_thinking_kwargs: bool
@@ -89,6 +90,17 @@ class PagerCfg:
 
 
 @dataclass(frozen=True, slots=True)
+class PurifyBackendCfg:
+    kind: str
+    command: str
+    workdir: str
+    timeout_seconds: int
+    print_timeout: str
+    max_attempts: int
+    backoff_seconds: tuple[float, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class LoggingCfg:
     level: str
     format: str
@@ -118,6 +130,7 @@ class Config:
     window: WindowCfg
     retrieval: RetrievalCfg
     pager: PagerCfg
+    purify_backend: PurifyBackendCfg
     logging: LoggingCfg
     timezone: str
     qq: QQCfg
@@ -178,9 +191,14 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
     if kind is str:
         if not isinstance(value, str):
             raise ConfigError(f"{path}: expected a string")
-        if path in {"models.embedding", "window.token_estimator", "window.tiktoken_encoding", "timezone"}:
-            if not value.strip():
-                raise ConfigError(f"{path}: expected a non-empty string")
+        if path in {
+            "models.embedding", "window.token_estimator", "window.tiktoken_encoding", "timezone",
+            "models.fast_worker_a_effort", "purify_backend.command", "purify_backend.workdir",
+            "purify_backend.print_timeout",
+        } and not value.strip():
+            raise ConfigError(f"{path}: expected a non-empty string")
+        if path == "purify_backend.kind" and value not in ("openai", "agy_cli"):
+            raise ConfigError(f"{path}: must be 'openai' or 'agy_cli'")
         if path == "qq.onebot_ws_url":
             if not value.strip():
                 raise ConfigError(f"{path}: expected a non-empty string")
@@ -192,7 +210,7 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
             value = value.upper()
             if value not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
                 raise ConfigError(f"{path}: expected DEBUG, INFO, WARNING, ERROR, or CRITICAL")
-        if path.startswith("paths.") or (path == "logging.file" and value):
+        if path.startswith("paths.") or path == "purify_backend.workdir" or (path == "logging.file" and value):
             try:
                 candidate = Path(value)
                 if not candidate.is_absolute():
@@ -210,6 +228,8 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
         if isinstance(value, bool) or not isinstance(value, int):
             raise ConfigError(f"{path}: expected an integer")
         minimum = 1 if path.startswith("window.") or path == "retrieval.recency_half_life_days" else 0
+        if path in {"purify_backend.timeout_seconds", "purify_backend.max_attempts"}:
+            minimum = 1
         if value < minimum:
             raise ConfigError(f"{path}: must be at least {minimum}")
         return value
@@ -246,6 +266,22 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
             if not isinstance(item, str) or not item.strip():
                 raise ConfigError(f"{path}[{index}]: expected a non-empty string")
         return tuple(value)
+
+    if kind == tuple[float, ...]:
+        if not isinstance(value, list) or not value:
+            raise ConfigError(f"{path}: expected a non-empty list")
+        numbers = []
+        for index, item in enumerate(value):
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                raise ConfigError(f"{path}[{index}]: expected a number")
+            try:
+                number = float(item)
+            except OverflowError as exc:
+                raise ConfigError(f"{path}[{index}]: must be a finite number >= 0") from exc
+            if not math.isfinite(number) or number < 0:
+                raise ConfigError(f"{path}[{index}]: must be a finite number >= 0")
+            numbers.append(number)
+        return tuple(numbers)
 
     raise TypeError(f"{path}: unsupported schema type {kind}")
 

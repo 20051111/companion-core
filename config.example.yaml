@@ -32,7 +32,8 @@ endpoints:
 # ---------- 模型路由 ----------
 models:
   main_chat: ""                 # 主对话（Gemini 4 Hydrogen）真实 model id —— S6 实测回填
-  fast_worker_a: ""             # 重文本代谢（GLM-5.4）真实 model id —— S6 实测回填
+  fast_worker_a: ""             # 重文本提纯使用的真实模型标识，按所用后端填写
+  fast_worker_a_effort: high     # agy CLI 的 --effort 值，按所用模型填写，例如 high
   fast_worker_b: ""             # 高频嗅探/灾备（MiniMax-M4）真实 model id —— S6 实测回填
   main_chat_protocol: google   # 主对话协议：google（原生 SDK，默认，支持全模态）| openai（任意 OpenAI 兼容 /chat/completions，此时 endpoints.gemini 必填）
   disable_thinking_kwargs: true # openai 协议下是否传 reasoning_effort="none" + extra_body.thinking.disabled；严格服务商拒绝未知字段时改 false
@@ -78,6 +79,16 @@ pager:
   dedup_threshold: 0.88         # 高于此值执行状态覆盖更新，否则插入新记录
   purify_max_retries: 1         # 提纯 JSON 解析失败重试次数（D4）
   categories: [fact, principle, lesson]
+
+# ---------- 提纯后端 ----------
+purify_backend:                  # 提纯客户端与失败重试配置
+  kind: agy_cli                  # 后端类型：agy_cli 或 openai；不是自动回退选项
+  command: agy                   # agy CLI 命令名或可执行文件路径，原样传入
+  workdir: data/agy_workdir      # 持久隔离的工作目录与 HOME，相对路径按仓库根解析
+  timeout_seconds: 330           # Python 等待子进程的超时秒数，整数 >= 1
+  print_timeout: "5m"            # agy 自身的 --print-timeout，非空时长字符串
+  max_attempts: 3                # 最大尝试次数（含首次），整数 >= 1
+  backoff_seconds: [5, 20]        # 重试之间的等待秒数，非空的有限非负数字列表
 
 # ---------- 日志（D9：全项目 stdlib logging，禁止第三方日志库） ----------
 logging:
