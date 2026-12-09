@@ -16,11 +16,13 @@ from zoneinfo import ZoneInfo
 
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from app.cli_chat import format_evict, format_history, format_prompt, format_search, format_stats
+from app.cli_chat import build_snapshot_service, format_evict, format_history, format_prompt, format_search, format_stats
+from app.commands import CommandRegistry, CommandSpec, build_default_registry
 from app.core import CoreError, split_bubbles
 from app.llm import LLMError
 from app.rawlog import RawLogError
 from app.session import TurnCoordinator
+from app.snapshot import SnapshotService
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +43,7 @@ class QQGateway:
         rng=None,
         ws_factory=None,
         downloader=None,
+        snapshot_service: SnapshotService | None = None,
     ) -> None:
         self._core = core
         self._cfg = cfg
@@ -81,6 +84,12 @@ class QQGateway:
             on_reply=self._on_reply,
             on_error=self._on_error,
         )
+        # The existing QQ entry point need not know about individual commands.
+        if snapshot_service is None:
+            snapshot_service = build_snapshot_service(core, Path(__file__).resolve().parents[2])
+        self._snapshot_service = snapshot_service
+        self._commands: CommandRegistry = build_default_registry(self._handle_snapshot)
+        logger.info("snapshot: %s", "已配置" if snapshot_service is not None and snapshot_service.is_configured else "未配置")
 
     @property
     def config(self):
@@ -300,10 +309,48 @@ class QQGateway:
                 self._send(target, _EXIT_NOTICE)
                 self._schedule_stop()
                 return ""
+            spec = self._commands.get(command)
+            if spec is not None:
+                return self._dispatch(spec, target, argument)
             return f"未知命令：{command}"
         except (CoreError, LLMError, RawLogError):
             logger.warning("QQ command failed: %s", command, exc_info=True)
             return _TURN_ERROR
+
+    def _dispatch(self, spec: CommandSpec, target: tuple[str, int], argument: str) -> str:
+        if spec.name == "/snapshot":
+            return self._handle_snapshot(argument, target=target)
+        return spec.handler(argument)
+
+    def _handle_snapshot(self, argument: str, *, target: tuple[str, int] | None = None) -> str:
+        argument = argument.strip().lower()
+        if argument not in {"dry", ""}:
+            return "用法：/snapshot [dry]"
+        service = self._snapshot_service
+        if service is None:
+            return "未配置：缺少 data/snapshot.json"
+        if target is None:
+            return service.run(argument == "dry")
+
+        acknowledged = threading.Event()
+
+        def on_done(text: str) -> None:
+            acknowledged.wait()
+            self._send(target, text)
+
+        try:
+            receipt = service.run(argument == "dry", on_done=on_done)
+            if receipt != "快照生成中…":
+                return receipt
+            # As with /exit, the handler can send the receipt directly. Only
+            # release the completion callback after sending it to this target.
+            self._send(target, receipt)
+            return ""
+        except Exception:
+            logger.warning("snapshot: 无法执行指令")
+            return _TURN_ERROR
+        finally:
+            acknowledged.set()
 
     def _send_locked(self, target: tuple[str, int], text: str) -> None:
         """Send one action with _ws_lock held by the caller."""
