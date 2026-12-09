@@ -829,3 +829,74 @@ def test_model_field_prefers_client_model_attribute(tmp_path, example_yaml_path)
         pager._client = client
         second = pager.evict(force=True)
         assert _read_archive(second.backup_path)["model"] == "m"
+
+
+@pytest.mark.parametrize("fact", [
+    "助手表示届时会翻记录对账",
+    "assistant 会翻记录对账",
+    "AI 表示会记住",
+])
+def test_assistant_speech_facts_are_rejected(tmp_path, example_yaml_path, fact):
+    response = json.dumps([
+        {"fact": f"[2020-01-01] {fact}", "category": "fact", "importance": 3},
+        {"fact": "[2020-01-01] 用户喜欢在冬天看雪", "category": "fact", "importance": 3},
+    ])
+    _, _, _, _, _, _, pager = _pager(tmp_path, example_yaml_path, responses=[response])
+    assert pager._purify([RawMessage(1, 1765121400, "user", "hi", ())]) is None
+
+
+@pytest.mark.parametrize("fact", [
+    "用户向 AI 承诺：那趟看雪旅行会带上 AI",
+    "用户承诺带助手一起去看雪",
+    "用户与助手相处亲昵，会称助手为宝宝",
+    "用户认为 AI 时代老师讲课不如 LLM 讲得明白",
+    "双方约定 assistant 要提醒用户复习并抽查",
+    "用户希望助手提醒其复习",
+    "蛋白质组学老师的办公室在生命楼 D214",
+])
+def test_user_facts_pass_assistant_speech_guard(tmp_path, example_yaml_path, fact):
+    response = json.dumps([{"fact": fact, "category": "fact", "importance": 3}])
+    _, _, _, _, _, _, pager = _pager(tmp_path, example_yaml_path, responses=[response])
+    normalized, raw = pager._purify([RawMessage(1, 1765121400, "user", "hi", ())])
+    assert normalized == [{"fact": fact, "category": "fact", "importance": 3}]
+    assert raw == response
+
+
+def test_assistant_speech_failure_keeps_state_untouched(tmp_path, example_yaml_path):
+    cfg, now, raw, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=[
+        json.dumps([{"fact": "助手表示届时会翻记录对账", "category": "fact", "importance": 3}]),
+    ] * 2)
+    with store:
+        _append_turns(raw, now, 2)
+        before_raw = raw.path.read_bytes()
+        original = _raw_payloads(raw)
+        result = pager.evict(force=True)
+        assert result.skipped and result.reason == "purify_failed"
+        assert client.calls == 1 + cfg.pager.purify_max_retries == 2
+        assert store.count() == store.get_active_cursor() == 0
+        assert raw.path.read_bytes() == before_raw
+        archive = _read_archive(result.backup_path)
+        assert archive["messages"] == original[:result.cut.cut_index]
+        assert archive["facts"] == []
+        assert isinstance(archive["purify_error"], str) and archive["purify_error"]
+        assert "assistant speech in fact" in archive["purify_error"]
+        assert archive["purify_raw"] == json.dumps([{"fact": "助手表示届时会翻记录对账", "category": "fact", "importance": 3}])
+
+
+def test_assistant_speech_retries_like_invalid_json(tmp_path, example_yaml_path):
+    _, _, _, _, _, client, pager = _pager(
+        tmp_path, example_yaml_path,
+        responses=[json.dumps([{"fact": "AI 表示会记住", "category": "fact", "importance": 3}])] * 2,
+    )
+    chunk = [RawMessage(1, 1765121400, "user", "hi", ())]
+    assert pager._purify(chunk) is None and client.calls == 2
+    _, _, _, _, _, client, pager = _pager(tmp_path / "bad", example_yaml_path, responses=["not json", _valid_facts()])
+    assert pager._purify(chunk) is not None and client.calls == 2
+
+
+def test_purify_instruction_v5_fingerprint_changed():
+    from app.cli_chat import PURIFY_INSTRUCTION
+
+    assert hashlib.sha256(PURIFY_INSTRUCTION.encode("utf-8")).hexdigest()[:12] != "33f2b3fb4b48"
+    assert "双方约定要写成「双方约定……」，不要弱化成「用户希望……」。" in PURIFY_INSTRUCTION
+    assert "严禁记录 [assistant] 的任何表述、承诺、反应或后续行为" in PURIFY_INSTRUCTION

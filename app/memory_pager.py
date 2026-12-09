@@ -90,6 +90,11 @@ class EvictResult:
 
 _REDATED_FACT = re.compile(r"^\[\d{4}-\d{2}-\d{2}\]\s*")
 _ARCHIVE_NAME = re.compile(r"(\d+)(?:-(\d+))?\.json")
+_ASSISTANT_SPEECH = re.compile(
+    r"(?:^|[，,；;、。：:（(])\s*(?:assistant|助手|AI)\s*(?:表示|承诺|说|说到|提到|回应|回答|保证|宣称|附和|吐槽|答应|开玩笑|补充)",
+    re.IGNORECASE,
+)
+_ASSISTANT_SUBJECT = re.compile(r"^\s*(?:assistant|助手|AI)\s*(?!时代|技术|工具|模型|发展)", re.IGNORECASE)
 
 
 def boundary_score(dt_seconds: float, cosine_adj: float, *, gap_cap_seconds: int) -> float:
@@ -239,6 +244,8 @@ class MemoryPager:
                     fact = _REDATED_FACT.sub("", fact).strip()
                     if not fact:
                         raise ValueError("fact must contain text after its date prefix")
+                    if _ASSISTANT_SPEECH.search(fact) or _ASSISTANT_SUBJECT.search(fact):
+                        raise ValueError(f"assistant speech in fact: {fact}")
                     if category not in self._config.pager.categories:
                         raise ValueError("invalid fact category")
                     if isinstance(importance, bool) or not isinstance(importance, int) or not 1 <= importance <= 5:
