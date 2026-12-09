@@ -143,3 +143,32 @@ zip 里没有 `.git`，后续对齐时本地改动在 `git status` 里是未跟�
 | LLBot 掉线 | §4 重新扫码；网关会按 1→2→4…→60s 自动重连 |
 | 小号被风控 | LLBot 官方口径：解除限制后重新登录；**勿与大号同 IP/设备** |
 | WebUI 403「Token 校验失败」 | 哈希算错或锁了，等 1 小时 |
+
+## 7. 提纯后端 agy CLI（neon）部署前自检
+
+v0.2 B1.6 起提纯（换页时的记忆提炼）**只走 Antigravity CLI（`agy`）上的 `gemini-4-neon-medium`**，不做双模型回退：网络不通就攒着（`memory\archive\*.json` 标 `pending`），联通后由 `/purify` 或后台定时器一口气补齐。
+
+**启用前必须全绿**（在服务器仓库根、以**运行网关的同一账号**执行）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File deploy\windows\agy_deploy_check.ps1
+```
+
+脚本只读，逐项输出 `[OK]` / `[FAIL]`，末行给出 `VERDICT: READY` / `NOT READY`。它检查：`agy.exe` 存在与版本、`HTTPS_PROXY`、`antigravity.google` / `storage.googleapis.com` / **eligibility 端点**（`daily-cloudcode-pa.googleapis.com`，冷启动必需）可达性、冷 HOME 与热 HOME 各一次最小调用、`agy usage`。
+
+| 不绿时怎么办 | |
+| :--- | :--- |
+| `agy.exe not found` | 装 agy 1.5.27：下载 `%LOCALAPPDATA%\agy\bin\agy.exe`，核对官方 manifest 的 sha512 与 Authenticode 签名（Google LLC），把该目录加入用户 PATH。**不要执行远程安装脚本** |
+| 三个端点 `UNREACHABLE` | 代理规则需覆盖 `*.googleapis.com`（尤其 `daily-cloudcode-pa`）与 `antigravity.google`；出口地区必须被 Google 支持（出现 `User location is not supported` 即换节点） |
+| `cold call failed: Eligibility check failed` | 同上，端点不通；**热 HOME 靠缓存能跑但缓存过期后也会失败**，必须修网络 |
+| `Please sign in` | 远程桌面里以运行账号开一次交互式 `agy` 完成浏览器 OAuth；凭据存 Windows Credential Manager，**计划任务/服务方式运行时必须能访问该凭据** |
+| `FAILED_PRECONDITION` | 代理出口地区不支持 |
+
+**config.yaml 要点**（字段见 `config.example.yaml` 的 `purify_backend`）：
+
+- `command` 填 `agy.exe` **绝对路径**（子进程不一定继承你的 PATH）；
+- `workdir` 填**固定的、已初始化的隔离目录**（如 `C:\Users\Public\companion-agy-cwd`），运行账号可写；**不要用每次新建的临时目录**（冷启动依赖 eligibility 端点）；该目录同时是 `USERPROFILE`/`HOME` 覆盖目标，用来屏蔽全局 `~\.gemini` 规则与插件注入；
+- 用户级环境变量 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，升级走人工 `agy update`；
+- `timeout_seconds` 要大于 `print_timeout`（建议 420 / `5m`）。
+
+**运行中观察**：`/purify` 手动补齐；`agy usage --json` 看配额（Gemini 组按周 + 5 小时限额，与 Antigravity IDE 共享）；日志里 `提纯积压告警` 表示 pending ≥ 5 条或最老超过 24h。
