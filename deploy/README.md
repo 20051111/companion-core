@@ -103,12 +103,36 @@ Invoke-RestMethod -Method Put -Headers @{'X-Webui-Token'=$hash} -ContentType 'ap
 
 ```powershell
 schtasks /End /TN CompanionQQBot
-git pull
+git fetch origin
+git reset --hard origin/main          # 服务器仓库若曾 git init 过，pull 会报分叉；reset 只动被跟踪文件
 uv pip install -r requirements.txt --python .venv\Scripts\python.exe   # 依赖有变时
 schtasks /Run /TN CompanionQQBot
 ```
 
-`memory/` 独立仓库不受 `git pull` 影响；LLBot 不随主仓库升级（它自己有更新机制，`llbot\bin\llbot\` 下的 `更新日志.txt`）。
+`memory/` 独立仓库不受升级影响；LLBot 不随主仓库升级（它自己有更新机制，`llbot\bin\llbot\` 下的 `更新日志.txt`）；`config.yaml` / `data/` / `llbot/` 均被 `.gitignore` 忽略，`reset --hard` 不会碰。
+
+### 5.1 服务器本地改动一律放 `deploy\local.bat`（**升级不覆盖**）
+
+`启动QQ机器人.bat` 是被跟踪文件，**不要直接改它**——下次 `reset --hard` 会被抹回去（v0.1.6 升级时已踩过：HF 镜像丢失导致嵌入模型加载失败、检索瘫疾）。bat 在最开头会 `call deploy\local.bat`（若存在），该文件被 `.gitignore` 忽略。
+
+```powershell
+copy deploy\local.example.bat deploy\local.bat   # 然后按需取消注释
+```
+
+服务器常见的 4 项本地覆盖（详见模板内注释）：
+
+| 需求 | 放哪 | 说明 |
+| :--- | :--- | :--- |
+| **HF 镜像** | `deploy\local.bat`：`set HF_ENDPOINT=https://hf-mirror.com` | 国内服务器无法直连 huggingface.co 时**必开**，否则 `Qwen/Qwen3-Embedding-0.6B` 下载失败 |
+| **native QQ 桥接** | `deploy\local.bat` 调 `deploy\windows\native_launch.ps1` | LLBot CLI + 官方 QQ 客户端 hook 模式才需要；脚本已入库，参数见文件头 |
+| **清理残留 QQ.exe** | `native_launch.ps1 -KillQQ` | 有头模式下防 hook 附着到错误实例 |
+| **网关日志落盘** | `config.yaml`：`logging.file: data/qq_bot.out.log` | **不用改代码**，`logging.file` 非空即挂 FileHandler |
+
+**升级前自检**：`git status --short` 里**不应**出现 `启动QQ机器人.bat` 被修改（`M`）；若有，先把改动搬到 `deploy\local.bat` 再 `reset`。
+
+### 5.2 不要用 `git archive` zip 部署
+
+zip 里没有 `.git`，后续对齐时本地改动在 `git status` 里是未跟踪 `??`，**看不出与上游的差异**，`reset --hard` 前极易被误删。服务器一律用 `git clone`；已经用 zip 的实例先 `git init` → `git remote add origin <url>` → `git fetch origin` → 把本地改动搬到 `deploy\local.bat` → `git reset --hard origin/main`。
 
 ## 6. 故障排查
 
