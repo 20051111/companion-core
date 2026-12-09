@@ -19,7 +19,7 @@ from app import cli_chat
 from app.adapters.qq_gateway import QQGateway
 from app.config import load_config
 from app.rawlog import RawLog
-from app.snapshot import SnapshotConfig, SnapshotError, SnapshotService, load_snapshot_config
+from app.snapshot import SnapshotConfig, SnapshotError, SnapshotService, _SECRET, load_snapshot_config
 from app.store import Store
 from tests.test_cli_input import terminal  # noqa: F401
 from tests.test_core import make_core  # noqa: F401
@@ -167,8 +167,8 @@ def test_whitelist_read_only_and_wal_backup(fake_repo, monkeypatch, dry):
 @pytest.mark.parametrize("secret,file", [
     ("sk-abc123", "config/mods/a.yaml"), ("AIzaSyA1b2C3", "modsdata/a/状态.json"),
     ("Bearer xyz", "memory/SOUL.md"), (_TOKEN, "config/mods/a.yaml"),
-    ("base64,AAAA", "modsdata/a/状态.json"), ("0123456789abcdef0123456789abcdef01234567", "memory/USER.md"),
-    ("0123456789abcdef0123456789abcdef", "memory/archive/1700000000.json"),
+    ("base64,AAAA", "modsdata/a/状态.json"), ("api_key: 0123456789abcdef0123456789abcdef01234567", "memory/USER.md"),
+    ("token=0123456789abcdef0123456789abcdef", "memory/archive/1700000000.json"),
 ])
 @pytest.mark.parametrize("dry", [True, False])
 def test_secret_stops_export_without_manifest_or_git(fake_repo, secret, file, dry, caplog):
@@ -180,6 +180,24 @@ def test_secret_stops_export_without_manifest_or_git(fake_repo, secret, file, dr
     assert secret not in reply and secret not in caplog.text
     assert git.calls == []
     assert not (_snapshot(fake_repo.root) / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("text", [
+    "6bdad77bf4ee425480da682e535948f9",          # UUID inserted_id
+    '"sha256": "' + "ab" * 32 + '"',          # media sha256
+    "ab" * 32 + " " + "cd" * 32,               # bare digests side by side
+])
+def test_ids_and_digests_are_not_secrets(text):
+    assert not _SECRET.search(text)
+
+
+@pytest.mark.parametrize("text", [
+    'api_key: "0123456789abcdef0123456789abcdef"',
+    "token=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123",
+    "SECRET = abcdefghijklmnopqrstuvwx1234",
+])
+def test_credential_shaped_long_values_are_secrets(text):
+    assert _SECRET.search(text)
 
 
 @pytest.mark.parametrize("file,mode,message", [

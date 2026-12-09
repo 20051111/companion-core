@@ -28,7 +28,12 @@ logger = logging.getLogger(__name__)
 _MAX_BYTES = 20 * 1024 * 1024
 _TEXT_SUFFIXES = {".md", ".txt", ".json", ".jsonl", ".yaml", ".yml"}
 _ALLOWED_SUFFIXES = _TEXT_SUFFIXES | {".sqlite"}
-_SECRET = re.compile(r"sk-[A-Za-z0-9]|AIza[0-9A-Za-z_-]|Bearer |ghp_[A-Za-z0-9]|github_pat_|base64,|\b[0-9a-fA-F]{32,}\b")
+_SECRET = re.compile(
+    r"sk-[A-Za-z0-9]|AIza[0-9A-Za-z_-]|Bearer |ghp_[A-Za-z0-9]|github_pat_|base64,"
+    # Bare long hex is an id/sha256 (UUID inserted_id, media sha256); only flag it behind a credential-looking key.
+    r"|(?:api[_-]?key|token|secret|password)\s*[:=]\s*['\"]?[0-9A-Za-z_\-]{24,}",
+    re.IGNORECASE,
+)
 _SNAPSHOT_ID = re.compile(r"[0-9]{8}-[0-9]{6}")
 _CONFIG_INVALID = "未配置：data/snapshot.json 格式无效"
 _CONFIG_MISSING = "未配置：缺少 data/snapshot.json"
