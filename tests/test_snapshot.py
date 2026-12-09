@@ -538,9 +538,12 @@ def test_qq_recv_continues_while_push_is_blocked(fake_repo, make_qq_core, attach
     assert not worker.is_alive()
 
 
-def test_qq_unconfigured_and_usage(make_qq_core, attach_snapshot_gateway, caplog):
+def test_qq_unconfigured_and_usage(make_qq_core, attach_snapshot_gateway, caplog, tmp_path):
+    # Inject an unconfigured service explicitly: the developer's real
+    # <repo_root>/data/snapshot.json must not leak into this test.
+    unconfigured = SnapshotService(tmp_path, config=None, metadata=None)
     with caplog.at_level(logging.INFO):
-        gateway, ws = attach_snapshot_gateway(make_qq_core())
+        gateway, ws = attach_snapshot_gateway(make_qq_core(), service=unconfigured)
     _receive(gateway, _event(text="/snapshot"))
     _receive(gateway, _event(text="/snapshot extra"))
     assert _replies(ws) == ["未配置：缺少 data/snapshot.json", "用法：/snapshot [dry]"]
