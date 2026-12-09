@@ -31,9 +31,16 @@ class GeminiClient:
         model: str,
         endpoint: str = "",
         client_factory: Callable[..., Any] | None = None,
+        sleep: Callable[[float], None] | None = None,
+        random_uniform: Callable[[float, float], float] | None = None,
     ) -> None:
+        import random
+        import time
+
         if api_key.strip() == "":
             raise ConfigError("api_keys.gemini: empty (not provided)")
+        self._sleep = time.sleep if sleep is None else sleep
+        self._random_uniform = random.uniform if random_uniform is None else random_uniform
         self.api_key = api_key
         self.model = model
         self.endpoint = endpoint
@@ -64,7 +71,7 @@ class GeminiClient:
                     kwargs["http_options"] = {"base_url": self.endpoint}
                 self._client = factory(**kwargs)
 
-            response = self._client.models.generate_content(
+            request = dict(
                 model=self.model,
                 contents=contents,
                 config=gt.GenerateContentConfig(
@@ -72,6 +79,16 @@ class GeminiClient:
                     thinking_config=gt.ThinkingConfig(thinking_budget=0, include_thoughts=False),
                 ),
             )
+            for attempt in range(3):
+                try:
+                    response = self._client.models.generate_content(**request)
+                except Exception as exc:
+                    message = str(exc)
+                    if attempt == 2 or ("503" not in message and "UNAVAILABLE" not in message):
+                        raise
+                    self._sleep(2.0 ** attempt + self._random_uniform(0, 0.5))
+                else:
+                    break
         except Exception as exc:
             raise LLMError(f"gemini call failed: {exc}") from exc
         text = response.text
