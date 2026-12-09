@@ -162,7 +162,6 @@ class OpenAICompatClient:
         return text
 
 
-_AGY_PRINT_PROMPT = "按标准输入的要求提炼记忆。"
 _AGY_DEFAULT_SETTINGS = {
     "permissions": {
         "deny": [
@@ -294,7 +293,6 @@ class AgyCliClient:
         env.update(USERPROFILE=cwd, HOME=cwd, AGY_CLI_DISABLE_AUTO_UPDATE="true")
         argv = [
             *self._command,
-            "--print", _AGY_PRINT_PROMPT,
             "--model", self._model,
             "--effort", self._effort,
             "--input-format", "stream-json",
