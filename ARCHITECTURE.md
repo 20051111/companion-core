@@ -39,7 +39,7 @@ companion-core/
 ├── memory/                     # 【v0.2 独立 Git 仓库】程序自动修改前强制 git commit，随时可回滚
 │   ├── SOUL.md                 # 四段式 XML 人设（去虚构身份、4 条正向规则、8 组回归 <examples>）
 │   ├── USER.md                 # <user_profile> 极简常驻画像（含真实坐标浙江，已移除静态词典）
-│   ├── session_summaries.jsonl # [v0.2/S7] 短期跨会话衔接：每次日结一条短摘要，滚动保留最近 1～3 条
+│   ├── session_summaries.jsonl # [v0.2/S7a] 短期跨会话衔接：CLI 退出 / QQ 网关停机时一条短摘要，滚动保留最近 3 条（v0.3/S7b 起日结也写）
 │   ├── media/                  # [v0.1.5+ / v0.3+] 统一媒体与文件库（原件落盘按日期/哈希归档，raw_logs 仅存路径，禁存 Base64 与全文）
 │   └── raw_logs.jsonl          # 全量原始对话流水账（只增不改，带自增 msg_id、时间戳与 media_refs）
 ├── data/
@@ -115,7 +115,7 @@ CREATE TABLE memories (
 ```
 **v0.2（S7a / S8）与 v0.3（S9 / S7b）Schema 演进约定**：
 - **双通道记忆扩展（S8，L1 已定死：同表加列、不拆表）**：`memories` 新增 `channel TEXT NOT NULL DEFAULT 'event'`（`event` | `glossary`）、`chunk_id TEXT`、`ts INTEGER`（提纯阶段「相对时间绝对化」产出的精确事件时间戳）、`aliases TEXT NOT NULL DEFAULT '[]'`（JSON 数组，glossary 专用）。迁移：现有行自动落 `event`/`[]`，启动时按 `PRAGMA table_info` 缺列则 `ALTER TABLE ADD COLUMN`（幂等）。`event` 走时间衰减 + 按 `chunk_id`/`|Δts|` 邻域回捞；`glossary` 走 Upsert（`term` 精确或 cosine > 0.88）并**豁免时间衰减**，入库文本 `词条 + 别名列表 + 定义` 拼接；预留 FTS5 / BM25 列（本轮不实现）。
-- **近况摘要（S7a）**：`memory/session_summaries.jsonl` 滚动 3 条，退出时触发，不依赖状态机；动态尾部 `<recent_sessions>` 注入。
+- **近况摘要（S7a）**：`memory/session_summaries.jsonl` 滚动 3 条，CLI 退出 / QQ 网关停机时触发，不依赖状态机；动态尾部 `<recent_sessions>` 注入（顺序 `recalled_memories → recent_sessions → turn_context`）。
 - **情绪残余（S7b，S9 之后）**：在 `system_state` 或独立表记录 `mood_momentum`（当晚结算情绪状态、强度与衰减截止时间戳）。
 - **睡眠状态机队列（S9）**：记录全局 `presence_state`（`AWAKE` / `SLEEPING`、`wake_at`）及 `pending_inbox` 未读阻塞队列。
 
@@ -142,13 +142,13 @@ CREATE TABLE memories (
    包裹 `<soul>`（`SOUL.md`）与 `<user_profile>`（`USER.md`）。**v0.2 / S7a 起对这两个可信静态文件不再 `xml_escape`**（用户手写、可信；避免 `<examples>` 等标签变成 `&lt;`）；**动态内容（召回记忆、近况摘要、`<turn_context>`、用户输入）仍必须转义**。
 2. **动态记忆区与上下文挂载（尾部/非前缀区）：**
    - v0.1：在最新一条用户消息前紧贴拼接 `<recalled_memories>`（本轮召回记忆，未命中留空）与 `<turn_context>`（当前精确时间戳 + 单行格式微锚点）。
-   - v0.2（S7a / S8）：`<recalled_memories>` 升级为 `events` + 豁免衰减 `glossary` 双通道注入（锚点路由保留）；新增 `<recent_sessions>`（最近 1～3 次会话摘要，退出时触发）。
+   - v0.2（S7a / S8）：`<recalled_memories>` 升级为 `events` + 豁免衰减 `glossary` 双通道注入（锚点路由保留）；新增 `<recent_sessions>`（最近 3 次会话摘要，CLI 退出 / QQ 网关停机时触发）。
    - v0.3（S7b，S9 之后）：新增 `<mood_momentum>`（昨日结算的情绪残余与衰减状态）；文件/媒体代读链路按需在当轮用户消息前挂载 `<attached_file>` 动态隔离标签（`xml_escape` 转义，仅当轮生效，不写入长期对话正文）。
 3. **`History[1..N-1]`（当日对话流水 / 活跃窗口）：**
    从 `raw_logs.jsonl` 读取 `msg_id > active_cursor_id` 的原始对话（v0.2 起按睡眠节律日结清空，日内超 120 条触发安全阀折叠）。
 
 ### 5.3 动态记忆区补齐：近况连续性与情绪残余（v0.2 / S7）
-- **近况连续性摘要（`<recent_sessions>`）：** 补齐跨天聊天的自然衔接（不依赖关键词触发）。每次日结归档时由 **GLM-5.4**（关闭 Thinking）生成短摘要写入 `memory/session_summaries.jsonl`，滚动保留最近 1～3 条，拼入动态区。
+- **近况连续性摘要（`<recent_sessions>`）：** 补齐跨天聊天的自然衔接（不依赖关键词触发）。CLI 退出 / QQ 网关停机时由 **`fast_worker_b`（MiniMax-M4，`reasoning_effort="medium"`，复用 GLM 端点与密钥）** 生成短摘要写入 `memory/session_summaries.jsonl`，滚动保留最近 3 条，拼入动态区。**这是 AGENTS §4.3「后台 Worker 显式关闭 Thinking」的唯一例外**（MiniMax-M4 拒绝 `reasoning_effort=none`；2026-12-10 用户拍板）。
 - **情绪残余（`<mood_momentum>`）：** 日结归档时同步评估当晚情绪状态及衰减时长写库，次日拼入动态区，避免每次重启对话自动“满血重置”。
 - **与 `glossary` 通道的分工（不冲突）：** 长期私有词条与项目定义进向量库 `glossary` 通道（Upsert + 豁免衰减，按需通过 `<recalled_memories>` 召回）；一次性事实进 `events` 通道（带 `chunk_id`/`ts` + 时间衰减）；跨天近况进 `<recent_sessions>`；情绪延续进 `<mood_momentum>`。
 
@@ -172,7 +172,11 @@ CREATE TABLE memories (
 
 ### 6.2 v0.2 演进（S7a / S8）与 v0.3 演进（S9 → S7b）：近况摘要 + 双通道原子化 + 睡眠日结
 - **近况连续性摘要（S7a，v0.2，不依赖状态机）：**
-  - 会话退出时（`/exit` / EOF / Ctrl-C）由 GLM-5.4 生成本次会话短摘要，滚动保留 3 条，拼入动态尾部 `<recent_sessions>`；user 消息 < 3 不生成；`COMPANION_SESSION_DIGEST=0` 可关。
+  - CLI 退出（`/exit` / EOF / Ctrl-C，挂在 `cli_chat.main()`）与 QQ 网关停机（`/exit`、Ctrl-C、`SIGTERM`/`SIGBREAK`，挂在 `qq_bot.main()`）时，由 `app/session_digest.py` 用 `fast_worker_b`（MiniMax-M4，思考 medium）生成本次会话短摘要，滚动保留 3 条，拼入动态尾部 `<recent_sessions>`。
+  - **会话边界**：从上一条摘要的 `last_msg_id` 之后起，取最后一个「相邻消息间隔 ≥ 6 小时」之后的连续尾段；该段 user 消息 < 3 不生成；`COMPANION_SESSION_DIGEST=0` 可关。
+  - **输入 / 输出**：最近 60 条、≤ 12000 字符，含 assistant，剥 `|||`，带 `[MM-DD HH:MM]` 时间戳；输出单行第三人称 ≤ 200 字（230 字硬截断）。
+  - **失败降级**：模型调用超时 60s / 报错 / 配置为空（`api_keys.glm` / `endpoints.glm` / `models.fast_worker_b` 任一为空）→ warning + 不写文件 + **绝不阻塞退出**。
+  - **文件行格式**：`{"ts","text","first_msg_id","last_msg_id","user_turns","model"}`，原子重写，坏行跳过；快照已采集（`app/snapshot.py`）。
 - **按“睡眠节律”切分上下文（S7b，v0.3，**必须在 S9 之后**）：**
   - 进入 `SLEEPING` 且静默后触发日结归档：一次性完成**长期记忆提炼 + 昨日摘要生成 + 情绪残余结算 + 推进游标清空当日流水**；S7a 的退出触发保留为兜底。
   - 加设**日内高水位安全阀**（如单日超 120 条时折叠前半天流水，不删行，防稀释人设注意力）。
