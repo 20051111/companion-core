@@ -8,6 +8,8 @@ import os
 import re
 import tempfile
 import threading
+import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -250,3 +252,38 @@ def format_digest(summaries: list[dict], timezone_name: str) -> str:
         f"- [{datetime.fromtimestamp(record['ts'], timezone):%Y-%m-%d %H:%M}] {record['text']}"
         for record in summaries[-MAX_SUMMARIES:]
     )
+
+
+DIGEST_IDLE_POLL_SECONDS = 60
+
+
+def start_idle_digest(
+    core, *, is_busy: Callable[[], bool] | None = None, clock: Callable[[], int] | None = None,
+    poll_seconds: float = DIGEST_IDLE_POLL_SECONDS, client=None,
+) -> threading.Event:
+    """Start a daemon thread that digests once the log has been idle for SESSION_GAP_SECONDS.
+
+    The thread never raises: any failure is logged and the loop continues. ``stop_event.set()``
+    ends it. Idleness is measured from the last raw-log message, never from process start.
+    """
+    stop_event = threading.Event()
+    now = clock if clock is not None else (lambda: int(time.time()))
+    busy = is_busy if is_busy is not None else (lambda: False)
+
+    def loop() -> None:
+        while not stop_event.wait(poll_seconds):
+            try:
+                if busy():
+                    continue
+                raw_log = getattr(core, "raw_log", None)
+                if raw_log is None:
+                    continue
+                messages = raw_log.read_all()
+                if not messages or now() - messages[-1].ts < SESSION_GAP_SECONDS:
+                    continue
+                run_session_digest(core, client=client)
+            except Exception:
+                logger.warning("空闲近况摘要失败", exc_info=True)
+
+    threading.Thread(target=loop, name="session-digest-idle", daemon=True).start()
+    return stop_event
