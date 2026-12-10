@@ -657,6 +657,10 @@ def run_repl(
                     response = spec.handler(arguments[0] if arguments else "")
                     if response:
                         emit(response)
+                elif command == "/digest":
+                    response = digest_command(core, arguments[0] if arguments else "")
+                    if response:
+                        emit(response)
                 else:
                     emit(f"未知命令：{command}")
             except (CoreError, LLMError, RawLogError) as exc:
