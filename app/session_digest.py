@@ -1,0 +1,240 @@
+"""Generate and store short digests without modifying the raw conversation log."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import tempfile
+import threading
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from app.config import Config, ConfigError
+from app.llm import ChatClient, OpenAICompatClient
+from app.rawlog import RawMessage
+
+logger = logging.getLogger(__name__)
+
+SESSION_GAP_SECONDS = 6 * 3600
+MIN_TURNS = 3
+MAX_SUMMARIES = 3
+DIGEST_MAX_MESSAGES = 60
+DIGEST_MAX_CHARS = 12000
+DIGEST_MAX_CHARS_SOFT = 230
+DIGEST_TIMEOUT_SECONDS = 60
+DIGEST_THINKING_EFFORT = "medium"
+SUMMARIES_FILENAME = "session_summaries.jsonl"
+
+DIGEST_SYSTEM_INSTRUCTION = (
+    "你负责生成近况摘要。输入每行以 [MM-DD HH:MM] 时间开头，随后是说话人角色和全角冒号。\n"
+    "用第三人称，只写对话中的事实和近况，不编造，不超过 200 字。\n"
+    "只输出单行纯文本，不得输出 XML 标签、代码围栏、解释或任何前后缀。"
+)
+DIGEST_USER_PROMPT = "请把上面这段对话压成一条第三人称近况摘要。"
+
+_SUMMARY_FIELDS = {
+    "ts": int, "text": str, "first_msg_id": int, "last_msg_id": int, "user_turns": int, "model": str,
+}
+
+
+def select_session(
+    messages: list[RawMessage], *, last_summarized_msg_id: int = 0,
+) -> list[RawMessage]:
+    remaining = [message for message in messages if message.msg_id > last_summarized_msg_id]
+    for index in range(len(remaining) - 1, 0, -1):
+        if remaining[index].ts - remaining[index - 1].ts >= SESSION_GAP_SECONDS:
+            return remaining[index:]
+    return remaining
+
+
+def render_digest_input(messages: list[RawMessage], *, timezone_name: str) -> str:
+    if not messages:
+        return ""
+    timezone = ZoneInfo(timezone_name)
+    lines = []
+    for message in messages[-DIGEST_MAX_MESSAGES:]:
+        when = datetime.fromtimestamp(message.ts, timezone).strftime("%m-%d %H:%M")
+        text = " ".join(message.text.replace("|||", " ").split())
+        lines.append(f"[{when}] {message.role}：{text}")
+
+    size = sum(map(len, lines)) + len(lines) - 1
+    first = 0
+    while size > DIGEST_MAX_CHARS and first < len(lines) - 1:
+        size -= len(lines[first]) + 1
+        first += 1
+    return "\n".join(lines[first:])[:DIGEST_MAX_CHARS]
+
+
+def build_digest_request(
+    session: list[RawMessage], *, timezone_name: str,
+) -> tuple[str, list[dict], str]:
+    rendered = render_digest_input(session, timezone_name=timezone_name)
+    return DIGEST_SYSTEM_INSTRUCTION, [], f"<conversation>\n{rendered}\n</conversation>\n\n{DIGEST_USER_PROMPT}"
+
+
+def clean_digest_text(raw: str) -> str:
+    result = " ".join(raw.strip().split())
+    result = " ".join(result.replace("|||", " ").split())
+    result = re.sub(r"<[^>]*>", "", result).strip()
+    if len(result) > DIGEST_MAX_CHARS_SOFT:
+        logger.warning("近况摘要超出 %d 字，已截断", DIGEST_MAX_CHARS_SOFT)
+        return result[:DIGEST_MAX_CHARS_SOFT]
+    return result
+
+
+def build_digest_client(config: Config) -> ChatClient:
+    api_key = config.api_keys.glm
+    model = config.models.fast_worker_b
+    base_url = config.endpoints.glm
+    if not all(isinstance(value, str) and value.strip() for value in (api_key, model, base_url)):
+        raise ConfigError("session digest disabled: api_keys.glm / models.fast_worker_b / endpoints.glm is empty")
+    return OpenAICompatClient(
+        api_key=api_key, model=model, base_url=base_url, provider="glm",
+        thinking_effort=DIGEST_THINKING_EFFORT,
+    )
+
+
+def load_summaries(path: str | Path) -> list[dict]:
+    summaries = []
+    try:
+        with Path(path).open("rb") as source:
+            for line_number, line in enumerate(source, 1):
+                try:
+                    record = json.loads(line.decode("utf-8"))
+                except (ValueError, RecursionError):
+                    record = None
+                if (
+                    not isinstance(record, dict)
+                    or record.keys() != _SUMMARY_FIELDS.keys()
+                    or any(
+                        type(record[key]) is not int or record[key] <= 0
+                        for key, kind in _SUMMARY_FIELDS.items() if kind is int
+                    )
+                    or any(
+                        not isinstance(record[key], str)
+                        for key, kind in _SUMMARY_FIELDS.items() if kind is str
+                    )
+                ):
+                    logger.warning("跳过无效近况摘要：%s 第 %d 行", path, line_number)
+                    continue
+                summaries.append(record)
+    except FileNotFoundError:
+        return []
+    return summaries
+
+
+def append_summary(path: str | Path, record: dict) -> None:
+    """Append one record and retain the newest summaries, ignoring I/O failures."""
+    _append_summary(path, record)
+
+
+def _append_summary(path: str | Path, record: dict) -> bool:
+    """Return whether the atomic replacement actually succeeded."""
+    path = Path(path)
+    temporary = None
+    try:
+        summaries = load_summaries(path)
+        summaries.append(record)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=path.parent, delete=False,
+        ) as target:
+            temporary = Path(target.name)
+            for summary in summaries[-MAX_SUMMARIES:]:
+                ordered = {key: summary[key] for key in _SUMMARY_FIELDS}
+                target.write(json.dumps(ordered, ensure_ascii=False, separators=(",", ":")) + "\n")
+        os.replace(temporary, path)
+        temporary = None
+        return True
+    except OSError:
+        logger.warning("写入近况摘要失败：%s", path, exc_info=True)
+        return False
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("清理近况摘要临时文件失败：%s", temporary, exc_info=True)
+
+
+def _chat_with_timeout(client: ChatClient, *, timeout: float, **kwargs) -> str:
+    result = ""
+    error = None
+
+    def chat() -> None:
+        nonlocal result, error
+        try:
+            result = client.chat(**kwargs)
+        except Exception as exc:
+            error = exc
+
+    worker = threading.Thread(target=chat, name="session-digest", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise TimeoutError(f"近况摘要模型调用超过 {timeout} 秒")
+    if error is not None:
+        raise error
+    return result
+
+
+def run_session_digest(core, *, client=None, raw_log=None, memory_dir=None) -> bool:
+    """Generate and persist one digest, if eligible. Timestamps come only from the raw log."""
+    try:
+        if os.environ.get("COMPANION_SESSION_DIGEST", "").strip().lower() in {"0", "false"}:
+            return False
+        raw_log = raw_log or getattr(core, "raw_log", None)
+        if raw_log is None:
+            return False
+        messages = raw_log.read_all()
+        path = Path(core.config.paths.memory_dir if memory_dir is None else memory_dir) / SUMMARIES_FILENAME
+        summaries = load_summaries(path)
+        last_id = summaries[-1]["last_msg_id"] if summaries else 0
+        max_id = max((message.msg_id for message in messages), default=0)
+        if last_id > max_id:
+            logger.warning("近况摘要游标 %d 超过日志最大 msg_id %d，已重置", last_id, max_id)
+            last_id = 0
+        session = select_session(messages, last_summarized_msg_id=last_id)
+        user_turns = sum(message.role == "user" for message in session)
+        if user_turns < MIN_TURNS:
+            return False
+        if client is None:
+            try:
+                client = build_digest_client(core.config)
+            except Exception:
+                logger.warning("近况摘要功能已降级关闭：客户端构造失败", exc_info=True)
+                return False
+        system_instruction, history, user_text = build_digest_request(session, timezone_name=core.config.timezone)
+        raw = _chat_with_timeout(
+            client, timeout=DIGEST_TIMEOUT_SECONDS,
+            system_instruction=system_instruction, history=history, user_text=user_text,
+        )
+        text = clean_digest_text(raw)
+        if not text:
+            logger.warning("近况摘要为空，判废")
+            return False
+        record = {
+            "ts": session[-1].ts,
+            "text": text,
+            "first_msg_id": session[0].msg_id,
+            "last_msg_id": session[-1].msg_id,
+            "user_turns": user_turns,
+            "model": getattr(client, "model", ""),
+        }
+        return _append_summary(path, record)
+    except Exception:
+        logger.warning("生成近况摘要失败", exc_info=True)
+        return False
+
+
+def format_digest(summaries: list[dict], timezone_name: str) -> str:
+    if not summaries:
+        return "（还没有近况摘要）"
+    timezone = ZoneInfo(timezone_name)
+    return "\n".join(
+        f"- [{datetime.fromtimestamp(record['ts'], timezone):%Y-%m-%d %H:%M}] {record['text']}"
+        for record in summaries[-MAX_SUMMARIES:]
+    )

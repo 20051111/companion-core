@@ -1,3 +1,6 @@
+import inspect
+import json
+import logging
 import re
 from collections import Counter
 from datetime import datetime
@@ -11,7 +14,15 @@ import pytest
 
 from app import context_builder
 from app.config import load_config
-from app.context_builder import ContextBuildError, ContextBuilder, format_gap, format_local_time, xml_escape
+from app.context_builder import (
+    ContextBuildError,
+    ContextBuilder,
+    format_gap,
+    format_local_time,
+    format_session_summaries,
+    load_session_summaries,
+    xml_escape,
+)
 from app.embedder import FakeEmbedder, FastEmbedEmbedder
 from app.llm import FakeClient, GeminiClient, OpenAICompatClient
 from app.rawlog import RawLog
@@ -482,10 +493,11 @@ def expected_rows(rows):
 
 def test_format_gap_wording_is_deterministic():
     # Pinned examples from the spec: <120 min → "N 分钟"; >=120 → "X 小时 Y 分钟", omitting a zero part.
+    # B2: 四舍五入。
     assert [(seconds, format_gap(seconds)) for seconds in (0, 59, 60, 119 * 60 + 59, 120 * 60, 120 * 60 + 59,
                                                             150 * 60, 2 * 3600, 25 * 3600)] == [
-        (0, "0 分钟"), (59, "0 分钟"), (60, "1 分钟"), (119 * 60 + 59, "119 分钟"),
-        (120 * 60, "2 小时"), (120 * 60 + 59, "2 小时"), (150 * 60, "2 小时 30 分钟"),
+        (0, "0 分钟"), (59, "1 分钟"), (60, "1 分钟"), (119 * 60 + 59, "2 小时"),
+        (120 * 60, "2 小时"), (120 * 60 + 59, "2 小时 1 分钟"), (150 * 60, "2 小时 30 分钟"),
         (2 * 3600, "2 小时"), (25 * 3600, "25 小时"),
     ]
     assert format_gap(GAP) == "20 分钟"
@@ -519,7 +531,7 @@ def test_history_role_isolation_user_stamped_assistant_verbatim(builder_args):
 @pytest.mark.parametrize("offset, marker", [
     (GAP - 1, None),            # 19:59 → below threshold
     (GAP, "20 分钟"),           # exactly 20:00 → threshold is inclusive
-    (GAP + 59, "20 分钟"),      # still rounds down to whole minutes
+    (GAP + 59, "21 分钟"),      # B2: 四舍五入。
     (150 * 60, "2 小时 30 分钟"),
     (120 * 60, "2 小时"),
 ])
@@ -634,3 +646,200 @@ def test_pace_reminder_placement_and_static_documents_are_not_escaped(builder_ar
     assert {node.tag for node in root.iter()} == {
         "root", "soul", "user_profile", "voice", "protocol", "examples", "recalled_memories", "turn_context",
     }
+
+
+# v0.2 B2: recent session summaries and gap rounding.
+_SUMMARY_FILE = "session_summaries.jsonl"
+
+
+def summary_row(ts=NOW - DAY, text="近况摘要", *, first_msg_id=1):
+    return {
+        "ts": ts, "text": text, "first_msg_id": first_msg_id, "last_msg_id": first_msg_id + 5,
+        "user_turns": 3, "model": "fake-worker",
+    }
+
+
+def summary_line(ts, text):
+    stamp = datetime.fromtimestamp(ts, ZoneInfo("Asia/Shanghai"))
+    return f"- [{stamp:%Y-%m-%d %H:%M}] {text}\n"
+
+
+def test_recent_sessions_order_and_static_head(builder_args, store, embedder):
+    text = "latest & <query>"
+    builder, _ = make_builder(builder_args, [("user", text, NOW)])
+    memory_id = add_matching_memory(store, embedder, text)
+    baseline = builder.build(text)
+    row = summary_row()
+    (builder_args["memory_dir"] / _SUMMARY_FILE).write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    ctx = builder.build(text)
+
+    assert ctx.recalled_ids == (memory_id,)
+    recall = ctx.user_text.index("<recalled_memories>")
+    recent = ctx.user_text.index("<recent_sessions>")
+    turn = ctx.user_text.index("<turn_context>")
+    latest = ctx.user_text.index(xml_escape(text))
+    assert recall < recent < turn < latest
+    root = ET.fromstring(f"<root>{ctx.user_text}</root>")
+    assert [child.tag for child in root] == ["recalled_memories", "recent_sessions", "turn_context"]
+    assert root.find("recalled_memories").text == f"\n- {FACT}\n"
+    assert root.find("recent_sessions").text == "\n" + summary_line(row["ts"], escape(row["text"]))
+    assert root.find("turn_context").tail == f"\n{text}"
+    si = ctx.system_instruction
+    assert si.encode("utf-8") == baseline.system_instruction.encode("utf-8")
+    assert si is baseline.system_instruction is builder.system_instruction
+    assert "<recent_sessions>" not in si and "recent_sessions" not in si
+
+
+def test_recent_sessions_reread_each_turn(builder_args):
+    builder, _ = make_builder(builder_args, [])
+    path = builder_args["memory_dir"] / _SUMMARY_FILE
+    old = summary_row(NOW - 2 * DAY, "旧近况")
+    new = summary_row(NOW - DAY, "新近况", first_msg_id=7)
+    path.write_text(json.dumps(old) + "\n", encoding="utf-8")
+    first = builder.build(QUERY)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(new) + "\n")
+    second = builder.build(QUERY)
+
+    old_line = summary_line(old["ts"], old["text"])
+    new_line = summary_line(new["ts"], new["text"])
+    first_root = ET.fromstring(f"<root>{first.user_text}</root>")
+    second_root = ET.fromstring(f"<root>{second.user_text}</root>")
+    assert first_root.find("recent_sessions").text == f"\n{old_line}"
+    assert second_root.find("recent_sessions").text == f"\n{old_line}{new_line}"
+    assert first.system_instruction.encode("utf-8") == second.system_instruction.encode("utf-8")
+    assert first.system_instruction is second.system_instruction
+
+
+def test_recent_sessions_bytes_do_not_depend_on_now(builder_args):
+    builder, _ = make_builder(builder_args, [])
+    row = summary_row()
+    (builder_args["memory_dir"] / _SUMMARY_FILE).write_text(json.dumps(row) + "\n", encoding="utf-8")
+    outputs = []
+    blocks = []
+    current_lines = []
+    for now in (NOW, NOW + 60, NOW + DAY):
+        builder._clock = lambda now=now: now
+        ctx = builder.build(QUERY)
+        stamp, reminder = turn_context_lines(ctx.user_text)
+        assert reminder == PACE_REMINDER
+        assert stamp == f"当前时间：{format_local_time(now, 'Asia/Shanghai')}"
+        current_lines.append(stamp)
+        outputs.append(ctx.user_text.replace(stamp, "当前时间：", 1))
+        start = ctx.user_text.index("<recent_sessions>")
+        end = ctx.user_text.index("<turn_context>")
+        blocks.append(ctx.user_text[start:end].encode("utf-8"))
+
+    expected = f"<recent_sessions>\n{summary_line(row['ts'], row['text'])}</recent_sessions>\n"
+    assert blocks == [expected.encode("utf-8")] * 3
+    assert outputs[0] == outputs[1] == outputs[2]
+    assert len(set(current_lines)) == 3
+
+
+@pytest.mark.parametrize("content", [None, "", "\n\n", "not json\n[]\n"], ids=["missing", "empty", "blank", "bad"])
+def test_without_valid_summaries_preserves_old_user_text(builder_args, content):
+    builder, _ = make_builder(builder_args, [])
+    text = "latest & <query>"
+    if content is not None:
+        (builder_args["memory_dir"] / _SUMMARY_FILE).write_text(content, encoding="utf-8")
+
+    actual = builder.build(text).user_text
+
+    assert "<recent_sessions>" not in actual
+    assert actual.startswith(EMPTY_RECALL)
+    assert "</recalled_memories>\n<turn_context>" in actual
+    assert actual.endswith("</turn_context>\n" + xml_escape(text))
+    expected = (
+        f"{EMPTY_RECALL}\n<turn_context>\n当前时间：2025-12-07 12:39:00 星期日\n"
+        f"{PACE_REMINDER}\n</turn_context>\n{escape(text)}"
+    )
+    assert actual.encode("utf-8") == expected.encode("utf-8")
+
+
+def test_recent_sessions_escape_summary_text(builder_args):
+    text = '<b> & "q"'
+    row = summary_row(text=text)
+    (builder_args["memory_dir"] / _SUMMARY_FILE).write_text(json.dumps(row) + "\n", encoding="utf-8")
+    builder, _ = make_builder(builder_args, [])
+
+    ctx = builder.build(QUERY)
+
+    expected = summary_line(row["ts"], xml_escape(text))
+    assert f"<recent_sessions>\n{expected}</recent_sessions>\n" in ctx.user_text
+    assert "<b>" not in ctx.user_text
+    recent = ET.fromstring(f"<root>{ctx.user_text}</root>").find("recent_sessions")
+    assert len(recent) == 0
+    assert recent.text == "\n" + summary_line(row["ts"], text)
+
+
+def test_recent_sessions_skip_bad_lines(builder_args, caplog):
+    old = summary_row(NOW - 2 * DAY, "旧近况")
+    new = summary_row(NOW - DAY, "新近况", first_msg_id=7)
+    rows = [json.dumps(old), "not json", "[]", '{"ts":1}', json.dumps(new)]
+    (builder_args["memory_dir"] / _SUMMARY_FILE).write_text("\n".join(rows) + "\n", encoding="utf-8")
+    builder, _ = make_builder(builder_args, [])
+
+    ctx = builder.build(QUERY)
+
+    recent = ET.fromstring(f"<root>{ctx.user_text}</root>").find("recent_sessions")
+    assert recent.text == "\n" + summary_line(old["ts"], old["text"]) + summary_line(new["ts"], new["text"])
+    assert [record.levelno for record in caplog.records if record.name == context_builder.__name__] == [
+        logging.WARNING, logging.WARNING, logging.WARNING,
+    ]
+
+
+def test_load_session_summaries_validates_schema_and_keeps_file_order(tmp_path, caplog):
+    path = tmp_path / _SUMMARY_FILE
+    assert load_session_summaries(str(path)) == []
+    assert caplog.records == []
+    row = summary_row()
+    assert len(row) == 6
+    valid = [row, summary_row(NOW - 2 * DAY, "older"), row, summary_row(NOW, "newer")]
+    invalid = [
+        {key: value for key, value in row.items() if key != "model"},
+        row | {"extra": "unexpected"},
+        row | {"ts": True},
+        row | {"first_msg_id": 0},
+        row | {"last_msg_id": -1},
+        row | {"user_turns": 3.0},
+        row | {"text": []},
+        row | {"model": None},
+    ]
+    path.write_text("".join(json.dumps(item) + "\n" for item in [row, *invalid, *valid[1:]]), encoding="utf-8")
+
+    assert load_session_summaries(path) == valid
+    assert [record.levelno for record in caplog.records] == [logging.WARNING] * len(invalid)
+
+
+def test_load_session_summaries_degrades_on_io_or_unicode_error(tmp_path, caplog):
+    assert load_session_summaries(tmp_path) == []
+    assert [record.levelno for record in caplog.records] == [logging.WARNING]
+    caplog.clear()
+    path = tmp_path / _SUMMARY_FILE
+    path.write_bytes(json.dumps(summary_row()).encode("utf-8") + b"\n\xff\n")
+    assert load_session_summaries(path) == []
+    assert [record.levelno for record in caplog.records] == [logging.WARNING]
+
+
+def test_format_session_summaries_exact_xml_and_invalid_time():
+    assert format_session_summaries([], "Asia/Shanghai") == ""
+    row = summary_row(NOW, '<b> & "q"')
+    assert format_session_summaries([row], "Asia/Shanghai") == (
+        '<recent_sessions>\n- [2025-12-07 12:39] &lt;b&gt; &amp; "q"\n</recent_sessions>\n'
+    )
+    with pytest.raises(ContextBuildError, match="invalid timezone"):
+        format_session_summaries([row], "Not/AZone")
+    with pytest.raises(ContextBuildError, match="invalid timestamp"):
+        format_session_summaries([row | {"ts": 10**30}], "Asia/Shanghai")
+
+
+def test_format_gap_round_half_up_boundaries():
+    for seconds, expected in [
+        (1229, "20 分钟"), (1230, "21 分钟"), (7199, "2 小时"), (7259, "2 小时 1 分钟"),
+        (1200, "20 分钟"), (0, "0 分钟"), (29, "0 分钟"), (30, "1 分钟"), (59, "1 分钟"),
+        (60, "1 分钟"), (7200, "2 小时"), (9000, "2 小时 30 分钟"), (90000, "25 小时"),
+        (7229, "2 小时"), (7228, "2 小时"),
+    ]:
+        assert format_gap(seconds) == expected
+    assert "round(" not in inspect.getsource(format_gap)

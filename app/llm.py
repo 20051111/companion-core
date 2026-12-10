@@ -118,6 +118,7 @@ class OpenAICompatClient:
         base_url: str = "",
         provider: str = "",
         disable_thinking_kwargs: bool = True,
+        thinking_effort: str | None = None,
         client_factory: Callable[..., Any] | None = None,
     ) -> None:
         if api_key.strip() == "":
@@ -128,6 +129,7 @@ class OpenAICompatClient:
         self.base_url = base_url
         self.provider = provider
         self.disable_thinking_kwargs = disable_thinking_kwargs
+        self.thinking_effort = thinking_effort if thinking_effort is not None and thinking_effort.strip() else None
         self._client_factory = client_factory
         self._client: Any | None = None
 
@@ -149,7 +151,9 @@ class OpenAICompatClient:
         messages.extend({"role": message["role"], "content": message["text"]} for message in history)
         messages.append({"role": "user", "content": user_text})
         kwargs: dict[str, Any] = {"model": self.model, "messages": messages}
-        if self.disable_thinking_kwargs:
+        if self.thinking_effort is not None:
+            kwargs["reasoning_effort"] = self.thinking_effort
+        elif self.disable_thinking_kwargs:
             kwargs["reasoning_effort"] = "none"
             kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
         try:

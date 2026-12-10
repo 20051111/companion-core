@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -79,10 +80,12 @@ _PACE_REMINDER = (
 
 def format_gap(seconds: int) -> str:
     """Deterministically describe a silence length as ``N 分钟`` / ``X 小时 Y 分钟``."""
-    minutes = seconds // 60
+    minutes = (seconds + 30) // 60
     if minutes < 120:
         return f"{minutes} 分钟"
     hours, rest = divmod(minutes, 60)
+    if rest == 60:  # Defensive carry; divmod currently guarantees rest < 60.
+        hours, rest = hours + 1, 0
     return f"{hours} 小时 {rest} 分钟" if rest else f"{hours} 小时"
 
 
@@ -109,6 +112,58 @@ def _history_text(message: RawMessage, prev: RawMessage | None, timezone_name: s
     if prev is not None and message.ts - prev.ts >= _TIME_GAP_SECONDS:
         return f"[{stamp} · 距上一条 {format_gap(message.ts - prev.ts)}] {message.text}"
     return f"[{stamp}] {message.text}"
+
+
+_SUMMARY_INT_FIELDS = ("ts", "first_msg_id", "last_msg_id", "user_turns")
+_SUMMARY_STR_FIELDS = ("text", "model")
+_SUMMARY_FIELDS = {*_SUMMARY_INT_FIELDS, *_SUMMARY_STR_FIELDS}
+
+
+def load_session_summaries(path: str | Path) -> list[dict]:
+    """Read valid summary rows in file order, without changing the file."""
+    summaries = []
+    try:
+        with Path(path).open(encoding="utf-8") as stream:
+            for line_no, line in enumerate(stream, start=1):
+                try:
+                    row = json.loads(line)
+                except (ValueError, RecursionError):
+                    logger.warning("invalid session summary JSON at %s:%d", path, line_no)
+                    continue
+                if (
+                    not isinstance(row, dict)
+                    or row.keys() != _SUMMARY_FIELDS
+                    or any(type(row[key]) is not int or row[key] <= 0 for key in _SUMMARY_INT_FIELDS)
+                    or any(not isinstance(row[key], str) for key in _SUMMARY_STR_FIELDS)
+                ):
+                    logger.warning("invalid session summary fields at %s:%d", path, line_no)
+                    continue
+                summaries.append(row)
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeError) as exc:
+        logger.warning("cannot read session summaries at %s: %s", path, exc)
+        return []
+    return summaries
+
+
+def format_session_summaries(summaries: list[dict], timezone_name: str) -> str:
+    """Render the dynamic summary block using only stored timestamps."""
+    if not summaries:
+        return ""
+    zone = _get_zone(timezone_name)
+    lines = ["<recent_sessions>"]
+    for row in summaries:
+        ts = row["ts"]
+        if type(ts) is not int or ts <= 0:
+            raise ContextBuildError(f"invalid timestamp: {ts!r}")
+        try:
+            local = datetime.fromtimestamp(ts, zone)
+        except (OverflowError, OSError, ValueError) as exc:
+            raise ContextBuildError(f"invalid timestamp: {ts!r}") from exc
+        lines.append(f"- [{local:%Y-%m-%d %H:%M}] {xml_escape(row['text'])}")
+    lines.append("</recent_sessions>\n")
+    return "\n".join(lines)
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,13 +255,14 @@ class ContextBuilder:
             ) + "</recalled_memories>"
         else:
             recalled = "<recalled_memories></recalled_memories>"
+        recent_sessions = format_session_summaries(
+            load_session_summaries(self._memory_dir / "session_summaries.jsonl"), self._timezone_name
+        )
         turn_context = self._turn_context(now, window)
 
         history, window_user_text = self._history(window)
         final_user_text = user_text if window_user_text is None else window_user_text
-        assembled_user_text = (
-            f"{recalled}\n{turn_context}\n{xml_escape(final_user_text)}"
-        )
+        assembled_user_text = f"{recalled}\n{recent_sessions}{turn_context}\n{xml_escape(final_user_text)}"
         return BuiltContext(
             system_instruction=self._system_instruction,
             history=history,
