@@ -297,31 +297,51 @@ class MemoryPager:
                 for item in parsed:
                     if not isinstance(item, dict):
                         raise ValueError("purification item must be an object")
-                    fact = item.get("fact")
+                    channel = item.get("channel")
+                    is_glossary = channel == "glossary"
+                    fact = item.get("fact", "" if is_glossary else None)
                     category = item.get("category")
                     importance = item.get("importance")
-                    if not isinstance(fact, str) or not fact.strip():
+                    if is_glossary:
+                        if not isinstance(fact, str):
+                            raise ValueError("glossary fact must be a string")
+                    elif not isinstance(fact, str) or not fact.strip():
                         raise ValueError("fact must be a non-empty string")
                     if any(0xD800 <= ord(char) <= 0xDFFF for char in fact):
                         raise ValueError(f"fact contains lone surrogate: {fact!r}")
-                    fact = _REDATED_FACT.sub("", fact).strip()
-                    if not fact:
+                    checked_fact = _REDATED_FACT.sub("", fact).strip()
+                    if not is_glossary and not checked_fact:
                         raise ValueError("fact must contain text after its date prefix")
-                    if _ASSISTANT_SPEECH.search(fact) or _ASSISTANT_SUBJECT.search(fact):
-                        raise ValueError(f"assistant speech in fact: {fact}")
+                    if _ASSISTANT_SPEECH.search(checked_fact) or _ASSISTANT_SUBJECT.search(checked_fact):
+                        raise ValueError(f"assistant speech in fact: {checked_fact}")
                     if category not in self._config.pager.categories:
                         raise ValueError("invalid fact category")
                     if isinstance(importance, bool) or not isinstance(importance, int) or not 1 <= importance <= 5:
                         raise ValueError("importance must be an integer from 1 to 5")
-                    channel = item.get("channel")
-                    if channel != "event":
+                    if channel not in ("event", "glossary"):
                         raise ValueError(f"invalid channel: {channel!r}")
                     ts_raw = item.get("ts", "")
-                    if not isinstance(ts_raw, str):
+                    if is_glossary or not isinstance(ts_raw, str):
                         ts_raw = ""
-                    normalized.append({
-                        "channel": "event", "fact": fact, "category": category, "importance": importance, "ts": ts_raw,
-                    })
+                    entry = {
+                        "channel": channel, "fact": fact if is_glossary else checked_fact,
+                        "category": category, "importance": importance, "ts": ts_raw,
+                    }
+                    if is_glossary:
+                        term, aliases, definition = item.get("term"), item.get("aliases"), item.get("definition")
+                        if not isinstance(term, str) or not term.strip():
+                            raise ValueError("glossary term must be a non-empty string")
+                        if not isinstance(definition, str) or not definition.strip():
+                            raise ValueError("glossary definition must be a non-empty string")
+                        if not isinstance(aliases, list) or any(
+                            not isinstance(alias, str) or not alias.strip() for alias in aliases
+                        ):
+                            raise ValueError("glossary aliases must be a list of non-empty strings")
+                        for field, values in (("term", (term,)), ("definition", (definition,)), ("aliases", aliases)):
+                            if any(0xD800 <= ord(char) <= 0xDFFF for value in values for char in value):
+                                raise ValueError(f"glossary {field} contains lone surrogate")
+                        entry.update(term=term, aliases=list(dict.fromkeys(aliases)), definition=definition)
+                    normalized.append(entry)
                 self._last_purify_raw = response
                 self._last_purify_error = None
                 return _PurifyOutcome(True, normalized, response, attempt)
@@ -658,6 +678,42 @@ class MemoryPager:
     def _fact_ts(chunk: list[RawMessage]) -> int:
         return next((message.ts for message in reversed(chunk) if message.role == "user"), chunk[-1].ts)
 
+    def _upsert_glossary(
+        self, conn: sqlite3.Connection, fact: dict[str, Any], fact_ts: int,
+    ) -> tuple[str, str, str]:
+        term = fact["term"]
+        aliases_text = "、".join(fact["aliases"]) or "（无）"
+        text = f"词条：{term}｜别名：{aliases_text}｜定义：{fact['definition']}".strip()
+        vector = np.asarray(self._embedder.embed([text])[0], dtype=np.float32)
+        if vector.ndim != 1 or vector.size == 0:
+            raise PagerError("embedding must be a non-empty one-dimensional array")
+        aliases_json = json.dumps(fact["aliases"], ensure_ascii=False)
+        values = (text, vector.tobytes(), aliases_json, term, fact["category"], fact["importance"])
+        term_key = term.strip().casefold()
+        threshold = self._config.pager.glossary_upsert_threshold
+        # Read the current rows for each glossary item so later items can cover earlier ones.
+        existing = conn.execute(
+            "SELECT id, term, embedding FROM memories WHERE channel = 'glossary' ORDER BY created_at ASC, id ASC"
+        )
+        for identifier, stored_term, embedding in existing:
+            same_term = stored_term is not None and stored_term.strip().casefold() == term_key
+            if same_term or cosine(vector, np.frombuffer(embedding, dtype=np.float32)) > threshold:
+                if conn.execute(
+                    "UPDATE memories SET fact_text = ?, embedding = ?, aliases = ?, term = ?, category = ?, "
+                    "importance = ?, last_accessed = ?, chunk_id = NULL, ts = NULL WHERE id = ?",
+                    (*values, self._clock(), identifier),
+                ).rowcount != 1:
+                    raise PagerError(f"memory not found: {identifier}")
+                return identifier, text, "update"
+
+        identifier = uuid.uuid4().hex
+        conn.execute(
+            "INSERT INTO memories (fact_text, embedding, aliases, term, category, importance, created_at, "
+            "last_accessed, id, channel, chunk_id, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'glossary', NULL, NULL)",
+            (*values, fact_ts, fact_ts, identifier),
+        )
+        return identifier, text, "insert"
+
     def _store_facts(
         self, conn: sqlite3.Connection, facts: list[dict[str, Any]], fact_ts: int,
     ) -> tuple[list[str], list[str], list[dict[str, Any]]]:
@@ -666,6 +722,11 @@ class MemoryPager:
         fact_records: list[dict[str, Any]] = []
         chunk_id = uuid.uuid4().hex
         for fact in facts:
+            if fact["channel"] == "glossary":
+                identifier, text, dedup = self._upsert_glossary(conn, fact, fact_ts)
+                (inserted if dedup == "insert" else updated).append(identifier)
+                fact_records.append({**fact, "stamped": text, "inserted_id": identifier, "dedup": dedup, "chunk_id": None})
+                continue
             ts_raw = fact.get("ts", "")
             ts = None
             if isinstance(ts_raw, str) and ts_raw:
@@ -681,7 +742,9 @@ class MemoryPager:
                 logger.warning("invalid or missing memory fact ts %r; using chunk timestamp %d", ts_raw, fact_ts)
             text = self._stamp_date(fact["fact"], fact_ts)
             vector = np.asarray(self._embedder.embed([text])[0], dtype=np.float32)
-            existing = conn.execute("SELECT id, embedding FROM memories ORDER BY created_at ASC, id ASC").fetchall()
+            existing = conn.execute(
+                "SELECT id, embedding FROM memories WHERE channel = 'event' ORDER BY created_at ASC, id ASC"
+            ).fetchall()
             best_id = None
             best_similarity = 0.0
             for identifier, embedding in existing:

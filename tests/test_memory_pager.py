@@ -46,10 +46,12 @@ def _config(example_yaml_path, tmp_path, *, hard=400, target=150):
 def _pager(
     tmp_path, example_yaml_path, *, responses, hard=400, target=150, vectors=None, clock=None,
     archive_backups=None, memory_dir=None, purify_instruction=PURIFY_INSTR,
-    sleep=None, probe=None, alert_callback=None, client=None, backend_overrides=None,
+    sleep=None, probe=None, alert_callback=None, client=None, backend_overrides=None, pager_overrides=None,
 ):
     cfg = _config(example_yaml_path, tmp_path, hard=hard, target=target)
     cfg = replace(cfg, paths=replace(cfg.paths, memory_dir=str(tmp_path if memory_dir is None else memory_dir)))
+    if pager_overrides is not None:
+        cfg = replace(cfg, pager=replace(cfg.pager, **pager_overrides))
     if archive_backups is not None:
         cfg = replace(cfg, window=replace(cfg.window, archive_backups=archive_backups))
     if backend_overrides is not None:
@@ -732,7 +734,7 @@ def test_archive_update_dedup_records_existing_id(tmp_path, example_yaml_path):
         assert store.get(existing).fact_text == stamp
 
 
-@pytest.mark.parametrize("channel_fields", [{}, {"channel": "glossary"}], ids=["missing", "non-event"])
+@pytest.mark.parametrize("channel_fields", [{}, {"channel": "other"}], ids=["missing", "non-event"])
 def test_invalid_channel_defers_after_backend_attempts(tmp_path, example_yaml_path, channel_fields):
     response = " \n" + json.dumps([
         {"channel": "event", "fact": "valid fact", "category": "fact", "importance": 3, "ts": ""},
@@ -763,6 +765,237 @@ def test_invalid_channel_defers_after_backend_attempts(tmp_path, example_yaml_pa
         assert archive["purify_error"] == f"ValueError: invalid channel: {channel_fields.get('channel')!r}"
         assert archive["purify_raw"] == response
         assert archive["facts"] == []
+
+
+def _glossary_fact(**overrides):
+    return {
+        "channel": "glossary", "fact": "", "category": "fact", "importance": 3, "ts": "",
+        "term": "晨间盘点", "aliases": [], "definition": "早晨回顾待办事项的流程", **overrides,
+    }
+
+
+@pytest.mark.parametrize("field, value", [
+    pytest.param("term", None, id="missing-term"),
+    pytest.param("term", "", id="empty-term"),
+    pytest.param("term", 42, id="non-string-term"),
+    pytest.param("definition", None, id="missing-definition"),
+    pytest.param("definition", "  ", id="blank-definition"),
+    pytest.param("definition", [], id="non-string-definition"),
+    pytest.param("aliases", None, id="missing-aliases"),
+    pytest.param("aliases", "盘点", id="non-list-aliases"),
+    pytest.param("aliases", ["盘点", 42], id="non-string-alias"),
+    pytest.param("aliases", [""], id="empty-alias"),
+    pytest.param("fact", 42, id="non-string-fact"),
+    pytest.param("fact", "[2024-02-29] 助手表示会提醒", id="assistant-speech"),
+    pytest.param("fact", "光\ud800", id="surrogate-fact"),
+    pytest.param("term", "光\ud800", id="surrogate-term"),
+    pytest.param("definition", "光\ud800", id="surrogate-definition"),
+    pytest.param("aliases", ["光\ud800"], id="surrogate-alias"),
+    pytest.param("category", "other", id="invalid-category"),
+    pytest.param("importance", True, id="invalid-importance"),
+])
+def test_invalid_glossary_defers_after_backend_attempts(tmp_path, example_yaml_path, field, value):
+    glossary = _glossary_fact()
+    if value is None:
+        del glossary[field]
+    else:
+        glossary[field] = value
+    response = " \n" + json.dumps([*json.loads(_valid_facts()), glossary]) + "\r\n "
+    max_attempts = 4
+    cfg, now, raw, store, _, client, pager = _pager(
+        tmp_path, example_yaml_path, responses=[response] * (2 * max_attempts),
+        backend_overrides={"max_attempts": max_attempts},
+    )
+    with store:
+        _append_turns(raw, now, 2)
+        assert pager._purify(raw.read_all()[:2]) is None
+        assert client.calls == cfg.purify_backend.max_attempts
+
+        before_calls = client.calls
+        before_cursor, before_count = store.get_active_cursor(), store.count()
+        before_raw = raw.path.read_bytes()
+        result = pager.evict(force=True)
+        assert result.reason == "deferred" and result.deferred is True
+        assert result.inserted_ids == result.updated_ids == ()
+        assert client.calls - before_calls == cfg.purify_backend.max_attempts
+        assert store.count() == before_count
+        assert store.get_active_cursor() == result.cut.cut_msg_id > before_cursor
+        assert raw.path.read_bytes() == before_raw
+        archive = _read_archive(result.backup_path)
+        assert archive["pending"] is True
+        assert archive["attempts"] == cfg.purify_backend.max_attempts
+        assert archive["purify_error"].startswith("ValueError: ")
+        assert archive["purify_raw"] == response
+        assert archive["facts"] == []
+
+
+@pytest.mark.parametrize("aliases, expected_aliases, expected_text, omit_fact", [
+    ([], [], "词条： 晨间盘点 ｜别名：（无）｜定义：早晨回顾待办事项的流程", False),
+    (["盘点", "晨检", "盘点"], ["盘点", "晨检"], "词条： 晨间盘点 ｜别名：盘点、晨检｜定义：早晨回顾待办事项的流程", True),
+], ids=["no-aliases", "multiple-aliases"])
+def test_glossary_insert_and_archive(tmp_path, example_yaml_path, aliases, expected_aliases, expected_text, omit_fact):
+    glossary = _glossary_fact(term=" 晨间盘点 ", aliases=aliases, definition="早晨回顾待办事项的流程  ", ts="2024-02-29")
+    if omit_fact:
+        del glossary["fact"]
+    response = " \n" + json.dumps([glossary], indent=2, ensure_ascii=False) + "\r\n "
+    vector = np.eye(8, dtype=np.float32)[0]
+    _, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[response], vectors={expected_text: vector},
+    )
+    with store:
+        _append_turns(raw, now, 2)
+        result = pager.evict(force=True)
+        assert result.reason == "ok" and result.updated_ids == ()
+        (identifier,) = result.inserted_ids
+        assert store.count() == 1
+        memory = store.get(identifier)
+        assert (memory.channel, memory.term, memory.chunk_id, memory.ts) == ("glossary", " 晨间盘点 ", None, None)
+        assert memory.aliases == json.dumps(expected_aliases, ensure_ascii=False)
+        assert memory.fact_text == expected_text
+        np.testing.assert_array_equal(memory.embedding, vector)
+        archive = _read_archive(result.backup_path)
+        assert set(archive) == {
+            "archived_at", "cut_msg_id", "evicted_count", "model", "purify_instruction_sha", "messages",
+            "purify_raw", "facts", "purify_error",
+        }
+        assert archive["purify_error"] is None
+        assert archive["purify_raw"] == response
+        assert archive["facts"] == [{
+            "channel": "glossary", "fact": "", "category": "fact", "importance": 3, "ts": "",
+            "term": " 晨间盘点 ", "aliases": expected_aliases, "definition": "早晨回顾待办事项的流程  ",
+            "stamped": expected_text, "inserted_id": identifier, "dedup": "insert", "chunk_id": None,
+        }]
+
+
+def test_glossary_upsert_normalized_term_across_evictions(tmp_path, example_yaml_path):
+    first = _glossary_fact(term="Straße", aliases=["旧称"], definition="旧定义")
+    second = _glossary_fact(term="  STRASSE ", aliases=["新称", "新称"], definition="新定义", category="lesson", importance=5)
+    first_text = "词条：Straße｜别名：旧称｜定义：旧定义"
+    second_text = "词条：  STRASSE ｜别名：新称｜定义：新定义"
+    old_vector, new_vector = np.eye(8, dtype=np.float32)[:2]
+    _, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[json.dumps([item]) for item in (first, second)],
+        vectors={first_text: old_vector, second_text: new_vector},
+    )
+    with store:
+        _append_turns(raw, now, 2)
+        first_result = pager.evict(force=True)
+        (identifier,) = first_result.inserted_ids
+        before = store.get(identifier)
+        assert before.fact_text == first_text and before.aliases == '["旧称"]'
+        np.testing.assert_array_equal(before.embedding, old_vector)
+        _append_turns(raw, now, 1)
+        result = pager.evict(force=True)
+        assert result.updated_ids == (identifier,) and result.inserted_ids == ()
+        assert store.count() == 1
+        after = store.get(identifier)
+        assert after.created_at == before.created_at
+        assert after.last_accessed == now[0] > before.last_accessed
+        assert (after.channel, after.term, after.chunk_id, after.ts) == ("glossary", "  STRASSE ", None, None)
+        assert (after.category, after.importance) == ("lesson", 5)
+        assert after.fact_text == second_text and after.aliases == '["新称"]'
+        np.testing.assert_array_equal(after.embedding, new_vector)
+        assert _read_archive(result.backup_path)["facts"] == [{
+            **second, "aliases": ["新称"], "stamped": second_text, "inserted_id": identifier,
+            "dedup": "update", "chunk_id": None,
+        }]
+
+
+@pytest.mark.parametrize("threshold, vector_index, should_update", [
+    (0.88, 0, True), (0.88, 1, False), (1.0, 0, False),
+], ids=["above", "below", "equal"])
+def test_glossary_upsert_uses_strict_configured_cosine_threshold(
+    tmp_path, example_yaml_path, threshold, vector_index, should_update,
+):
+    text = "词条：晨间盘点｜别名：（无）｜定义：早晨回顾待办事项的流程"
+    basis = np.eye(8, dtype=np.float32)
+    _, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[json.dumps([_glossary_fact()])],
+        vectors={text: basis[vector_index]}, pager_overrides={"glossary_upsert_threshold": threshold},
+    )
+    with store:
+        existing = store.insert("旧词条", basis[0], channel="glossary", term="其他词", created_at=123)
+        _append_turns(raw, now, 2)
+        result = pager.evict(force=True)
+        if should_update:
+            assert result.updated_ids == (existing,) and result.inserted_ids == ()
+            assert store.count() == 1
+            assert store.get(existing).created_at == 123
+            assert store.get(existing).fact_text == text
+            assert store.get(existing).term == "晨间盘点"
+        else:
+            assert result.updated_ids == ()
+            (identifier,) = result.inserted_ids
+            assert store.count() == 2
+            assert store.get(existing).fact_text == "旧词条"
+            assert store.get(identifier).fact_text == text
+
+
+def test_glossary_upsert_uses_first_match_by_creation_time_then_id(tmp_path, example_yaml_path):
+    text = "词条：晨间盘点｜别名：（无）｜定义：早晨回顾待办事项的流程"
+    unit, other = np.eye(8, dtype=np.float32)[:2]
+    _, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[json.dumps([_glossary_fact()])], vectors={text: unit},
+    )
+    with store:
+        for identifier, created_at, term, vector in (
+            ("z-old", 123, "晨间盘点", unit),
+            ("0-new", 124, "晨间盘点", unit),
+            ("a-old", 123, "其他词", 0.96 * unit + 0.28 * other),
+        ):
+            store.insert(identifier, vector, channel="glossary", term=term, memory_id=identifier, created_at=created_at)
+        _append_turns(raw, now, 2)
+        result = pager.evict(force=True)
+        assert result.updated_ids == ("a-old",) and result.inserted_ids == ()
+        assert {memory.id: memory.fact_text for memory in store.all_memories()} == {
+            "a-old": text, "z-old": "z-old", "0-new": "0-new",
+        }
+
+
+@pytest.mark.parametrize("glossary_first", [False, True], ids=["event-first", "glossary-first"])
+def test_glossary_and_event_never_deduplicate_each_other(tmp_path, example_yaml_path, glossary_first):
+    glossary = _glossary_fact()
+    event = {"channel": "event", "fact": "晨间盘点完成", "category": "fact", "importance": 3, "ts": "2024-02-29"}
+    facts = [glossary, event] if glossary_first else [event, glossary]
+    glossary_text = "词条：晨间盘点｜别名：（无）｜定义：早晨回顾待办事项的流程"
+    vector = np.eye(8, dtype=np.float32)[0]
+    _, now, raw, store, embedder, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[json.dumps(facts)], vectors={glossary_text: vector},
+    )
+    with store:
+        _append_turns(raw, now, 2)
+        event_text = pager._stamp_date(event["fact"], raw.read_all()[0].ts)
+        embedder._vectors[event_text] = vector
+        result = pager.evict(force=True)
+        assert result.updated_ids == () and len(result.inserted_ids) == 2
+        assert store.count() == 2
+        assert {memory.channel: memory.fact_text for memory in store.all_memories()} == {
+            "event": event_text, "glossary": glossary_text,
+        }
+        for memory in store.all_memories():
+            np.testing.assert_array_equal(memory.embedding, vector)
+
+
+def test_glossary_upsert_sees_new_rows_in_same_batch(tmp_path, example_yaml_path):
+    facts = [_glossary_fact(definition="最初定义"), _glossary_fact(definition="最终定义")]
+    first_text = "词条：晨间盘点｜别名：（无）｜定义：最初定义"
+    last_text = "词条：晨间盘点｜别名：（无）｜定义：最终定义"
+    first_vector, last_vector = np.eye(8, dtype=np.float32)[:2]
+    _, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[json.dumps(facts)], vectors={first_text: first_vector, last_text: last_vector},
+    )
+    with store:
+        _append_turns(raw, now, 2)
+        result = pager.evict(force=True)
+        (identifier,) = result.inserted_ids
+        assert result.updated_ids == (identifier,)
+        assert store.count() == 1
+        assert store.get(identifier).fact_text == last_text
+        np.testing.assert_array_equal(store.get(identifier).embedding, last_vector)
+        assert _read_archive(result.backup_path)["facts"] == [
+            {**facts[0], "stamped": first_text, "inserted_id": identifier, "dedup": "insert", "chunk_id": None},
+            {**facts[1], "stamped": last_text, "inserted_id": identifier, "dedup": "update", "chunk_id": None},
+        ]
 
 
 @pytest.mark.parametrize("ts_fields, expected_local", [
@@ -1558,7 +1791,7 @@ def test_build_core_wires_agy_cli_effort_and_tail(build_core_with_purify_config)
         assert core.purify_client._effort == "medium"
         assert core.purify_client._tail == PURIFY_AGY_TAIL
         assert PURIFY_AGY_TAIL not in core.pager._purify_instruction
-        assert core.pager._purify_instruction_sha == "b460e427cc9b"
+        assert core.pager._purify_instruction_sha == "52fab6c25f14"
 
 
 def test_build_core_wires_agy_cli_workdir_and_timeouts(build_core_with_purify_config):

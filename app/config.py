@@ -74,6 +74,8 @@ class RetrievalCfg:
     recall_anchor_top_k: int
     event_neighbor_window_seconds: int
     event_neighbor_max: int
+    event_neighbor_min_cosine: float
+    glossary_top_k: int
     recency_half_life_days: int
     access_count_boost: float
     weight_sim: float
@@ -87,6 +89,7 @@ class PagerCfg:
     boundary_buffer_turns: int
     boundary_gap_cap_seconds: int
     dedup_threshold: float
+    glossary_upsert_threshold: float
     purify_max_retries: int
     categories: tuple[str, ...]
 
@@ -251,7 +254,10 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
             if not math.isfinite(number) or number < 0:
                 raise ConfigError(f"{path}: must be a finite number >= 0")
             return number
-        if not 0.0 <= value <= 1.0:
+        if path == "pager.glossary_upsert_threshold":
+            if not 0.0 < value <= 1.0:
+                raise ConfigError(f"{path}: must be in (0, 1]")
+        elif not 0.0 <= value <= 1.0:
             raise ConfigError(f"{path}: must be in [0, 1]")
         return float(value)
 
