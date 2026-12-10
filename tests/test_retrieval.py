@@ -1,5 +1,6 @@
 import ast
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -74,13 +75,14 @@ class CountingEmbedder:
 
 @pytest.fixture
 def make_retriever(cfg):
-    def make(db, *, query_vec, recall_vecs=(), decision_vecs=()):
+    def make(db, *, query_vec, recall_vecs=(), decision_vecs=(), retrieval_cfg=None):
         recall = {f"R{i}": v for i, v in enumerate(recall_vecs)}
         decision = {f"D{i}": v for i, v in enumerate(decision_vecs)}
         vectors = {"Q": query_vec, QUERY: query_vec, **recall, **decision}
         embedder = CountingEmbedder(FakeEmbedder(dim=DIM, vectors=vectors))
         retriever = Retriever(
-            store=db, embedder=embedder, retrieval_cfg=cfg.retrieval,
+            store=db, embedder=embedder,
+            retrieval_cfg=cfg.retrieval if retrieval_cfg is None else retrieval_cfg,
             clock=fixed_clock, anchor_phrases=(tuple(recall), tuple(decision)),
         )
         return retriever, embedder
@@ -416,6 +418,126 @@ def test_mark_accessed_called_on_hits(store, add, make_retriever, monkeypatch):
     assert len(calls) == 1
     assert store.get(first).access_count == 4
     assert store.get(second).access_count == 2
+
+
+def test_event_neighbors_match_chunk_or_time_and_reuse_search_work(cfg, store, add, make_retriever, monkeypatch):
+    settings = replace(cfg.retrieval, event_neighbor_max=8, event_neighbor_window_seconds=75)
+    window = settings.event_neighbor_window_seconds
+    anchor = store.insert("anchor", unit(0), chunk_id="batch", ts=0)
+    same_chunk = store.insert("same chunk", mix(-0.2), chunk_id="batch", ts=window * 3)
+    nearby = store.insert("time boundary", mix(0.4), chunk_id="other", ts=-window)
+    store.insert("outside window", unit(1), ts=window + 1)
+    store.insert("other channel", unit(1), channel="glossary", chunk_id="batch", ts=0)
+    add(unit(1))  # A legacy row must not fall back to created_at or last_accessed.
+    retriever, embedder = make_retriever(store, query_vec=unit(0), retrieval_cfg=settings)
+    all_memories = store.all_memories
+    mark_accessed = store.mark_accessed
+    scan_calls = []
+    access_calls = []
+
+    def record_scan():
+        scan_calls.append("all_memories")
+        return all_memories()
+
+    def record_access(ids, *, accessed_at):
+        access_calls.append((list(ids), accessed_at))
+        mark_accessed(ids, accessed_at=accessed_at)
+
+    monkeypatch.setattr(store, "all_memories", record_scan)
+    monkeypatch.setattr(store, "mark_accessed", record_access)
+    for mark in (False, True):
+        scan_calls.clear()
+        embedder.calls.clear()
+        hits = retriever.search(QUERY, mark_accessed=mark)
+        assert scan_calls == ["all_memories"]
+        assert embedder.calls == [(QUERY,)]
+        assert (hits[0].memory.id, hits[0].channel) == (anchor, "recent")
+        assert len(hits) == 3
+        for hit in hits[1:]:
+            assert hit.channel == "neighbor"
+            assert hit.score == hit.cosine
+        assert {hit.memory.id: hit.cosine for hit in hits[1:]} == pytest.approx({
+            same_chunk: -0.2, nearby: 0.4,
+        })
+        assert access_calls == ([([hit.memory.id for hit in hits], NOW)] if mark else [])
+        if not mark:
+            read_only_order = [(hit.memory.id, hit.channel) for hit in hits]
+        else:
+            assert [(hit.memory.id, hit.channel) for hit in hits] == read_only_order
+    for mid in (anchor, same_chunk, nearby):
+        assert store.get(mid).access_count == 1
+
+
+@pytest.mark.parametrize("limit,expected", [
+    (0, set()),
+    (2, {"shared", "higher-only"}),
+    (4, {"shared", "higher-only", "lower-only"}),
+])
+def test_event_neighbor_global_quota_seed_priority_and_dedup(limit, expected, cfg, store, make_retriever):
+    settings = replace(cfg.retrieval, event_neighbor_max=limit)
+    window = settings.event_neighbor_window_seconds
+    lower_ts = NOW + window * 4
+    # Store order starts at the lower-scoring seed and its exclusive neighbor.
+    lower = store.insert("lower seed", mix(0.8), chunk_id="batch", ts=lower_ts, created_at=NOW - DAY)
+    store.insert("lower neighbor", unit(1), memory_id="lower-only", ts=lower_ts, created_at=NOW - DAY)
+    higher = store.insert("higher seed", unit(0), chunk_id="batch", ts=NOW)
+    store.insert("higher neighbor", unit(1), memory_id="higher-only", ts=NOW)
+    store.insert("shared neighbor", unit(1), memory_id="shared", chunk_id="batch")
+    retriever, _ = make_retriever(store, query_vec=unit(0), retrieval_cfg=settings)
+
+    hits = retriever.search(QUERY, mark_accessed=False)
+
+    assert [(hit.memory.id, hit.channel) for hit in hits[:2]] == [(higher, "recent"), (lower, "recent")]
+    neighbors = hits[2:]
+    assert len(neighbors) == len(expected) <= settings.event_neighbor_max
+    assert {hit.memory.id for hit in neighbors} == expected
+    assert all(hit.channel == "neighbor" for hit in neighbors)
+
+
+@pytest.mark.parametrize("chunk_id", [None, ""])
+def test_event_neighbors_require_nonempty_metadata(store, make_retriever, chunk_id):
+    anchor = store.insert("unlinked anchor", unit(0), chunk_id=chunk_id)
+    store.insert("unlinked candidate", unit(1), chunk_id=chunk_id)
+    store.insert("timestamped candidate", unit(1), ts=NOW)
+    retriever, _ = make_retriever(store, query_vec=unit(0))
+
+    assert [hit.memory.id for hit in retriever.search(QUERY)] == [anchor]
+
+
+def test_event_neighbors_append_after_regular_and_decision_quotas(cfg, store, make_retriever):
+    settings = replace(cfg.retrieval, top_k_recent=1, top_k_far=1)
+    old = NOW - 400 * DAY
+    recent = store.insert("recent", mix(0.8), importance=5, chunk_id="batch")
+    far = store.insert("far", mix(0.99), importance=1, created_at=old)
+    decision = store.insert("decision", mix(0.9), category="lesson", importance=1, created_at=old)
+    neighbor = store.insert("neighbor", mix(0.96), importance=1, created_at=old, chunk_id="batch")
+    retriever, _ = make_retriever(
+        store, query_vec=unit(0), decision_vecs=(unit(0),), retrieval_cfg=settings,
+    )
+
+    hits = retriever.search(QUERY)
+
+    assert [(hit.memory.id, hit.channel) for hit in hits] == [
+        (far, "far"), (decision, "decision"), (recent, "recent"), (neighbor, "neighbor"),
+    ]
+    assert hits[-1].score > hits[-2].score  # Appending neighbors must not re-sort all hits.
+
+
+def test_event_neighbors_only_from_final_recall_hits(cfg, store, make_retriever):
+    settings = replace(cfg.retrieval, recall_anchor_top_k=1)
+    kept = store.insert("kept seed", unit(0), chunk_id="kept")
+    discarded = store.insert("decision seed", mix(0.9), category="lesson", chunk_id="discarded")
+    neighbor = store.insert("kept neighbor", unit(1), chunk_id="kept", ts=NOW)
+    store.insert("discarded neighbor", unit(1), chunk_id="discarded")
+    store.insert("neighbor of neighbor", unit(1), ts=NOW)
+    anchor_args = dict(query_vec=unit(0), recall_vecs=(unit(0),), decision_vecs=(unit(0),))
+    uncapped, _ = make_retriever(store, **anchor_args)
+    assert discarded in {hit.memory.id for hit in uncapped.search(QUERY, mark_accessed=False)}
+    retriever, _ = make_retriever(store, retrieval_cfg=settings, **anchor_args)
+
+    hits = retriever.search(QUERY)
+
+    assert [(hit.memory.id, hit.channel) for hit in hits] == [(kept, "recent"), (neighbor, "neighbor")]
 
 
 def test_no_print_no_third_party_logging(repo_root):

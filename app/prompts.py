@@ -22,7 +22,9 @@ PURIFY_INSTRUCTION = (
     "- importance 为 1 到 5 的整数：1-2 仅用于次要信息（无长期价值则直接丢弃），"
     "3 为常规事件/偏好/进行中项目/习惯线索，4-5 为核心偏好、重要关系、长期原则或重大节点。\n"
     "输出要求：只输出合法的 JSON 数组，不要代码围栏或任何解释；没有值得保留的内容时输出 []。\n"
-    '格式示例：[{"fact":"...","category":"fact","importance":3}]'
+    '格式示例：[{"channel":"event","fact":"...","category":"fact","importance":3,"ts":"2026-12-09"}]\n'
+    'channel 只允许取值 "event"（事件类记忆），每条记忆都必须输出该字段。\n'
+    'ts 用于把 fact 中涉及的相对时间（如「昨天」「上周」「上个月」）换算为绝对时间，格式为 "YYYY-MM-DD" 或 "YYYY-MM-DD HH:MM"（本地时间）；无法确定时输出空串 ""。绝对时间只写进 ts 字段，fact 正文仍然不加日期。'
 )
 
 
@@ -36,11 +38,13 @@ PURIFY_JSON_SCHEMA: dict = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["fact", "category", "importance"],
+                "required": ["channel", "fact", "category", "importance", "ts"],
                 "properties": {
+                    "channel": {"type": "string", "enum": ["event"]},
                     "fact": {"type": "string"},
                     "category": {"type": "string", "enum": ["fact", "principle", "lesson"]},
                     "importance": {"type": "integer", "minimum": 1, "maximum": 5},
+                    "ts": {"type": "string"},
                 },
             },
         },

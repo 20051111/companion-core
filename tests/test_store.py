@@ -9,7 +9,7 @@ import pytest
 
 from app.config import load_config
 from app.rawlog import RawLog
-from app.store import Store, StoreError
+from app.store import Store, StoreError, _SCHEMA
 
 
 @pytest.fixture
@@ -56,6 +56,10 @@ def test_schema_matches_architecture(store, db_path):
         ("created_at", "INTEGER", 1, None, 0),
         ("last_accessed", "INTEGER", 1, None, 0),
         ("access_count", "INTEGER", 0, "0", 0),
+        ("channel", "TEXT", 1, "'event'", 0),
+        ("chunk_id", "TEXT", 0, None, 0),
+        ("ts", "INTEGER", 0, None, 0),
+        ("aliases", "TEXT", 1, "'[]'", 0),
     ], [
         ("key", "TEXT", 0, None, 1),
         ("value", "TEXT", 1, None, 0),
@@ -73,6 +77,65 @@ def test_schema_init_is_idempotent(db_path, categories, vector):
         assert second.count() == 1
         assert second.get(identifier).fact_text == "original"
         np.testing.assert_array_equal(second.get(identifier).embedding, vector)
+
+
+def test_legacy_schema_migration_is_idempotent(store, db_path, tmp_path, categories, vector):
+    legacy_path = tmp_path / "legacy.db"
+    old_rows = [
+        ("old-a", "旧记忆", vector.tobytes(), "fact", 5, 100, 200, 4),
+        ("old-b", "another", vector[::-1].tobytes(), "fact", 1, 300, 300, 0),
+    ]
+    with closing(sqlite3.connect(legacy_path)) as conn:
+        conn.executescript("""
+            CREATE TABLE system_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE memories (
+                id TEXT PRIMARY KEY,
+                fact_text TEXT NOT NULL,
+                embedding BLOB NOT NULL,
+                category TEXT DEFAULT 'fact',
+                importance INTEGER DEFAULT 3,
+                created_at INTEGER NOT NULL,
+                last_accessed INTEGER NOT NULL,
+                access_count INTEGER DEFAULT 0
+            );
+        """)
+        conn.executemany("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?, ?, ?)", old_rows)
+        conn.commit()
+
+    fresh_schema = _schema(db_path)
+    for _ in range(3):  # Migrate, then close and reopen twice.
+        with Store(legacy_path, categories=categories) as migrated:
+            assert _schema(legacy_path) == fresh_schema
+            assert migrated.count() == len(old_rows)
+            for record in migrated.all_memories():
+                assert (record.channel, record.chunk_id, record.ts, record.aliases) == (
+                    "event", None, None, "[]",
+                )
+            with closing(sqlite3.connect(legacy_path)) as conn:
+                assert conn.execute(
+                    "SELECT id, fact_text, embedding, category, importance, created_at, "
+                    "last_accessed, access_count FROM memories ORDER BY id"
+                ).fetchall() == old_rows
+
+
+def test_fresh_create_schema_matches_initialized_store(store, db_path, tmp_path):
+    fresh_path = tmp_path / "create-only.db"
+    with closing(sqlite3.connect(fresh_path)) as conn:
+        conn.executescript(_SCHEMA)
+    assert _schema(fresh_path) == _schema(db_path)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        (dict(channel="event", chunk_id="abc123", ts=1765121400, aliases='["x"]'),
+         ("event", "abc123", 1765121400, '["x"]')),
+        ({}, ("event", None, None, "[]")),
+    ],
+)
+def test_insert_memory_channel_fields(store, vector, kwargs, expected):
+    record = store.get(store.insert("event", vector, **kwargs))
+    assert (record.channel, record.chunk_id, record.ts, record.aliases) == expected
 
 
 def test_category_enum_from_config(store, categories, tmp_path, vector):

@@ -313,7 +313,15 @@ class MemoryPager:
                         raise ValueError("invalid fact category")
                     if isinstance(importance, bool) or not isinstance(importance, int) or not 1 <= importance <= 5:
                         raise ValueError("importance must be an integer from 1 to 5")
-                    normalized.append({"fact": fact, "category": category, "importance": importance})
+                    channel = item.get("channel")
+                    if channel != "event":
+                        raise ValueError(f"invalid channel: {channel!r}")
+                    ts_raw = item.get("ts", "")
+                    if not isinstance(ts_raw, str):
+                        ts_raw = ""
+                    normalized.append({
+                        "channel": "event", "fact": fact, "category": category, "importance": importance, "ts": ts_raw,
+                    })
                 self._last_purify_raw = response
                 self._last_purify_error = None
                 return _PurifyOutcome(True, normalized, response, attempt)
@@ -346,15 +354,17 @@ class MemoryPager:
         category: str,
         importance: int,
         created_at: int,
+        chunk_id: str,
+        ts: int,
     ) -> str:
         identifier = uuid.uuid4().hex
         vector = np.asarray(embedding, dtype=np.float32)
         if vector.ndim != 1 or vector.size == 0:
             raise PagerError("embedding must be a non-empty one-dimensional array")
         conn.execute(
-            "INSERT INTO memories (id, fact_text, embedding, category, importance, created_at, last_accessed, access_count) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
-            (identifier, fact_text, vector.tobytes(), category, importance, created_at, created_at),
+            "INSERT INTO memories (id, fact_text, embedding, category, importance, created_at, last_accessed, "
+            "access_count, channel, chunk_id, ts) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'event', ?, ?)",
+            (identifier, fact_text, vector.tobytes(), category, importance, created_at, created_at, chunk_id, ts),
         )
         return identifier
 
@@ -654,7 +664,21 @@ class MemoryPager:
         inserted: list[str] = []
         updated: list[str] = []
         fact_records: list[dict[str, Any]] = []
+        chunk_id = uuid.uuid4().hex
         for fact in facts:
+            ts_raw = fact.get("ts", "")
+            ts = None
+            if isinstance(ts_raw, str) and ts_raw:
+                for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M"):
+                    try:
+                        dt = datetime.strptime(ts_raw, fmt)
+                    except ValueError:
+                        continue
+                    ts = int(dt.replace(tzinfo=_zone(self._config.timezone)).timestamp())
+                    break
+            if ts is None:
+                ts = fact_ts
+                logger.warning("invalid or missing memory fact ts %r; using chunk timestamp %d", ts_raw, fact_ts)
             text = self._stamp_date(fact["fact"], fact_ts)
             vector = np.asarray(self._embedder.embed([text])[0], dtype=np.float32)
             existing = conn.execute("SELECT id, embedding FROM memories ORDER BY created_at ASC, id ASC").fetchall()
@@ -667,8 +691,9 @@ class MemoryPager:
                     best_id = identifier
             if best_id is not None and best_similarity > self._config.pager.dedup_threshold:
                 if conn.execute(
-                    "UPDATE memories SET fact_text = ?, embedding = ?, last_accessed = ? WHERE id = ?",
-                    (text, vector.tobytes(), self._clock(), best_id),
+                    "UPDATE memories SET fact_text = ?, embedding = ?, last_accessed = ?, chunk_id = ?, ts = ? "
+                    "WHERE id = ?",
+                    (text, vector.tobytes(), self._clock(), chunk_id, ts, best_id),
                 ).rowcount != 1:
                     raise PagerError(f"memory not found: {best_id}")
                 identifier = best_id
@@ -682,8 +707,10 @@ class MemoryPager:
                     category=fact["category"],
                     importance=fact["importance"],
                     created_at=fact_ts,
+                    chunk_id=chunk_id,
+                    ts=ts,
                 )
                 inserted.append(identifier)
                 dedup = "insert"
-            fact_records.append({**fact, "stamped": text, "inserted_id": identifier, "dedup": dedup})
+            fact_records.append({**fact, "stamped": text, "inserted_id": identifier, "dedup": dedup, "chunk_id": chunk_id})
         return inserted, updated, fact_records

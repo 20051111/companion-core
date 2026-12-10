@@ -72,6 +72,8 @@ class RetrievalCfg:
     anchor_threshold: float
     recall_anchor_sim_threshold: float
     recall_anchor_top_k: int
+    event_neighbor_window_seconds: int
+    event_neighbor_max: int
     recency_half_life_days: int
     access_count_boost: float
     weight_sim: float
@@ -229,6 +231,8 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
             raise ConfigError(f"{path}: expected an integer")
         minimum = 1 if path.startswith("window.") or path == "retrieval.recency_half_life_days" else 0
         if path in {"purify_backend.timeout_seconds", "purify_backend.max_attempts"}:
+            minimum = 1
+        if path == "retrieval.event_neighbor_window_seconds":
             minimum = 1
         if value < minimum:
             raise ConfigError(f"{path}: must be at least {minimum}")
