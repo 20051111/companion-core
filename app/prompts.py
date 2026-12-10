@@ -25,6 +25,13 @@ PURIFY_INSTRUCTION = (
     '格式示例：[{"channel":"event","fact":"...","category":"fact","importance":3,"ts":"2026-12-09"}]\n'
     'channel 只允许取值 "event"（事件类记忆），每条记忆都必须输出该字段。\n'
     'ts 用于把 fact 中涉及的相对时间（如「昨天」「上周」「上个月」）换算为绝对时间，格式为 "YYYY-MM-DD" 或 "YYYY-MM-DD HH:MM"（本地时间）；无法确定时输出空串 ""。绝对时间只写进 ts 字段，fact 正文仍然不加日期。'
+    '\n通道补充规则（channel 取值以本段为准）：\n'
+    '- channel 只允许取值 "event"（一次性情景事实）或 "glossary"（私有词条、项目名或双方约定的专有称呼）。\n'
+    '- glossary 只收录反复出现或需要解释才能听懂的专有说法；值得保留的一次性事件仍走 event。\n'
+    '- glossary 条目必须额外输出 term（词条本身，非空字符串）、aliases（由非空字符串组成的别名数组，无别名输出 []）、'
+    'definition（定义，非空字符串）。fact 和 ts 字段都留空串 ""；正文由系统拼接生成。\n'
+    'glossary 格式示例：[{"channel":"glossary","fact":"","category":"fact","importance":3,"ts":"",'
+    '"term":"晨间盘点","aliases":["盘点"],"definition":"用户为每天早晨回顾待办事项的流程起的名字"}]'
 )
 
 
@@ -40,11 +47,14 @@ PURIFY_JSON_SCHEMA: dict = {
                 "additionalProperties": False,
                 "required": ["channel", "fact", "category", "importance", "ts"],
                 "properties": {
-                    "channel": {"type": "string", "enum": ["event"]},
+                    "channel": {"type": "string", "enum": ["event", "glossary"]},
                     "fact": {"type": "string"},
                     "category": {"type": "string", "enum": ["fact", "principle", "lesson"]},
                     "importance": {"type": "integer", "minimum": 1, "maximum": 5},
                     "ts": {"type": "string"},
+                    "term": {"type": "string"},
+                    "aliases": {"type": "array", "items": {"type": "string"}},
+                    "definition": {"type": "string"},
                 },
             },
         },

@@ -1,5 +1,8 @@
 """Local episodic memory retrieval with noise gating and anchor routing."""
 
+# Future hybrid retrieval: index term, aliases, and fact_text in an FTS5 virtual
+# table and combine BM25 results with vector recall.
+
 from __future__ import annotations
 
 import logging
@@ -15,6 +18,7 @@ from app.embedder import Embedder
 from app.store import Memory, Store
 
 logger = logging.getLogger(__name__)
+_MAX_IMPORTANCE = 5
 
 
 class RetrievalError(Exception):
@@ -88,7 +92,7 @@ class Retriever:
         return (
             cfg.weight_sim * cosine
             + cfg.weight_recency * math.exp(-dt_days / decay_days)
-            + cfg.weight_importance * (importance / 5)
+            + cfg.weight_importance * (importance / _MAX_IMPORTANCE)
         )
 
     def search(self, query_text: str, *, mark_accessed: bool = True) -> list[Hit]:
@@ -109,7 +113,10 @@ class Retriever:
             threshold = cfg.sim_threshold
             cap_recent, cap_far = cfg.top_k_recent, cfg.top_k_far
 
-        pool = [(memory, sim) for memory, sim in candidates if sim >= threshold]
+        pool = [
+            (memory, sim) for memory, sim in candidates
+            if memory.channel != "glossary" and sim >= threshold
+        ]
         recent = [
             Hit(
                 memory,
@@ -134,7 +141,8 @@ class Retriever:
             non_fact_categories = tuple(c for c in self._store.categories if c != "fact")
             decision_pool = [
                 (memory, sim) for memory, sim in candidates
-                if sim >= cfg.sim_threshold and memory.category in non_fact_categories
+                if memory.channel != "glossary"
+                and sim >= cfg.sim_threshold and memory.category in non_fact_categories
             ]
             decision_pool.sort(key=lambda pair: pair[1], reverse=True)
             decision = [
@@ -150,6 +158,23 @@ class Retriever:
             hits = hits[:cfg.recall_anchor_top_k]
         if hits and cfg.event_neighbor_max:
             hits.extend(self._event_neighbors(hits, candidates))
+
+        if cfg.glossary_top_k:
+            glossary = [
+                Hit(
+                    memory,
+                    score=(
+                        cfg.weight_sim * sim + cfg.weight_recency * 1.0
+                        + cfg.weight_importance * (memory.importance / _MAX_IMPORTANCE)
+                    ),
+                    cosine=sim,
+                    channel="glossary",
+                )
+                for memory, sim in candidates
+                if memory.channel == "glossary" and sim >= cfg.sim_threshold
+            ]
+            glossary.sort(key=lambda hit: (-hit.score, hit.memory.id))
+            hits.extend(glossary[:cfg.glossary_top_k])
         if hits and mark_accessed:
             self._store.mark_accessed([hit.memory.id for hit in hits], accessed_at=now)
         logger.debug("Retrieved %d memories (recall=%s, decision=%s)", len(hits), recall_hit, decision_hit)
@@ -163,12 +188,15 @@ class Retriever:
         neighbors: list[Hit] = []
         window = self._cfg.event_neighbor_window_seconds
         limit = self._cfg.event_neighbor_max
+        min_cosine = self._cfg.event_neighbor_min_cosine
         for hit in hits:
             anchor = hit.memory
             if not anchor.chunk_id and anchor.ts is None:
                 continue
             for memory, sim in candidates:
                 if memory.id in seen or memory.channel != "event":
+                    continue
+                if min_cosine and not (sim >= min_cosine):
                     continue
                 same_chunk = bool(anchor.chunk_id) and anchor.chunk_id == memory.chunk_id
                 nearby_time = (

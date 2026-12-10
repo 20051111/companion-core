@@ -1,4 +1,4 @@
-"""The purifier prompt lives in exactly one place and is byte-stable (B3.1 v6)."""
+"""The purifier prompt lives in exactly one place and is byte-stable (B3.2 v7)."""
 
 import ast
 import hashlib
@@ -16,7 +16,7 @@ from app.memory_pager import MemoryPager
 from app.rawlog import RawLog
 from app.store import Store
 
-EXPECTED_SHA = "b460e427cc9b"
+EXPECTED_SHA = "52fab6c25f14"
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 
 
@@ -39,7 +39,8 @@ def _top_level_assignments(path, name):
     return targets
 
 
-def test_purify_instruction_fingerprint_is_v6():
+def test_purify_instruction_fingerprint_is_v7():
+    assert EXPECTED_SHA != "b460e427cc9b"
     assert _sha(prompts.PURIFY_INSTRUCTION) == EXPECTED_SHA
     assert _sha(cli_chat.PURIFY_INSTRUCTION) == EXPECTED_SHA
 
@@ -61,6 +62,29 @@ def test_purify_instruction_invariants():
     assert "严禁记录 [assistant] 的任何表述、承诺、反应或后续行为" in text
     assert "category 只能是" in text
     assert "importance 为 1 到 5 的整数" in text
+
+
+def test_v7_appends_glossary_rules_and_example():
+    v6, rules = prompts.PURIFY_INSTRUCTION.split("\n通道补充规则（channel 取值以本段为准）：\n", 1)
+    assert _sha(v6) == "b460e427cc9b"
+    assert 'channel 只允许取值 "event"（一次性情景事实）或 "glossary"' in rules
+    assert "glossary 只收录反复出现或需要解释才能听懂的专有说法" in rules
+    assert "一次性事件仍走 event" in rules
+    assert "term（词条本身，非空字符串）" in rules
+    assert "aliases（由非空字符串组成的别名数组，无别名输出 []）" in rules
+    assert "definition（定义，非空字符串）" in rules
+    assert 'fact 和 ts 字段都留空串 ""；正文由系统拼接生成' in rules
+    _, example = rules.split("glossary 格式示例：", 1)
+    assert json.loads(example) == [{
+        "channel": "glossary",
+        "fact": "",
+        "category": "fact",
+        "importance": 3,
+        "ts": "",
+        "term": "晨间盘点",
+        "aliases": ["盘点"],
+        "definition": "用户为每天早晨回顾待办事项的流程起的名字",
+    }]
 
 
 def test_agy_constants_are_defined_once_and_preserve_v6():
@@ -89,11 +113,14 @@ def test_agy_schema_requires_a_facts_object():
     assert item["additionalProperties"] is False
     assert item["required"] == ["channel", "fact", "category", "importance", "ts"]
     assert item["properties"] == {
-        "channel": {"type": "string", "enum": ["event"]},
+        "channel": {"type": "string", "enum": ["event", "glossary"]},
         "fact": {"type": "string"},
         "category": {"type": "string", "enum": ["fact", "principle", "lesson"]},
         "importance": {"type": "integer", "minimum": 1, "maximum": 5},
         "ts": {"type": "string"},
+        "term": {"type": "string"},
+        "aliases": {"type": "array", "items": {"type": "string"}},
+        "definition": {"type": "string"},
     }
     assert json.loads(json.dumps(schema)) == schema
 

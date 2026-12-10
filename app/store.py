@@ -33,13 +33,16 @@ class Memory:
     chunk_id: str | None = None
     ts: int | None = None
     aliases: str = "[]"
+    term: str | None = None
 
 
+# A future FTS5 virtual table could index term, aliases, and fact_text for BM25 hybrid retrieval.
 _MEMORY_CHANNEL_COLUMNS = (
     "channel TEXT NOT NULL DEFAULT 'event'",
     "chunk_id TEXT",
     "ts INTEGER",
     "aliases TEXT NOT NULL DEFAULT '[]'",
+    "term TEXT",
 )
 _MEMORY_CHANNEL_SCHEMA = ",\n    ".join(_MEMORY_CHANNEL_COLUMNS)
 
@@ -127,7 +130,7 @@ class Store:
             created_at=row["created_at"], last_accessed=row["last_accessed"],
             access_count=row["access_count"],
             channel=row["channel"], chunk_id=row["chunk_id"],
-            ts=row["ts"], aliases=row["aliases"],
+            ts=row["ts"], aliases=row["aliases"], term=row["term"],
         )
 
     def insert(
@@ -143,6 +146,7 @@ class Store:
         chunk_id: str | None = None,
         ts: int | None = None,
         aliases: str = "[]",
+        term: str | None = None,
     ) -> str:
         if category not in self.categories:
             raise StoreError(f"invalid category: {category!r}")
@@ -159,10 +163,10 @@ class Store:
         try:
             conn.execute(
                 "INSERT INTO memories (id, fact_text, embedding, category, importance, "
-                "created_at, last_accessed, access_count, channel, chunk_id, ts, aliases) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                "created_at, last_accessed, access_count, channel, chunk_id, ts, aliases, term) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
                 (identifier, fact_text, vector.tobytes(), category, importance, timestamp,
-                 timestamp, channel, chunk_id, ts, aliases),
+                 timestamp, channel, chunk_id, ts, aliases, term),
             )
             conn.commit()
         except sqlite3.Error as exc:

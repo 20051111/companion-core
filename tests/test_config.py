@@ -62,14 +62,14 @@ def _mutate(example_yaml_path, tmp_path):
     return load_mutated
 
 
-def test_template_has_exactly_62_leaves(example_yaml_path):
+def test_template_has_exactly_65_leaves(example_yaml_path):
     template = _load_template_yaml(example_yaml_path)
     assert set(template) == {
         "paths", "api_keys", "endpoints", "models", "window", "retrieval", "pager", "purify_backend",
         "logging", "timezone", "qq",
     }
     leaves = dict(_leaves(template))
-    assert len(leaves) == 62
+    assert len(leaves) == 65
     assert {path for path, value in leaves.items() if isinstance(value, list)} == {
         "retrieval.anchor_phrases.recall", "retrieval.anchor_phrases.decision", "pager.categories",
         "purify_backend.backoff_seconds", "qq.admin_user_ids", "qq.allow_group_ids",
@@ -80,7 +80,7 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
     template_leaves = dict(_leaves(_load_template_yaml(example_yaml_path)))
     declared = list(iter_leaf_fields())
     dataclass_leaves = dict(declared)
-    assert len(declared) == 62
+    assert len(declared) == 65
     assert template_leaves.keys() == dataclass_leaves.keys()
     assert list(dataclass_leaves) == list(template_leaves)
     for path, value in template_leaves.items():
@@ -129,6 +129,8 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "retrieval.recall_anchor_top_k": 8,
         "retrieval.event_neighbor_window_seconds": 1800,
         "retrieval.event_neighbor_max": 2,
+        "retrieval.event_neighbor_min_cosine": 0.35,
+        "retrieval.glossary_top_k": 2,
         "retrieval.recency_half_life_days": 30,
         "retrieval.access_count_boost": 0.2,
         "retrieval.weight_sim": 0.65,
@@ -139,6 +141,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "pager.boundary_buffer_turns": 5,
         "pager.boundary_gap_cap_seconds": 1800,
         "pager.dedup_threshold": 0.88,
+        "pager.glossary_upsert_threshold": 0.88,
         "pager.purify_max_retries": 1,
         "pager.categories": ("fact", "principle", "lesson"),
         "purify_backend.kind": "agy_cli",
@@ -163,10 +166,50 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "qq.reply_delay_per_char": 0.04,
         "qq.reply_delay_max": 4.0,
     }
-    assert len(expected) == 62
+    assert len(expected) == 65
     for path, value in expected.items():
         assert _get(cfg, path) == value, path
     assert isinstance(cfg.window.hard_limit_tokens, int)
+
+
+@pytest.mark.parametrize("path", [
+    "retrieval.event_neighbor_min_cosine", "retrieval.glossary_top_k", "pager.glossary_upsert_threshold",
+])
+def test_b32_missing_fields(_mutate, path):
+    with pytest.raises(ConfigError, match=rf"^{re.escape(path)}: required field missing$"):
+        _mutate(path, _DELETE)
+
+
+@pytest.mark.parametrize(("path", "value", "message"), [
+    ("retrieval.event_neighbor_min_cosine", -0.1, "must be in [0, 1]"),
+    ("retrieval.event_neighbor_min_cosine", 1.1, "must be in [0, 1]"),
+    ("retrieval.event_neighbor_min_cosine", "0.35", "expected a number"),
+    ("retrieval.event_neighbor_min_cosine", True, "expected a number"),
+    ("retrieval.glossary_top_k", -1, "must be at least 0"),
+    ("retrieval.glossary_top_k", "2", "expected an integer"),
+    ("retrieval.glossary_top_k", 2.0, "expected an integer"),
+    ("retrieval.glossary_top_k", True, "expected an integer"),
+    ("pager.glossary_upsert_threshold", 0, "must be in (0, 1]"),
+    ("pager.glossary_upsert_threshold", 0.0, "must be in (0, 1]"),
+    ("pager.glossary_upsert_threshold", -0.1, "must be in (0, 1]"),
+    ("pager.glossary_upsert_threshold", 1.1, "must be in (0, 1]"),
+    ("pager.glossary_upsert_threshold", "0.88", "expected a number"),
+    ("pager.glossary_upsert_threshold", True, "expected a number"),
+])
+def test_b32_invalid_field_values(_mutate, path, value, message):
+    with pytest.raises(ConfigError, match=rf"^{re.escape(f'{path}: {message}')}$"):
+        _mutate(path, value)
+
+
+@pytest.mark.parametrize(("path", "value", "expected"), [
+    ("retrieval.event_neighbor_min_cosine", 0, 0.0),
+    ("retrieval.event_neighbor_min_cosine", 1, 1.0),
+    ("retrieval.glossary_top_k", 0, 0),
+    ("pager.glossary_upsert_threshold", 1, 1.0),
+])
+def test_b32_valid_field_boundaries(_mutate, path, value, expected):
+    actual = _get(_mutate(path, value), path)
+    assert actual == expected and type(actual) is type(expected)
 
 
 @pytest.mark.parametrize(("value", "message"), [

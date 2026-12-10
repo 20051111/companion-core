@@ -59,6 +59,8 @@ retrieval:
   recall_anchor_top_k: 8        # 回溯锚点命中后的召回上限
   event_neighbor_window_seconds: 1800  # event 邻域回捞时间窗（秒）
   event_neighbor_max: 2         # event 邻域回捞全局条数上限（0 = 关闭）
+  event_neighbor_min_cosine: 0.35  # event 邻域回捞 cosine 下限（0 = 不设门槛）
+  glossary_top_k: 2             # glossary 独立池召回条数（0 = 关闭 glossary 召回）
   recency_half_life_days: 30    # 时间衰减基准（公式中的 30 days）
   access_count_boost: 0.2       # 公式中的 0.2
   weight_sim: 0.65              # 近期通道权重：余弦相似度
@@ -79,6 +81,7 @@ pager:
   boundary_buffer_turns: 5      # 软对齐 ±5 轮缓冲带
   boundary_gap_cap_seconds: 1800  # BoundaryScore 中 Δt 的饱和上限（30 分钟）
   dedup_threshold: 0.88         # 高于此值执行状态覆盖更新，否则插入新记录
+  glossary_upsert_threshold: 0.88  # glossary Upsert 覆盖的 cosine 阈值（> 该值即覆盖）
   purify_max_retries: 1         # 提纯 JSON 解析失败重试次数（D4）
   categories: [fact, principle, lesson]
 

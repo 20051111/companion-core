@@ -60,6 +60,7 @@ def test_schema_matches_architecture(store, db_path):
         ("chunk_id", "TEXT", 0, None, 0),
         ("ts", "INTEGER", 0, None, 0),
         ("aliases", "TEXT", 1, "'[]'", 0),
+        ("term", "TEXT", 0, None, 0),
     ], [
         ("key", "TEXT", 0, None, 1),
         ("value", "TEXT", 1, None, 0),
@@ -79,7 +80,10 @@ def test_schema_init_is_idempotent(db_path, categories, vector):
         np.testing.assert_array_equal(second.get(identifier).embedding, vector)
 
 
-def test_legacy_schema_migration_is_idempotent(store, db_path, tmp_path, categories, vector):
+@pytest.mark.parametrize("has_channel_columns", [False, True], ids=["v0.1", "B3.1"])
+def test_legacy_schema_migration_is_idempotent(
+    store, db_path, tmp_path, categories, vector, has_channel_columns,
+):
     legacy_path = tmp_path / "legacy.db"
     old_rows = [
         ("old-a", "旧记忆", vector.tobytes(), "fact", 5, 100, 200, 4),
@@ -100,18 +104,32 @@ def test_legacy_schema_migration_is_idempotent(store, db_path, tmp_path, categor
             );
         """)
         conn.executemany("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?, ?, ?)", old_rows)
+        if has_channel_columns:
+            conn.executescript("""
+                ALTER TABLE memories ADD COLUMN channel TEXT NOT NULL DEFAULT 'event';
+                ALTER TABLE memories ADD COLUMN chunk_id TEXT;
+                ALTER TABLE memories ADD COLUMN ts INTEGER;
+                ALTER TABLE memories ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]';
+            """)
         conn.commit()
 
+    fresh_path = tmp_path / "create-only.db"
+    with closing(sqlite3.connect(fresh_path)) as conn:
+        conn.executescript(_SCHEMA)
+        fresh_info = conn.execute("PRAGMA table_info(memories)").fetchall()
     fresh_schema = _schema(db_path)
     for _ in range(3):  # Migrate, then close and reopen twice.
         with Store(legacy_path, categories=categories) as migrated:
             assert _schema(legacy_path) == fresh_schema
             assert migrated.count() == len(old_rows)
             for record in migrated.all_memories():
-                assert (record.channel, record.chunk_id, record.ts, record.aliases) == (
-                    "event", None, None, "[]",
+                assert (record.channel, record.chunk_id, record.ts, record.aliases, record.term) == (
+                    "event", None, None, "[]", None,
                 )
             with closing(sqlite3.connect(legacy_path)) as conn:
+                migrated_info = conn.execute("PRAGMA table_info(memories)").fetchall()
+                assert migrated_info == fresh_info
+                assert [row[1] for row in migrated_info].count("term") == 1
                 assert conn.execute(
                     "SELECT id, fact_text, embedding, category, importance, created_at, "
                     "last_accessed, access_count FROM memories ORDER BY id"
@@ -129,13 +147,18 @@ def test_fresh_create_schema_matches_initialized_store(store, db_path, tmp_path)
     ("kwargs", "expected"),
     [
         (dict(channel="event", chunk_id="abc123", ts=1765121400, aliases='["x"]'),
-         ("event", "abc123", 1765121400, '["x"]')),
-        ({}, ("event", None, None, "[]")),
+         ("event", "abc123", 1765121400, '["x"]', None)),
+        ({}, ("event", None, None, "[]", None)),
+        (dict(channel="glossary", term="  火星 Mars  "),
+         ("glossary", None, None, "[]", "  火星 Mars  ")),
     ],
 )
-def test_insert_memory_channel_fields(store, vector, kwargs, expected):
-    record = store.get(store.insert("event", vector, **kwargs))
-    assert (record.channel, record.chunk_id, record.ts, record.aliases) == expected
+def test_insert_memory_channel_fields(store, db_path, vector, kwargs, expected):
+    identifier = store.insert("event", vector, **kwargs)
+    record = store.get(identifier)
+    assert (record.channel, record.chunk_id, record.ts, record.aliases, record.term) == expected
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT term FROM memories WHERE id = ?", (identifier,)).fetchone() == (expected[-1],)
 
 
 def test_category_enum_from_config(store, categories, tmp_path, vector):
