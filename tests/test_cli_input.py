@@ -787,3 +787,60 @@ def test_drain_timer_swallows_periodic_drain_errors(monkeypatch, caplog):
 
     assert not thread.is_alive()
     assert (cli_chat.__name__, cli_chat.logging.WARNING, "后台提纯补齐失败：test drain failure") in caplog.record_tuples
+
+
+def _run_digest_command(core, default_terminal, command):
+    lines = iter([command, "/exit"])
+    default_terminal.run(core, (), input_fn=lambda _: next(lines))
+    [block] = default_terminal.stream.blocks
+    return block.removeprefix(CLEAR).removesuffix("\n")
+
+
+def test_digest_command_with_no_summaries_does_not_generate(make_core, default_terminal, monkeypatch):
+    core = make_core()
+    monkeypatch.setattr(cli_chat, "run_session_digest", _unexpected)
+
+    assert _run_digest_command(core, default_terminal, "/digest") == "（还没有近况摘要）"
+    assert core.client.calls == 0 == core.purify_client.calls
+    assert "/digest" not in cli_chat.build_default_registry(lambda _: "")
+
+
+def test_digest_now_with_too_few_turns_does_not_write_summary(make_core, default_terminal, monkeypatch):
+    core = make_core()
+    monkeypatch.delenv("COMPANION_SESSION_DIGEST", raising=False)
+    path = cli_chat.Path(core.config.paths.memory_dir) / "session_summaries.jsonl"
+
+    assert _run_digest_command(core, default_terminal, "/digest now").splitlines() == [
+        "近况摘要未生成（user 消息不足 3 条 / 开关关闭 / 生成失败）",
+        "（还没有近况摘要）",
+    ]
+    assert not path.exists()
+
+
+def test_digest_now_reports_generated_summary(make_core, default_terminal, monkeypatch):
+    core = make_core()
+    calls = []
+
+    def generate(actual_core):
+        assert actual_core is core
+        calls.append(actual_core)
+        path = cli_chat.Path(actual_core.config.paths.memory_dir) / "session_summaries.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as target:
+            target.write(
+                '{"ts":1,"text":"测试近况","first_msg_id":1,"last_msg_id":6,'
+                '"user_turns":3,"model":"fake-model"}\n'
+            )
+        return True
+
+    monkeypatch.setattr(cli_chat, "run_session_digest", generate)
+    assert _run_digest_command(core, default_terminal, "/digest now").splitlines() == [
+        "已生成近况摘要：",
+        "- [1970-01-01 08:00] 测试近况",
+    ]
+    assert calls == [core]
+    assert core.client.calls == 0 == core.purify_client.calls
+
+
+def test_digest_with_invalid_argument_reports_usage(make_core, default_terminal):
+    assert _run_digest_command(make_core(), default_terminal, "/digest bad") == "用法：/digest [now]"

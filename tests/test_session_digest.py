@@ -597,4 +597,4 @@ def test_digest_source_guards(repo_root):
     assert ("digest" in (repo_root / "app" / "commands.py").read_text(encoding="utf-8")) == False
     assert ("print(" in (repo_root / "app" / "qq_bot.py").read_text(encoding="utf-8")) == False
     assert cli_chat.digest_command.__qualname__ == "digest_command"
-    assert ('"/digest"' in inspect.getsource(cli_chat.run_repl)) == False
+    assert ('"/digest"' in inspect.getsource(cli_chat.run_repl)) == True
