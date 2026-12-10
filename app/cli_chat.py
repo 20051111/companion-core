@@ -32,6 +32,7 @@ from app.memory_pager import EvictResult, MemoryPager, PURIFY_DRAIN_INTERVAL_SEC
 from app.rawlog import RawLog, RawLogError, RawMessage
 from app.retrieval import Hit, Retriever
 from app.session import TurnCoordinator
+from app.session_digest import SUMMARIES_FILENAME, format_digest, load_summaries, run_session_digest
 from app.store import Store, StoreError
 from app.commands import build_default_registry
 from app.snapshot import SnapshotError, SnapshotMetadata, SnapshotService, load_snapshot_config
@@ -197,6 +198,20 @@ def format_history(messages: list[RawMessage], timezone_name: str) -> str:
         media = f"  [媒体 {len(message.media_refs)} 个]" if message.media_refs else ""
         lines.append(f"#{message.msg_id} {who} {when}{media}\n    {text}")
     return "\n".join(lines)
+
+
+def digest_command(core, argument: str) -> str:
+    argument = argument.strip().lower()
+    if argument not in {"", "now"}:
+        return "用法：/digest [now]"
+    summaries_path = Path(core.config.paths.memory_dir) / SUMMARIES_FILENAME
+    generated = run_session_digest(core) if argument == "now" else False
+    summaries = load_summaries(summaries_path)
+    if argument == "now":
+        head = "已生成近况摘要：\n" if generated else "近况摘要未生成（user 消息不足 3 条 / 开关关闭 / 生成失败）\n"
+    else:
+        head = ""
+    return head + format_digest(summaries, core.config.timezone)
 
 
 def read_assistant_name(memory_dir: str | Path) -> str:
@@ -715,6 +730,8 @@ def main() -> int:
                 )
             finally:
                 timer_stop.set()
+            print("正在生成近况摘要…")
+            run_session_digest(core)
     except (ConfigError, ContextBuildError, CoreError, StoreError, OSError) as exc:
         print(f"启动失败：{exc}", file=sys.stderr)
         return 1

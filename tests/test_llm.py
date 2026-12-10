@@ -643,3 +643,77 @@ def test_agy_parses_live_captured_stream_sample():
     assert result["structured_output"]["facts"][0]["fact"] == "f"
     assert "finished_reason" not in result
     assert tool_steps == 0
+
+
+@pytest.mark.parametrize(
+    ("options", "expected_effort", "expected_kwargs"),
+    [
+        pytest.param(
+            {"thinking_effort": "medium", "disable_thinking_kwargs": False},
+            "medium", {"reasoning_effort": "medium"}, id="medium-disable-flag-false",
+        ),
+        pytest.param(
+            {"thinking_effort": "medium"},
+            "medium", {"reasoning_effort": "medium"}, id="medium-overrides-default-disable",
+        ),
+        pytest.param(
+            {}, None, {"reasoning_effort": "none", "extra_body": {"thinking": {"type": "disabled"}}},
+            id="effort-omitted",
+        ),
+        pytest.param(
+            {"thinking_effort": None},
+            None, {"reasoning_effort": "none", "extra_body": {"thinking": {"type": "disabled"}}},
+            id="explicit-none",
+        ),
+        pytest.param(
+            {"thinking_effort": None, "disable_thinking_kwargs": False},
+            None, {}, id="none-disable-flag-false",
+        ),
+        pytest.param(
+            {"thinking_effort": ""},
+            None, {"reasoning_effort": "none", "extra_body": {"thinking": {"type": "disabled"}}},
+            id="empty-normalizes-to-none",
+        ),
+        pytest.param(
+            {"thinking_effort": "   "},
+            None, {"reasoning_effort": "none", "extra_body": {"thinking": {"type": "disabled"}}},
+            id="blank-normalizes-to-none",
+        ),
+        pytest.param(
+            {"thinking_effort": " medium "},
+            " medium ", {"reasoning_effort": " medium "}, id="nonblank-effort-preserved",
+        ),
+    ],
+)
+def test_openai_compat_thinking_effort_payload(fake_config, options, expected_effort, expected_kwargs):
+    captured = {}
+
+    def create(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    client = OpenAICompatClient(
+        api_key=fake_config.api_keys.glm,
+        model=fake_config.models.fast_worker_b,
+        client_factory=lambda **kwargs: sdk,
+        **options,
+    )
+
+    assert client.thinking_effort == expected_effort
+    assert client.chat(**_call_args()) == "ok"
+    assert captured == {
+        "model": fake_config.models.fast_worker_b,
+        "messages": [
+            {"role": "system", "content": "S"},
+            {"role": "user", "content": "a"},
+            {"role": "user", "content": "c"},
+        ],
+        **expected_kwargs,
+    }
+
+
+def test_openai_compat_thinking_effort_is_keyword_only():
+    assert inspect.signature(OpenAICompatClient).parameters["thinking_effort"].kind is inspect.Parameter.KEYWORD_ONLY
+    with pytest.raises(TypeError):
+        OpenAICompatClient("k", "m", "medium")
