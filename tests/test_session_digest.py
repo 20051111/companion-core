@@ -14,7 +14,7 @@ import pytest
 
 from app import cli_chat, context_builder, qq_bot, session_digest as digest
 from app.config import load_config
-from app.llm import LLMError
+from app.llm import AgyCliClient, LLMError
 from app.rawlog import RawLog, RawMessage
 
 START = 1704067200  # 2024-01-01 00:00 UTC / 08:00 Shanghai
@@ -36,7 +36,7 @@ class FakeDigestClient:
             time.sleep(self.delay)
         if self.error is not None:
             raise self.error
-        return self.text
+        return json.dumps(self.text, ensure_ascii=False)
 
 
 def _config(memory_dir):
@@ -78,11 +78,10 @@ def summary_path(digest_core):
 @pytest.fixture
 def fake_config(tmp_path, example_yaml_path):
     cfg = load_config(example_yaml_path, repo_root=tmp_path)
+    backend = replace(cfg.purify_backend, command="agy", workdir=str(tmp_path / "agy"))
     return replace(
-        cfg,
-        api_keys=replace(cfg.api_keys, glm="test-key-glm"),
-        models=replace(cfg.models, fast_worker_b="test-model-b"),
-        endpoints=replace(cfg.endpoints, glm="https://example.invalid/v1"),
+        cfg, purify_backend=backend,
+        models=replace(cfg.models, fast_worker_a="gemini-test", fast_worker_a_effort="medium"),
     )
 
 
@@ -320,7 +319,10 @@ def test_s10_input_retains_truncated_newest_line_if_alone_over_budget():
     assert digest.render_digest_input(messages[1:], timezone_name=TIMEZONE) == line[:12000]
 
 
-@pytest.mark.parametrize("section,field", [("api_keys", "glm"), ("models", "fast_worker_b"), ("endpoints", "glm")])
+@pytest.mark.parametrize("section,field", [
+    ("models", "fast_worker_a"), ("models", "fast_worker_a_effort"),
+    ("purify_backend", "command"), ("purify_backend", "workdir"),
+])
 def test_s11_client_config_failure_disables_worker(digest_core, summary_path, fake_config, caplog, section, field):
     _append_turns(digest_core.raw_log, 3)
     cfg = replace(fake_config, paths=replace(fake_config.paths, memory_dir=summary_path.parent))
@@ -334,11 +336,13 @@ def test_s11_client_config_failure_disables_worker(digest_core, summary_path, fa
 def test_build_digest_client_uses_loaded_config(fake_config):
     client = digest.build_digest_client(fake_config)
 
-    assert client.model == fake_config.models.fast_worker_b
-    assert client.thinking_effort == "medium"
-    assert client.provider == "glm"
-    assert client.api_key == fake_config.api_keys.glm
-    assert client.base_url == fake_config.endpoints.glm
+    assert isinstance(client, AgyCliClient)
+    assert client.model == fake_config.models.fast_worker_a
+    assert client._result_key == "digest"
+    assert client._json_schema == digest.DIGEST_JSON_SCHEMA
+    assert client._tail == digest.DIGEST_AGY_TAIL
+    assert client._effort == fake_config.models.fast_worker_a_effort
+    assert client._timeout_seconds == fake_config.purify_backend.timeout_seconds
 
 
 @pytest.mark.parametrize("raw,expected", [("a<b>c</b>", "ac"), (" \t a\r\n|||\t  b  ", "a b"), ("  x  ", "x")])
@@ -390,7 +394,7 @@ def test_append_rereads_disk_after_model_returns(digest_core, summary_path):
 
     def chat(**kwargs):
         assert digest.append_summary(summary_path, intervening) is None
-        return "新摘要"
+        return json.dumps("新摘要", ensure_ascii=False)
 
     client = SimpleNamespace(chat=chat, model="fake-model")
     assert digest.run_session_digest(digest_core, client=client) is True
@@ -598,3 +602,26 @@ def test_digest_source_guards(repo_root):
     assert ("print(" in (repo_root / "app" / "qq_bot.py").read_text(encoding="utf-8")) == False
     assert cli_chat.digest_command.__qualname__ == "digest_command"
     assert ('"/digest"' in inspect.getsource(cli_chat.run_repl)) == True
+
+
+def test_digest_accepts_json_string_payload(digest_core, summary_path):
+    _append_turns(digest_core.raw_log, 3)
+    client = SimpleNamespace(chat=lambda **kwargs: '"摘要"')
+
+    assert digest.run_session_digest(digest_core, client=client) is True
+    (record,) = digest.load_summaries(summary_path)
+    assert record["text"] == "摘要"
+
+
+def test_digest_rejects_list_payload(digest_core, summary_path, caplog):
+    _append_turns(digest_core.raw_log, 3)
+    client = SimpleNamespace(chat=lambda **kwargs: "[]")
+
+    assert digest.run_session_digest(digest_core, client=client) is False
+    assert not summary_path.exists()
+    assert any(record.levelno == logging.WARNING and record.name == digest.__name__ for record in caplog.records)
+
+
+def test_digest_module_has_no_openai_compat_reference():
+    assert "OpenAICompatClient" not in inspect.getsource(digest)
+    assert "fast_worker_b" not in inspect.getsource(digest.build_digest_client)

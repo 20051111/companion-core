@@ -13,7 +13,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from app.config import Config, ConfigError
-from app.llm import ChatClient, OpenAICompatClient
+from app.llm import AgyCliClient, ChatClient
 from app.rawlog import RawMessage
 
 logger = logging.getLogger(__name__)
@@ -25,8 +25,16 @@ DIGEST_MAX_MESSAGES = 60
 DIGEST_MAX_CHARS = 12000
 DIGEST_MAX_CHARS_SOFT = 230
 DIGEST_TIMEOUT_SECONDS = 60
-DIGEST_THINKING_EFFORT = "medium"
 SUMMARIES_FILENAME = "session_summaries.jsonl"
+
+DIGEST_JSON_SCHEMA: dict = {
+    "type": "object", "additionalProperties": False, "required": ["digest"],
+    "properties": {"digest": {"type": "string"}},
+}
+DIGEST_AGY_TAIL: str = (
+    "补充要求：禁止调用任何工具，只做文本摘要。输出 JSON 对象，键为 digest，值为单行摘要字符串；"
+    "不要代码围栏或任何解释。"
+)
 
 DIGEST_SYSTEM_INSTRUCTION = (
     "你负责生成近况摘要。输入每行以 [MM-DD HH:MM] 时间开头，随后是说话人角色和全角冒号。\n"
@@ -86,14 +94,17 @@ def clean_digest_text(raw: str) -> str:
 
 
 def build_digest_client(config: Config) -> ChatClient:
-    api_key = config.api_keys.glm
-    model = config.models.fast_worker_b
-    base_url = config.endpoints.glm
-    if not all(isinstance(value, str) and value.strip() for value in (api_key, model, base_url)):
-        raise ConfigError("session digest disabled: api_keys.glm / models.fast_worker_b / endpoints.glm is empty")
-    return OpenAICompatClient(
-        api_key=api_key, model=model, base_url=base_url, provider="glm",
-        thinking_effort=DIGEST_THINKING_EFFORT,
+    backend = config.purify_backend
+    values = (backend.command, backend.workdir, config.models.fast_worker_a, config.models.fast_worker_a_effort)
+    if not all(isinstance(value, str) and value.strip() for value in values):
+        raise ConfigError(
+            "session digest disabled: purify_backend.command/workdir or models.fast_worker_a(_effort) is empty"
+        )
+    return AgyCliClient(
+        command=backend.command, model=config.models.fast_worker_a,
+        effort=config.models.fast_worker_a_effort, workdir=backend.workdir,
+        timeout_seconds=backend.timeout_seconds, print_timeout=backend.print_timeout,
+        json_schema=DIGEST_JSON_SCHEMA, tail=DIGEST_AGY_TAIL, result_key="digest",
     )
 
 
@@ -212,7 +223,8 @@ def run_session_digest(core, *, client=None, raw_log=None, memory_dir=None) -> b
             client, timeout=DIGEST_TIMEOUT_SECONDS,
             system_instruction=system_instruction, history=history, user_text=user_text,
         )
-        text = clean_digest_text(raw)
+        payload = json.loads(raw)
+        text = clean_digest_text(payload)
         if not text:
             logger.warning("近况摘要为空，判废")
             return False

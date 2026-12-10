@@ -717,3 +717,35 @@ def test_openai_compat_thinking_effort_is_keyword_only():
     assert inspect.signature(OpenAICompatClient).parameters["thinking_effort"].kind is inspect.Parameter.KEYWORD_ONLY
     with pytest.raises(TypeError):
         OpenAICompatClient("k", "m", "medium")
+
+
+def test_agy_default_result_key_is_facts(tmp_path):
+    client = AgyCliClient(**_agy_args(tmp_path))
+    assert client._result_key == "facts"
+
+
+@pytest.mark.parametrize(("payload", "expected"), [("摘要", '"摘要"'), ([], "[]"), ("", '""')])
+def test_agy_digest_result_key_reads_string_and_list(tmp_path, payload, expected):
+    stdout = _agy_result(structured_output={"digest": payload})
+    command = _fake_agy_cli(tmp_path, stdout=stdout)
+    schema = {"type": "object", "properties": {"digest": {"type": "string"}}}
+    client = AgyCliClient(**_agy_args(tmp_path, command=command, result_key="digest", json_schema=schema))
+    assert _agy_chat(client) == expected
+
+
+@pytest.mark.parametrize("structured_output", [{}, {"digest": {}}, {"digest": 123}, []])
+def test_agy_digest_result_key_rejects_missing_and_bad_types(tmp_path, structured_output):
+    command = _fake_agy_cli(tmp_path, stdout=_agy_result(structured_output=structured_output))
+    client = AgyCliClient(**_agy_args(tmp_path, command=command, result_key="digest"))
+    with pytest.raises(LLMError) as caught:
+        _agy_chat(client)
+    assert caught.value.kind == "bad_output"
+
+
+def test_agy_facts_key_still_rejects_string(tmp_path):
+    stdout = _agy_result(structured_output={"facts": "not an array"})
+    command = _fake_agy_cli(tmp_path, stdout=stdout)
+    client = AgyCliClient(**_agy_args(tmp_path, command=command))
+    with pytest.raises(LLMError) as caught:
+        _agy_chat(client)
+    assert caught.value.kind == "bad_output"

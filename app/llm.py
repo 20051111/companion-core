@@ -305,12 +305,14 @@ class AgyCliClient:
         json_schema: dict | None = None,
         tail: str = "",
         settings: dict | None = None,
+        result_key: str = "facts",
     ) -> None:
         fields = {
             "models.fast_worker_a": model,
             "models.fast_worker_a_effort": effort,
             "purify_backend.workdir": workdir,
             "purify_backend.print_timeout": print_timeout,
+            "AgyCliClient.result_key": result_key,
         }
         for field, value in fields.items():
             if not isinstance(value, str) or not value.strip():
@@ -331,6 +333,7 @@ class AgyCliClient:
         self._json_schema = PURIFY_JSON_SCHEMA if json_schema is None else json_schema
         self._tail = tail
         self._settings = _AGY_DEFAULT_SETTINGS if settings is None else settings
+        self._result_key = result_key
 
     @property
     def model(self) -> str:
@@ -414,10 +417,14 @@ class AgyCliClient:
         if tool_steps:
             raise _agy_error("tool_attempt", "agy cli attempted to call a tool", stderr)
         structured = result.get("structured_output")
-        facts = structured.get("facts") if isinstance(structured, dict) else None
-        if not isinstance(facts, list):
-            raise _agy_error("bad_output", "agy cli result did not contain a facts list", stderr)
-        return json.dumps(facts, ensure_ascii=False)
+        value = structured.get(self._result_key) if isinstance(structured, dict) else None
+        # "facts" keeps the original list-only contract (purify); other keys accept str or list.
+        expected = (list,) if self._result_key == "facts" else (str, list)
+        if not isinstance(value, expected):
+            raise _agy_error(
+                "bad_output", f"agy cli result did not contain a valid {self._result_key}", stderr,
+            )
+        return json.dumps(value, ensure_ascii=False)
 
 
 class FakeClient:
