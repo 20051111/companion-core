@@ -511,7 +511,7 @@ def test_d9_log_discipline_across_app(repo_root):
 
 
 def test_evict_hook_after_reply_and_failure_isolated(make_core, caplog):
-    facts = [{"fact": "用户习惯睡前阅读", "category": "fact", "importance": 3}]
+    facts = [{"channel": "event", "fact": "用户习惯睡前阅读", "category": "fact", "importance": 3}]
     success = make_core("success", full_window=True, purify_replies=(json.dumps(facts),))
     failure = make_core("failure", full_window=True, purify_replies=("bad", "bad", "bad"))
     exception = make_core("exception", full_window=True)
@@ -575,7 +575,7 @@ def test_core_evict_forwards_force_below_threshold(make_core):
 
 
 def test_evict_command_forces_below_threshold(make_core):
-    facts = [{"fact": "用户昨天去了图书馆", "category": "fact", "importance": 3}]
+    facts = [{"channel": "event", "fact": "用户昨天去了图书馆", "category": "fact", "importance": 3}]
     core = make_core(purify_replies=(json.dumps(facts),))
     _seed_evict_boundary(core)
     assert not core.pager.should_evict()
@@ -601,7 +601,7 @@ def test_handle_turn_does_not_force_evict_below_threshold(make_core):
 def test_evict_archive_pairs_cli_purify_instruction_sha(make_core):
     from pathlib import Path
 
-    facts = [{"fact": "用户在开发火星项目", "category": "fact", "importance": 4}]
+    facts = [{"channel": "event", "fact": "用户在开发火星项目", "category": "fact", "importance": 4}]
     core = make_core(purify_replies=(json.dumps(facts),))
     _seed_evict_boundary(core)
     result = core.evict(force=True)

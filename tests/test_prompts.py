@@ -1,4 +1,4 @@
-"""The purifier prompt lives in exactly one place and is byte-stable (S5.27 v5)."""
+"""The purifier prompt lives in exactly one place and is byte-stable (B3.1 v6)."""
 
 import ast
 import hashlib
@@ -16,7 +16,7 @@ from app.memory_pager import MemoryPager
 from app.rawlog import RawLog
 from app.store import Store
 
-EXPECTED_SHA = "13649610bc7a"
+EXPECTED_SHA = "b460e427cc9b"
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 
 
@@ -39,7 +39,7 @@ def _top_level_assignments(path, name):
     return targets
 
 
-def test_purify_instruction_fingerprint_is_v5():
+def test_purify_instruction_fingerprint_is_v6():
     assert _sha(prompts.PURIFY_INSTRUCTION) == EXPECTED_SHA
     assert _sha(cli_chat.PURIFY_INSTRUCTION) == EXPECTED_SHA
 
@@ -63,7 +63,7 @@ def test_purify_instruction_invariants():
     assert "importance 为 1 到 5 的整数" in text
 
 
-def test_agy_constants_are_defined_once_and_preserve_v5():
+def test_agy_constants_are_defined_once_and_preserve_v6():
     assert _sha(prompts.PURIFY_INSTRUCTION) == EXPECTED_SHA
     for name in ("PURIFY_INSTRUCTION", "PURIFY_JSON_SCHEMA", "PURIFY_AGY_TAIL"):
         assert len(_top_level_assignments(APP_DIR / "prompts.py", name)) == 1
@@ -87,11 +87,13 @@ def test_agy_schema_requires_a_facts_object():
     item = facts["items"]
     assert item["type"] == "object"
     assert item["additionalProperties"] is False
-    assert item["required"] == ["fact", "category", "importance"]
+    assert item["required"] == ["channel", "fact", "category", "importance", "ts"]
     assert item["properties"] == {
+        "channel": {"type": "string", "enum": ["event"]},
         "fact": {"type": "string"},
         "category": {"type": "string", "enum": ["fact", "principle", "lesson"]},
         "importance": {"type": "integer", "minimum": 1, "maximum": 5},
+        "ts": {"type": "string"},
     }
     assert json.loads(json.dumps(schema)) == schema
 

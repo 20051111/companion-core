@@ -97,7 +97,7 @@ def _append_turns(raw, now, turns, *, step=60, text_size=80):
 
 def _valid_facts(count=1):
     return json.dumps([
-        {"fact": f"[2020-01-01] user fact {index}", "category": "fact", "importance": 3}
+        {"channel": "event", "fact": f"[2020-01-01] user fact {index}", "category": "fact", "importance": 3}
         for index in range(count)
     ])
 
@@ -188,9 +188,9 @@ def test_purify_contract_shape(tmp_path, example_yaml_path):
     cfg, now, raw, store, _, _, pager = _pager(
         tmp_path, example_yaml_path,
         responses=[json.dumps([
-            {"fact": "[2020-01-01] old date", "category": "fact", "importance": 1},
-            {"fact": "principle fact", "category": "principle", "importance": 5},
-            {"fact": "lesson fact", "category": "lesson", "importance": 3},
+            {"channel": "event", "fact": "[2020-01-01] old date", "category": "fact", "importance": 1},
+            {"channel": "event", "fact": "principle fact", "category": "principle", "importance": 5},
+            {"channel": "event", "fact": "lesson fact", "category": "lesson", "importance": 3},
         ])],
         hard=50, target=20,
         vectors={
@@ -262,8 +262,8 @@ def test_dedup_threshold_boundary(tmp_path, example_yaml_path):
         return np.array([value, np.sqrt(1 - value * value), 0, 0, 0, 0, 0, 0], dtype=np.float32)
     cfg, now, raw, store, embedder, _, pager = _pager(
         tmp_path, example_yaml_path,
-        responses=[json.dumps([{"fact": "covered", "category": "fact", "importance": 3}]),
-                   json.dumps([{"fact": "inserted", "category": "fact", "importance": 3}])],
+        responses=[json.dumps([{"channel": "event", "fact": "covered", "category": "fact", "importance": 3}]),
+                   json.dumps([{"channel": "event", "fact": "inserted", "category": "fact", "importance": 3}])],
         hard=50, target=20, vectors={"covered": mix(0.881), "inserted": mix(0.879),
                                       "base": base},
     )
@@ -330,8 +330,8 @@ def test_transaction_atomicity_on_failure(tmp_path, example_yaml_path, monkeypat
     _, now, raw, store, embedder, _, pager = _pager(
         tmp_path, example_yaml_path,
         responses=[json.dumps([
-            {"fact": "one", "category": "fact", "importance": 3},
-            {"fact": "two", "category": "fact", "importance": 3},
+            {"channel": "event", "fact": "one", "category": "fact", "importance": 3},
+            {"channel": "event", "fact": "two", "category": "fact", "importance": 3},
         ])],
         hard=50, target=20,
     )
@@ -677,8 +677,8 @@ def test_backup_name_overflow_raises(tmp_path, example_yaml_path, monkeypatch):
 
 def test_archive_pairs_raw_response_with_inserted_facts(tmp_path, example_yaml_path):
     response = " \n" + json.dumps([
-        {"fact": "[2020-01-01] 火星项目", "category": "fact", "importance": 4},
-        {"fact": "[2021-03-12] 睡前读书", "category": "lesson", "importance": 2},
+        {"channel": "event", "fact": "[2020-01-01] 火星项目", "category": "fact", "importance": 4},
+        {"channel": "event", "fact": "[2021-03-12] 睡前读书", "category": "lesson", "importance": 2},
     ], indent=2, ensure_ascii=False) + "\r\n "
     _, now, raw, store, embedder, client, pager = _pager(
         tmp_path, example_yaml_path, responses=["not json", response],
@@ -702,9 +702,9 @@ def test_archive_pairs_raw_response_with_inserted_facts(tmp_path, example_yaml_p
         for record, entry in zip(archive["facts"], json.loads(response), strict=True):
             memory = store.get(record["inserted_id"])
             assert record == {
-                "fact": entry["fact"].split("] ", 1)[1], "category": entry["category"],
-                "importance": entry["importance"], "stamped": memory.fact_text,
-                "inserted_id": memory.id, "dedup": "insert",
+                "channel": "event", "fact": entry["fact"].split("] ", 1)[1], "category": entry["category"],
+                "importance": entry["importance"], "ts": "", "stamped": memory.fact_text,
+                "inserted_id": memory.id, "dedup": "insert", "chunk_id": memory.chunk_id,
             }
             assert (memory.category, memory.importance) == (record["category"], record["importance"])
 
@@ -713,7 +713,7 @@ def test_archive_update_dedup_records_existing_id(tmp_path, example_yaml_path):
     base = np.eye(8, dtype=np.float32)[0]
     _, now, raw, store, embedder, _, pager = _pager(
         tmp_path, example_yaml_path,
-        responses=[json.dumps([{"fact": "covered", "category": "fact", "importance": 3}])],
+        responses=[json.dumps([{"channel": "event", "fact": "covered", "category": "fact", "importance": 3}])],
     )
     with store:
         existing = store.insert("old", base, created_at=123)
@@ -725,10 +725,115 @@ def test_archive_update_dedup_records_existing_id(tmp_path, example_yaml_path):
         assert result.inserted_ids == ()
         assert store.count() == 1
         assert _read_archive(result.backup_path)["facts"] == [{
-            "fact": "covered", "category": "fact", "importance": 3, "stamped": store.get(existing).fact_text,
-            "inserted_id": existing, "dedup": "update",
+            "channel": "event", "fact": "covered", "category": "fact", "importance": 3,
+            "ts": "", "stamped": store.get(existing).fact_text,
+            "inserted_id": existing, "dedup": "update", "chunk_id": store.get(existing).chunk_id,
         }]
         assert store.get(existing).fact_text == stamp
+
+
+@pytest.mark.parametrize("channel_fields", [{}, {"channel": "glossary"}], ids=["missing", "non-event"])
+def test_invalid_channel_defers_after_backend_attempts(tmp_path, example_yaml_path, channel_fields):
+    response = " \n" + json.dumps([
+        {"channel": "event", "fact": "valid fact", "category": "fact", "importance": 3, "ts": ""},
+        {**channel_fields, "fact": "invalid channel fact", "category": "fact", "importance": 3, "ts": ""},
+    ]) + "\n"
+    max_attempts = 4
+    cfg, now, raw, store, _, client, pager = _pager(
+        tmp_path, example_yaml_path, responses=[response] * (2 * max_attempts),
+        backend_overrides={"max_attempts": max_attempts},
+    )
+    with store:
+        _append_turns(raw, now, 2)
+        assert pager._purify(raw.read_all()[:2]) is None
+        assert client.calls == cfg.purify_backend.max_attempts
+
+        before_calls = client.calls
+        before_cursor, before_count = store.get_active_cursor(), store.count()
+        before_raw = raw.path.read_bytes()
+        result = pager.evict(force=True)
+        assert result.reason == "deferred" and result.deferred is True
+        assert client.calls - before_calls == cfg.purify_backend.max_attempts
+        assert store.count() == before_count
+        assert store.get_active_cursor() == result.cut.cut_msg_id > before_cursor
+        assert raw.path.read_bytes() == before_raw
+        archive = _read_archive(result.backup_path)
+        assert archive["pending"] is True
+        assert archive["attempts"] == cfg.purify_backend.max_attempts
+        assert archive["purify_error"] == f"ValueError: invalid channel: {channel_fields.get('channel')!r}"
+        assert archive["purify_raw"] == response
+        assert archive["facts"] == []
+
+
+@pytest.mark.parametrize("ts_fields, expected_local", [
+    ({"ts": "2024-02-29"}, datetime(2024, 2, 29)),
+    ({"ts": "2024-02-29 13:45"}, datetime(2024, 2, 29, 13, 45)),
+    ({"ts": ""}, None),
+    ({"ts": "2024-02-29T13:45"}, None),
+    ({}, None),
+    ({"ts": 1700000000}, None),
+], ids=["date", "minute", "empty", "invalid", "missing", "non-string"])
+def test_event_timestamp_parses_or_falls_back(tmp_path, example_yaml_path, caplog, ts_fields, expected_local):
+    response = json.dumps([
+        {"channel": "event", "fact": "event detail", "category": "fact", "importance": 3, **ts_fields},
+    ])
+    cfg, now, raw, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=[response])
+    zone = ZoneInfo(cfg.timezone)
+    with store:
+        _append_turns(raw, now, 2)
+        chunk_ts = raw.read_all()[0].ts  # The only user message in the evictable first turn.
+        with caplog.at_level("WARNING", logger=memory_pager.__name__):
+            result = pager.evict(force=True)
+        assert result.reason == "ok" and result.deferred is False
+        assert client.calls == 1
+        (identifier,) = result.inserted_ids
+        memory = store.get(identifier)
+        warnings = [record for record in caplog.records if record.name == memory_pager.__name__]
+        if expected_local is None:
+            assert memory.ts == chunk_ts
+            assert len(warnings) == 1
+            assert "using chunk timestamp" in warnings[0].getMessage()
+        else:
+            assert memory.ts == int(expected_local.replace(tzinfo=zone).timestamp())
+            assert warnings == []
+        assert memory.created_at == chunk_ts
+        assert memory.fact_text == f"[{datetime.fromtimestamp(chunk_ts, zone):%Y-%m-%d}] event detail"
+        archive = _read_archive(result.backup_path)
+        ts_raw = ts_fields.get("ts")
+        assert archive["facts"][0]["ts"] == (ts_raw if isinstance(ts_raw, str) else "")
+
+
+def test_event_chunk_id_and_timestamp_shared_by_insert_and_dedup_batch(tmp_path, example_yaml_path):
+    response = json.dumps([
+        {"channel": "event", "fact": "updated event", "category": "fact", "importance": 3, "ts": "2024-01-02"},
+        {"channel": "event", "fact": "new event", "category": "fact", "importance": 3, "ts": "2024-01-03"},
+    ])
+    cfg, now, raw, store, embedder, _, pager = _pager(tmp_path, example_yaml_path, responses=[response])
+    zone = ZoneInfo(cfg.timezone)
+    old_vector, new_vector = np.eye(8, dtype=np.float32)[:2]
+    with store:
+        old_id = store.insert("old event", old_vector, created_at=123, chunk_id="old-chunk", ts=456)
+        _append_turns(raw, now, 2)
+        chunk_ts = raw.read_all()[0].ts
+        date = datetime.fromtimestamp(chunk_ts, zone).strftime("%Y-%m-%d")
+        embedder._vectors[f"[{date}] updated event"] = old_vector
+        embedder._vectors[f"[{date}] new event"] = new_vector
+
+        result = pager.evict(force=True)
+        assert result.reason == "ok"
+        assert result.updated_ids == (old_id,)
+        (new_id,) = result.inserted_ids
+        updated, inserted = store.get(old_id), store.get(new_id)
+        assert store.count() == 2
+        assert updated.channel == inserted.channel == "event"
+        assert updated.aliases == inserted.aliases == "[]"
+        assert updated.chunk_id == inserted.chunk_id != "old-chunk"
+        assert re.fullmatch(r"[0-9a-f]{32}", inserted.chunk_id)
+        assert updated.ts == int(datetime(2024, 1, 2, tzinfo=zone).timestamp())
+        assert inserted.ts == int(datetime(2024, 1, 3, tzinfo=zone).timestamp())
+        assert updated.created_at == 123
+        assert inserted.created_at == chunk_ts
+        assert [fact["chunk_id"] for fact in _read_archive(result.backup_path)["facts"]] == [inserted.chunk_id] * 2
 
 
 def test_purify_instruction_sha_tracks_instruction(tmp_path, example_yaml_path):
@@ -914,10 +1019,10 @@ def test_assistant_speech_facts_are_rejected(tmp_path, example_yaml_path, fact):
     "蛋白质组学老师的办公室在生命楼 D214",
 ])
 def test_user_facts_pass_assistant_speech_guard(tmp_path, example_yaml_path, fact):
-    response = json.dumps([{"fact": fact, "category": "fact", "importance": 3}])
+    response = json.dumps([{"channel": "event", "fact": fact, "category": "fact", "importance": 3}])
     _, _, _, _, _, _, pager = _pager(tmp_path, example_yaml_path, responses=[response])
     normalized, raw = pager._purify([RawMessage(1, 1765121400, "user", "hi", ())])
-    assert normalized == [{"fact": fact, "category": "fact", "importance": 3}]
+    assert normalized == [{"channel": "event", "fact": fact, "category": "fact", "importance": 3, "ts": ""}]
     assert raw == response
 
 
@@ -976,10 +1081,10 @@ def test_purify_rejects_lone_surrogate_fact(tmp_path, example_yaml_path):
 
     # Control: a well-formed surrogate pair (real emoji) is not touched by the guard.
     emoji = "emoji \U0001F600"
-    valid = json.dumps([{"fact": emoji, "category": "fact", "importance": 3}], ensure_ascii=False)
+    valid = json.dumps([{"channel": "event", "fact": emoji, "category": "fact", "importance": 3}], ensure_ascii=False)
     _, _, _, _, _, client, pager = _pager(tmp_path / "emoji", example_yaml_path, responses=[valid])
     normalized, raw = pager._purify(chunk)
-    assert normalized == [{"fact": emoji, "category": "fact", "importance": 3}]
+    assert normalized == [{"channel": "event", "fact": emoji, "category": "fact", "importance": 3, "ts": ""}]
     assert raw == valid and client.calls == 1
     store = pager._store
     store.close()
@@ -1453,7 +1558,7 @@ def test_build_core_wires_agy_cli_effort_and_tail(build_core_with_purify_config)
         assert core.purify_client._effort == "medium"
         assert core.purify_client._tail == PURIFY_AGY_TAIL
         assert PURIFY_AGY_TAIL not in core.pager._purify_instruction
-        assert core.pager._purify_instruction_sha == "13649610bc7a"
+        assert core.pager._purify_instruction_sha == "b460e427cc9b"
 
 
 def test_build_core_wires_agy_cli_workdir_and_timeouts(build_core_with_purify_config):

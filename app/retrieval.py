@@ -23,6 +23,8 @@ class RetrievalError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class Hit:
+    """Hit.channel is the recall channel; Memory.channel is the memory channel."""
+
     memory: Memory
     score: float
     cosine: float
@@ -146,7 +148,36 @@ class Retriever:
         hits = sorted(unique.values(), key=lambda hit: hit.score, reverse=True)
         if recall_hit:
             hits = hits[:cfg.recall_anchor_top_k]
+        if hits and cfg.event_neighbor_max:
+            hits.extend(self._event_neighbors(hits, candidates))
         if hits and mark_accessed:
             self._store.mark_accessed([hit.memory.id for hit in hits], accessed_at=now)
         logger.debug("Retrieved %d memories (recall=%s, decision=%s)", len(hits), recall_hit, decision_hit)
         return hits
+
+    def _event_neighbors(
+        self, hits: Sequence[Hit], candidates: Sequence[tuple[Memory, float]],
+    ) -> list[Hit]:
+        """Collect neighbors from the existing scan in final hit priority order."""
+        seen = {hit.memory.id for hit in hits}
+        neighbors: list[Hit] = []
+        window = self._cfg.event_neighbor_window_seconds
+        limit = self._cfg.event_neighbor_max
+        for hit in hits:
+            anchor = hit.memory
+            if not anchor.chunk_id and anchor.ts is None:
+                continue
+            for memory, sim in candidates:
+                if memory.id in seen or memory.channel != "event":
+                    continue
+                same_chunk = bool(anchor.chunk_id) and anchor.chunk_id == memory.chunk_id
+                nearby_time = (
+                    anchor.ts is not None and memory.ts is not None
+                    and abs(anchor.ts - memory.ts) <= window
+                )
+                if same_chunk or nearby_time:
+                    neighbors.append(Hit(memory, score=sim, cosine=sim, channel="neighbor"))
+                    seen.add(memory.id)
+                    if len(neighbors) == limit:
+                        return neighbors
+        return neighbors

@@ -19,6 +19,8 @@ class StoreError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class Memory:
+    """A stored memory; Memory.channel is its memory channel, not Hit.channel's recall channel."""
+
     id: str
     fact_text: str
     embedding: np.ndarray
@@ -27,9 +29,21 @@ class Memory:
     created_at: int
     last_accessed: int
     access_count: int
+    channel: str = "event"
+    chunk_id: str | None = None
+    ts: int | None = None
+    aliases: str = "[]"
 
 
-_SCHEMA = """
+_MEMORY_CHANNEL_COLUMNS = (
+    "channel TEXT NOT NULL DEFAULT 'event'",
+    "chunk_id TEXT",
+    "ts INTEGER",
+    "aliases TEXT NOT NULL DEFAULT '[]'",
+)
+_MEMORY_CHANNEL_SCHEMA = ",\n    ".join(_MEMORY_CHANNEL_COLUMNS)
+
+_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS system_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -42,7 +56,8 @@ CREATE TABLE IF NOT EXISTS memories (
     importance INTEGER DEFAULT 3,
     created_at INTEGER NOT NULL,
     last_accessed INTEGER NOT NULL,
-    access_count INTEGER DEFAULT 0
+    access_count INTEGER DEFAULT 0,
+    {_MEMORY_CHANNEL_SCHEMA}
 );
 """
 
@@ -76,6 +91,11 @@ class Store:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(_SCHEMA)
             self._conn.commit()
+            existing_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(memories)")}
+            for definition in _MEMORY_CHANNEL_COLUMNS:
+                if definition.split(maxsplit=1)[0] not in existing_columns:
+                    self._conn.execute(f"ALTER TABLE memories ADD COLUMN {definition}")
+            self._conn.commit()
         except (OSError, sqlite3.Error) as exc:
             self.close()
             raise StoreError(f"cannot initialize store: {exc}") from exc
@@ -106,6 +126,8 @@ class Store:
             category=row["category"], importance=row["importance"],
             created_at=row["created_at"], last_accessed=row["last_accessed"],
             access_count=row["access_count"],
+            channel=row["channel"], chunk_id=row["chunk_id"],
+            ts=row["ts"], aliases=row["aliases"],
         )
 
     def insert(
@@ -117,6 +139,10 @@ class Store:
         importance: int = 3,
         memory_id: str | None = None,
         created_at: int | None = None,
+        channel: str = "event",
+        chunk_id: str | None = None,
+        ts: int | None = None,
+        aliases: str = "[]",
     ) -> str:
         if category not in self.categories:
             raise StoreError(f"invalid category: {category!r}")
@@ -132,8 +158,11 @@ class Store:
         conn = self._require_open()
         try:
             conn.execute(
-                "INSERT INTO memories (id, fact_text, embedding, category, importance, created_at, last_accessed, access_count) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
-                (identifier, fact_text, vector.tobytes(), category, importance, timestamp, timestamp),
+                "INSERT INTO memories (id, fact_text, embedding, category, importance, "
+                "created_at, last_accessed, access_count, channel, chunk_id, ts, aliases) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                (identifier, fact_text, vector.tobytes(), category, importance, timestamp,
+                 timestamp, channel, chunk_id, ts, aliases),
             )
             conn.commit()
         except sqlite3.Error as exc:
