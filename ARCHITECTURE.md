@@ -15,7 +15,7 @@
 | 任务角色 | 指定模型 / 引擎 | 调用时机 | 关键配置与职责边界 |
 | :--- | :--- | :--- | :--- |
 | **Main Chat** | **Gemini 4 Hydrogen**（默认）或任意 OpenAI 兼容模型（`main_chat_protocol: openai`） | 同步（主对话） | `google` 协议：原生 `google-genai` SDK，`system_instruction` 独占最高权重，**关闭 Thinking** 保秒回与全模态（图/音/视频）直读；`openai` 协议：走 `OpenAICompatClient`，`reasoning_effort="none"` + `extra_body.thinking.type="disabled"` 显式关 Thinking（严格服务商可设 `models.disable_thinking_kwargs: false` 关闭这两个参数） |
-| **Fast Worker A（重文本代谢）** | **GLM-5.4**（默认）；**MiniMax-M4 仅作可选替代**，且必须 `pi-probe coreloop/MiniMax-M4` 返回 `ALIVE` 才可启用（`NOKEY` / `AUTH` 一律回退 GLM-5.4，见 §2.1） | 异步（换页/周期） | 显式关闭深度思考（`thinking: disabled` / `reasoning_effort: none`）；负责 15k 切块原子事实提纯与 `USER.md` 周期蒸馏合并 |
+| **Fast Worker A（重文本代谢 + 近况摘要）** | 经 **agy CLI** 子进程调用（B1.6 起，用户拍板只走 agy 不做双模型回退）；模型 / effort 从 config 读：`models.fast_worker_a`（当前 `gemini-4-neon-medium`）+ `models.fast_worker_a_effort`（当前 `medium`）；命令 / 工作目录 / 超时由 `purify_backend.*` 配置 | 异步（换页 / 周期 / 退出） | `--effort` 档位由 `fast_worker_a_effort` 提供；**提纯**（15k 切块原子事实提纯、`USER.md` 周期蒸馏，`result_key="facts"`）与 **B2 近况摘要**（`result_key="digest"`，B2.1 起绑定同一通道）共用此配置；失败：提纯走 defer/drain 攒缓存，摘要单次放弃不阻塞退出 |
 | **Fast Worker B（高频嗅探/灾备）** | **MiniMax-M4** | 异步每轮 / 熔断降级 | 显式关闭深度思考；负责每轮红线/黑话实时嗅探，并作为主对话 Auto-Fallback 灾备（降级时自动剥离非文本二进制流并附加文本提示） |
 | **Embedding** | **BAAI/bge-m3** | 同步检索 & 异步入库 | 本地 CPU 运行 `fastembed`（或 `sentence-transformers`），编码为 L2 归一化向量存入 SQLite |
 
@@ -148,7 +148,7 @@ CREATE TABLE memories (
    从 `raw_logs.jsonl` 读取 `msg_id > active_cursor_id` 的原始对话（v0.2 起按睡眠节律日结清空，日内超 120 条触发安全阀折叠）。
 
 ### 5.3 动态记忆区补齐：近况连续性与情绪残余（v0.2 / S7）
-- **近况连续性摘要（`<recent_sessions>`）：** 补齐跨天聊天的自然衔接（不依赖关键词触发）。CLI 退出 / QQ 网关停机时由 **`fast_worker_b`（MiniMax-M4，`reasoning_effort="medium"`，复用 GLM 端点与密钥）** 生成短摘要写入 `memory/session_summaries.jsonl`，滚动保留最近 3 条，拼入动态区。**这是 AGENTS §4.3「后台 Worker 显式关闭 Thinking」的唯一例外**（MiniMax-M4 拒绝 `reasoning_effort=none`；2026-12-10 用户拍板）。
+- **近况连续性摘要（`<recent_sessions>`）：** 补齐跨天聊天的自然衔接（不依赖关键词触发）。CLI 退出 / QQ 网关停机时由 **`app/session_digest.py` 经 `AgyCliClient`（与提纯同一条 agy CLI 通道：`fast_worker_a` + `fast_worker_a_effort` + `purify_backend.*`，`result_key="digest"`）** 生成短摘要写入 `memory/session_summaries.jsonl`，滚动保留最近 3 条，拼入动态区。B2.1（2026-12-10 用户拍板）起不再使用 `fast_worker_b` / GLM 端点。
 - **情绪残余（`<mood_momentum>`）：** 日结归档时同步评估当晚情绪状态及衰减时长写库，次日拼入动态区，避免每次重启对话自动“满血重置”。
 - **与 `glossary` 通道的分工（不冲突）：** 长期私有词条与项目定义进向量库 `glossary` 通道（Upsert + 豁免衰减，按需通过 `<recalled_memories>` 召回）；一次性事实进 `events` 通道（带 `chunk_id`/`ts` + 时间衰减）；跨天近况进 `<recent_sessions>`；情绪延续进 `<mood_momentum>`。
 
@@ -172,10 +172,10 @@ CREATE TABLE memories (
 
 ### 6.2 v0.2 演进（S7a / S8）与 v0.3 演进（S9 → S7b）：近况摘要 + 双通道原子化 + 睡眠日结
 - **近况连续性摘要（S7a，v0.2，不依赖状态机）：**
-  - CLI 退出（`/exit` / EOF / Ctrl-C，挂在 `cli_chat.main()`）与 QQ 网关停机（`/exit`、Ctrl-C、`SIGTERM`/`SIGBREAK`，挂在 `qq_bot.main()`）时，由 `app/session_digest.py` 用 `fast_worker_b`（MiniMax-M4，思考 medium）生成本次会话短摘要，滚动保留 3 条，拼入动态尾部 `<recent_sessions>`。
+  - CLI 退出（`/exit` / EOF / Ctrl-C，挂在 `cli_chat.main()`）与 QQ 网关停机（`/exit`、Ctrl-C、`SIGTERM`/`SIGBREAK`，挂在 `qq_bot.main()`）时，由 `app/session_digest.py` 经 agy CLI（`fast_worker_a`，effort 由 `fast_worker_a_effort` 提供，与提纯同通道）生成本次会话短摘要，滚动保留 3 条，拼入动态尾部 `<recent_sessions>`。
   - **会话边界**：从上一条摘要的 `last_msg_id` 之后起，取最后一个「相邻消息间隔 ≥ 6 小时」之后的连续尾段；该段 user 消息 < 3 不生成；`COMPANION_SESSION_DIGEST=0` 可关。
   - **输入 / 输出**：最近 60 条、≤ 12000 字符，含 assistant，剥 `|||`，带 `[MM-DD HH:MM]` 时间戳；输出单行第三人称 ≤ 200 字（230 字硬截断）。
-  - **失败降级**：模型调用超时 60s / 报错 / 配置为空（`api_keys.glm` / `endpoints.glm` / `models.fast_worker_b` 任一为空）→ warning + 不写文件 + **绝不阻塞退出**。
+  - **失败降级**：模型调用超时 60s / 报错 / 配置为空（`purify_backend.command` / `purify_backend.workdir` / `models.fast_worker_a` / `models.fast_worker_a_effort` 任一为空）→ warning + 不写文件 + **绝不阻塞退出**。
   - **文件行格式**：`{"ts","text","first_msg_id","last_msg_id","user_turns","model"}`，原子重写，坏行跳过；快照已采集（`app/snapshot.py`）。
 - **按“睡眠节律”切分上下文（S7b，v0.3，**必须在 S9 之后**）：**
   - 进入 `SLEEPING` 且静默后触发日结归档：一次性完成**长期记忆提炼 + 昨日摘要生成 + 情绪残余结算 + 推进游标清空当日流水**；S7a 的退出触发保留为兜底。
