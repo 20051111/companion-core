@@ -114,7 +114,7 @@ CREATE TABLE memories (
 );
 ```
 **v0.2（S7a / S8）与 v0.3（S9 / S7b）Schema 演进约定**：
-- **双通道记忆扩展（S8，L1 已定死：同表加列、不拆表）**：`memories` 新增 `channel TEXT NOT NULL DEFAULT 'event'`（`event` | `glossary`）、`chunk_id TEXT`、`ts INTEGER`（提纯阶段「相对时间绝对化」产出的精确事件时间戳）、`aliases TEXT NOT NULL DEFAULT '[]'`（JSON 数组，glossary 专用）。迁移：现有行自动落 `event`/`[]`，启动时按 `PRAGMA table_info` 缺列则 `ALTER TABLE ADD COLUMN`（幂等）。`event` 走时间衰减 + 按 `chunk_id`/`|Δts|` 邻域回捞；`glossary` 走 Upsert（`term` 精确或 cosine > 0.88）并**豁免时间衰减**，入库文本 `词条 + 别名列表 + 定义` 拼接；预留 FTS5 / BM25 列（本轮不实现）。
+- **双通道记忆扩展（S8，L1 已定死：同表加列、不拆表；B3.1 + B3.2 已落地）**：`memories` 新增 `channel TEXT NOT NULL DEFAULT 'event'`（`event` | `glossary`）、`chunk_id TEXT`、`ts INTEGER`（提纯阶段「相对时间绝对化」产出的精确事件时间戳）、`aliases TEXT NOT NULL DEFAULT '[]'`（JSON 数组，glossary 专用）、`term TEXT`（B3.2 加入，glossary 的 Upsert 匹配键，event 行为 NULL；列序 `channel → chunk_id → ts → aliases → term`）。迁移：现有行自动落 `event`/`[]`，启动时按 `PRAGMA table_info` 缺列则 `ALTER TABLE ADD COLUMN`（幂等）。`event` 走时间衰减 + 按 `chunk_id`/`|Δts|` 邻域回捞（回捞需 `cosine ≥ retrieval.event_neighbor_min_cosine`，默认 0.35，`0` = 不设门槛）；`glossary` 走 Upsert（`term` 规范化相等或 cosine > `pager.glossary_upsert_threshold`，默认 0.88；覆盖不留历史，`created_at` 不变）并**豁免时间衰减**（recency 项恒按满新鲜度），走**独立池**、受 `retrieval.glossary_top_k`（默认 2）限制、不占 event 名额、不参与锚点路由与邻域回捞，`Hit.channel = "glossary"`；入库文本 `词条：X｜别名：A、B｜定义：…` 拼接（不加日期前缀）；FTS5 / BM25 仅留注释，未实现。提纯 prompt 为 **v7**（`channel` 枚举 `event` | `glossary`；glossary 另出 `term`/`aliases`/`definition`；schema 侧这些字段仅可选，pager 侧按通道严格校验，失败走 defer）。
 - **近况摘要（S7a）**：`memory/session_summaries.jsonl` 滚动 3 条，**连续 6h 无新消息**时由后台 daemon 线程触发（B2.2，不依赖状态机、不依赖退出）；动态尾部 `<recent_sessions>` 注入（顺序 `recalled_memories → recent_sessions → turn_context`）。
 - **情绪残余（S7b，S9 之后）**：在 `system_state` 或独立表记录 `mood_momentum`（当晚结算情绪状态、强度与衰减截止时间戳）。
 - **睡眠状态机队列（S9）**：记录全局 `presence_state`（`AWAKE` / `SLEEPING`、`wake_at`）及 `pending_inbox` 未读阻塞队列。
@@ -183,7 +183,7 @@ CREATE TABLE memories (
 - **单次原子化 LLM 双通道分流（S8）：**
   - 后台原子化 LLM（GLM-5.4，关 Thinking）在完成去噪、指代消解和相对时间绝对化的同时，输出结构化 JSON，拆为两类落盘：
     - `events`（一次性情景事实）：直接追加写入，元数据附带 `chunk_id` 与精确时间戳 `ts`，需要还原完整背景时按时间邻域回捞相邻事实；同主题正反观点的时效判定交由主模型结合时间戳处理。
-    - `glossary`（首次解释或进度更新的私有词条、别名与定义）：走查重合并覆写（Upsert）并**标记豁免时间衰减**；入库文本采用 `概念词条 + 别名列表 + 定义` 前缀拼接加固稠密向量召回，后续按需叠加 SQLite FTS5 / BM25 做 Hybrid Search。
+    - `glossary`（首次解释或进度更新的私有词条、别名与定义）：走查重合并覆写（Upsert，按 `term` 或 cosine > 0.88）并**豁免时间衰减**（新旧同分）；检索时走独立池（默认最多 2 条），不占 event 名额；入库文本采用 `词条：X｜别名：A、B｜定义：…` 拼接加固稠密向量召回，后续按需叠加 SQLite FTS5 / BM25 做 Hybrid Search。
 - **红线拦截（MiniMax-M4）与 Git 保护：** 保留独立 Git 仓库与自动提交保护（`USER.md` 保持极简常驻画像，不再写入私有词条）。
 
 ### 6.3 统一 Media 库与“后台代读”防出戏管道（远期设计，暂不排期）
@@ -232,7 +232,7 @@ CREATE TABLE memories (
 
 ### v0.2：记忆管线升级与异步代谢闭环（S7a / S8）
 - **S7a（KV Cache 保序 + 近况摘要）：** 巩固静态前缀顺序；`SOUL.md`/`USER.md` 不再 `xml_escape`（动态内容仍转义）；动态区落地 `<recent_sessions>`（连续 6h 无新消息时触发，不依赖状态机）。
-- **S8（双通道原子化向量库；**锚点路由保留**）：** 单次原子化 LLM 分流落盘 `events`（追加 + `chunk_id`/`ts` 邻域回捞）与 `glossary`（Upsert + 豁免衰减 + 前缀拼接），同表加 `channel` 列，预留 SQLite FTS5 / BM25 Hybrid Search。
+- **S8（双通道原子化向量库；**锚点路由保留**）：** 单次原子化 LLM 分流落盘 `events`（追加 + `chunk_id`/`ts` 邻域回捞，回捞带 cosine 下限）与 `glossary`（Upsert + 豁免衰减独立池 + 拼接文本），同表加 `channel` 列，预留 SQLite FTS5 / BM25 Hybrid Search。**已完成**：B3.1（主仓库 `773a466`）+ B3.2（主仓库 `fd90e40`）；提纯 v6 / v7 契约的 **agy 真机验证尚未做**。
 - 同步补齐 `memory/` 独立 Git 保护、MiniMax-M4 红线拦截与主链路 Auto-Fallback。
 
 ### v0.3：睡眠状态机网关与全模态拟人层（S9 → S7b）
