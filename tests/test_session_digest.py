@@ -1,4 +1,4 @@
-"""Offline coverage for the digest worker and both shutdown entry points."""
+"""Offline coverage for the digest worker, the idle trigger and the /digest command."""
 
 import inspect
 import json
@@ -16,6 +16,7 @@ from app import cli_chat, context_builder, qq_bot, session_digest as digest
 from app.config import load_config
 from app.llm import AgyCliClient, LLMError
 from app.rawlog import RawLog, RawMessage
+from app.session_digest import SESSION_GAP_SECONDS, start_idle_digest
 
 START = 1704067200  # 2024-01-01 00:00 UTC / 08:00 Shanghai
 TIMEZONE = "Asia/Shanghai"
@@ -483,120 +484,6 @@ def _recording_store(calls):
         calls.append("exit store")
 
 
-@pytest.mark.parametrize("interrupted", [False, True], ids=["normal-exit", "uncaught-interrupt"])
-def test_cli_main_digests_only_after_normal_repl_return(tmp_path, monkeypatch, capsys, interrupted):
-    calls = []
-    config = _config(tmp_path)
-    config.logging = object()
-    core = SimpleNamespace(store=_recording_store(calls), config=config, raw_log=RawLog(tmp_path / "raw.jsonl"), pager=object())
-
-    def repl(actual_core, **kwargs):
-        assert actual_core == core
-        calls.append("repl")
-        if interrupted:
-            raise KeyboardInterrupt
-
-    def generate(actual_core):
-        assert actual_core == core
-        calls.append("digest")
-        return False
-
-    monkeypatch.setattr(cli_chat, "build_core", lambda: core)
-    monkeypatch.setattr(cli_chat, "_configure_logging", lambda cfg: None)
-    monkeypatch.setattr(cli_chat, "set_interactive", lambda flag: None)
-    monkeypatch.setattr(cli_chat, "_start_purify_drain_timer", lambda _: SimpleNamespace(set=lambda: calls.append("stop timer")))
-    monkeypatch.setattr(cli_chat, "build_snapshot_service", lambda *_: None)
-    monkeypatch.setattr(cli_chat, "find_repo_root", lambda: tmp_path)
-    monkeypatch.setattr(cli_chat, "run_repl", repl)
-    monkeypatch.setattr(cli_chat, "run_session_digest", generate)
-
-    if interrupted:
-        with pytest.raises(KeyboardInterrupt):
-            cli_chat.main()
-        assert calls == ["enter store", "repl", "stop timer", "exit store"]
-        assert capsys.readouterr() == ("", "")
-    else:
-        assert cli_chat.main() == 0
-        assert calls == ["enter store", "repl", "stop timer", "digest", "exit store"]
-        assert capsys.readouterr() == ("正在生成近况摘要…\n", "")
-
-
-@pytest.mark.parametrize("mode,return_code,tail", [
-    ("return", 7, ["digest"]),
-    ("ctrl-c", 0, ["stop", "digest"]),
-    ("SIGTERM", 0, ["stop", "digest"]),
-    ("SIGBREAK", 0, ["stop", "digest"]),
-    ("digest-error", 7, ["digest"]),
-    ("gateway-error", None, []),
-])
-def test_qq_main_shutdown_digest_and_failure_isolation(tmp_path, monkeypatch, capsys, caplog, mode, return_code, tail):
-    calls = []
-    handlers = {}
-    config = _config(tmp_path)
-    config.logging = object()
-    config.qq = SimpleNamespace(enabled=True)
-    core = SimpleNamespace(store=_recording_store(calls), config=config, raw_log=RawLog(tmp_path / "raw.jsonl"))
-
-    class FakeGateway:
-        def __init__(self, actual_core, actual_config):
-            assert (actual_core, actual_config) == (core, config)
-
-        def run(self):
-            calls.append("run")
-            assert list(handlers) == [qq_bot.signal.SIGTERM, qq_bot.signal.SIGBREAK]
-            if mode == "ctrl-c":
-                raise KeyboardInterrupt
-            if mode in {"SIGTERM", "SIGBREAK"}:
-                sig = getattr(qq_bot.signal, mode)
-                handlers[sig](sig, None)
-                return 0
-            if mode == "gateway-error":
-                raise RuntimeError("gateway error")
-            return 7
-
-        def stop(self):
-            calls.append("stop")
-
-    def generate(actual_core):
-        assert actual_core == core
-        calls.append("digest")
-        if mode == "digest-error":
-            raise RuntimeError("digest error")
-        return False
-
-    monkeypatch.setattr(qq_bot, "load_config", lambda _: config)
-    monkeypatch.setattr(qq_bot, "build_core", lambda: core)
-    monkeypatch.setattr(qq_bot, "_configure_logging", lambda _: None)
-    monkeypatch.setattr(qq_bot, "QQGateway", FakeGateway)
-    monkeypatch.setattr(qq_bot, "run_session_digest", generate)
-    monkeypatch.setattr(qq_bot.signal, "SIGBREAK", 21, raising=False)
-    monkeypatch.setattr(qq_bot.signal, "signal", handlers.__setitem__)
-
-    if mode == "gateway-error":
-        with pytest.raises(RuntimeError, match="^gateway error$"):
-            qq_bot.main()
-    else:
-        assert qq_bot.main() == return_code
-    assert calls == ["enter store", "run", *tail, "exit store"]
-    assert capsys.readouterr() == ("", "")
-    expected = [(qq_bot.__name__, logging.WARNING, "生成近况摘要失败")] if mode == "digest-error" else []
-    assert caplog.record_tuples == expected
-
-
-@pytest.mark.parametrize("error", [ValueError, OSError, RuntimeError])
-def test_qq_signal_registration_skips_unsupported_signals(monkeypatch, error):
-    calls = []
-
-    def register(sig, handler):
-        calls.append(sig)
-        raise error("registration unavailable")
-
-    monkeypatch.delattr(qq_bot.signal, "SIGBREAK", raising=False)
-    monkeypatch.setattr(qq_bot.signal, "signal", register)
-    assert qq_bot._register_stop_signals(SimpleNamespace()) is None
-    assert calls == [qq_bot.signal.SIGTERM]
-
-
 def test_digest_source_guards(repo_root):
     assert ("digest" in (repo_root / "app" / "commands.py").read_text(encoding="utf-8")) == False
     assert ("print(" in (repo_root / "app" / "qq_bot.py").read_text(encoding="utf-8")) == False
@@ -625,3 +512,156 @@ def test_digest_rejects_list_payload(digest_core, summary_path, caplog):
 def test_digest_module_has_no_openai_compat_reference():
     assert "OpenAICompatClient" not in inspect.getsource(digest)
     assert "fast_worker_b" not in inspect.getsource(digest.build_digest_client)
+
+
+# ---- I1 ----
+def test_idle_digest_skips_while_busy(digest_core, summary_path):
+    _append_turns(digest_core.raw_log, 3)
+    client = FakeDigestClient("摘要")
+    stop = start_idle_digest(
+        digest_core, is_busy=lambda: True, clock=lambda: START + 10 * 3600, poll_seconds=0.01, client=client,
+    )
+    time.sleep(0.1)
+    stop.set()
+    assert client.calls == []
+    assert summary_path.exists() is False
+
+
+# ---- I2 ----
+def test_idle_digest_skips_before_six_hours_then_fires(digest_core, summary_path):
+    _append_turns(digest_core.raw_log, 3)
+    last_ts = digest_core.raw_log.read_all()[-1].ts
+    threshold = last_ts + SESSION_GAP_SECONDS
+    now_value = [threshold - 60]
+    client = FakeDigestClient("摘要")
+    stop = start_idle_digest(digest_core, clock=lambda: now_value[0], poll_seconds=0.01, client=client)
+    time.sleep(0.05)
+    assert client.calls == []
+    now_value[0] = threshold + 60
+    time.sleep(0.1)
+    stop.set()
+    assert len(client.calls) == 1
+    assert len(digest.load_summaries(summary_path)) == 1
+
+
+# ---- I3 ----
+def test_idle_digest_does_not_repeat_without_new_messages(digest_core, summary_path):
+    _append_turns(digest_core.raw_log, 3)
+    last_ts = digest_core.raw_log.read_all()[-1].ts
+    client = FakeDigestClient("摘要")
+    stop = start_idle_digest(
+        digest_core, clock=lambda: last_ts + SESSION_GAP_SECONDS + 60, poll_seconds=0.01, client=client,
+    )
+    time.sleep(0.3)
+    stop.set()
+    assert len(client.calls) == 1
+    assert len(digest.load_summaries(summary_path)) == 1
+
+
+# ---- I4 ----
+def test_idle_digest_survives_exception(digest_core, summary_path, caplog):
+    _append_turns(digest_core.raw_log, 3)
+    last_ts = digest_core.raw_log.read_all()[-1].ts
+    client = FakeDigestClient(error=RuntimeError("boom"))
+    stop = start_idle_digest(
+        digest_core, clock=lambda: last_ts + SESSION_GAP_SECONDS + 60, poll_seconds=0.01, client=client,
+    )
+    time.sleep(0.05)
+    client.error = None
+    time.sleep(0.1)
+    stop.set()
+    assert len(digest.load_summaries(summary_path)) == 1
+    assert (digest.__name__, logging.WARNING, "生成近况摘要失败") in caplog.record_tuples
+
+
+# ---- I5 ----
+def test_idle_digest_stop_event_halts_loop(digest_core):
+    calls = []
+    stop = start_idle_digest(
+        digest_core, is_busy=lambda: calls.append(1) or True, clock=lambda: START, poll_seconds=0.01,
+    )
+    time.sleep(0.05)
+    polled = len(calls)
+    assert polled > 0
+    stop.set()
+    time.sleep(0.1)
+    assert len(calls) == polled
+
+
+# ---- I6（CLI：main() 不传 is_busy，stub 签名不能带 is_busy） ----
+def test_cli_main_starts_and_stops_idle_digest_without_exit_digest(tmp_path, monkeypatch, capsys):
+    calls = []
+    config = _config(tmp_path)
+    config.logging = object()
+    core = SimpleNamespace(
+        store=_recording_store(calls), config=config, raw_log=RawLog(tmp_path / "raw.jsonl"), pager=object(),
+    )
+
+    def repl(actual_core, **kwargs):
+        assert actual_core == core
+        calls.append("repl")
+
+    def fake_start(actual_core):
+        assert actual_core == core
+        return SimpleNamespace(set=lambda: calls.append("stop digest"))
+
+    monkeypatch.setattr(cli_chat, "build_core", lambda: core)
+    monkeypatch.setattr(cli_chat, "_configure_logging", lambda cfg: None)
+    monkeypatch.setattr(cli_chat, "set_interactive", lambda flag: None)
+    monkeypatch.setattr(cli_chat, "_start_purify_drain_timer", lambda _: SimpleNamespace(set=lambda: calls.append("stop timer")))
+    monkeypatch.setattr(cli_chat, "build_snapshot_service", lambda *_: None)
+    monkeypatch.setattr(cli_chat, "find_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli_chat, "run_repl", repl)
+    monkeypatch.setattr(cli_chat, "start_idle_digest", fake_start)
+    monkeypatch.setattr(cli_chat, "run_session_digest", lambda core, **kw: pytest.fail("exit must not digest"))
+
+    assert cli_chat.main() == 0
+    assert calls == ["enter store", "repl", "stop timer", "stop digest", "exit store"]
+    assert capsys.readouterr() == ("", "")
+
+
+# ---- I7（QQ：main() 传 is_busy；用具名 stub，不要用 lambda + or） ----
+def test_qq_main_starts_and_stops_idle_digest_without_exit_digest(tmp_path, monkeypatch, capsys):
+    calls = []
+    config = _config(tmp_path)
+    config.logging = object()
+    config.qq = SimpleNamespace(enabled=True)
+    core = SimpleNamespace(store=_recording_store(calls), config=config, raw_log=RawLog(tmp_path / "raw.jsonl"))
+    seen = []
+
+    class FakeGateway:
+        coordinator = SimpleNamespace(is_busy=lambda: False)
+
+        def __init__(self, actual_core, actual_config):
+            assert (actual_core, actual_config) == (core, config)
+
+        def run(self):
+            calls.append("run")
+            return 7
+
+    def fake_start(actual_core, *, is_busy=None):
+        assert actual_core == core
+        seen.append(is_busy)
+        return SimpleNamespace(set=lambda: calls.append("stop digest"))
+
+    monkeypatch.setattr(qq_bot, "load_config", lambda _: config)
+    monkeypatch.setattr(qq_bot, "build_core", lambda: core)
+    monkeypatch.setattr(qq_bot, "_configure_logging", lambda _: None)
+    monkeypatch.setattr(qq_bot, "QQGateway", FakeGateway)
+    monkeypatch.setattr(qq_bot, "start_idle_digest", fake_start)
+
+    assert qq_bot.main() == 7
+    assert calls == ["enter store", "run", "stop digest", "exit store"]
+    assert capsys.readouterr() == ("", "")
+    assert callable(seen[0])
+    assert seen[0] is FakeGateway.coordinator.is_busy
+    assert not hasattr(qq_bot, "run_session_digest")
+
+
+# ---- I8 ----
+def test_no_exit_trigger_source_guards():
+    assert "signal" not in inspect.getsource(qq_bot)
+    assert "run_session_digest" not in inspect.getsource(qq_bot.main)
+    assert "run_session_digest" not in inspect.getsource(cli_chat.main)
+    assert "正在生成近况摘要" not in inspect.getsource(cli_chat)
+    assert "start_idle_digest" in inspect.getsource(cli_chat.main)

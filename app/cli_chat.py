@@ -32,7 +32,7 @@ from app.memory_pager import EvictResult, MemoryPager, PURIFY_DRAIN_INTERVAL_SEC
 from app.rawlog import RawLog, RawLogError, RawMessage
 from app.retrieval import Hit, Retriever
 from app.session import TurnCoordinator
-from app.session_digest import SUMMARIES_FILENAME, format_digest, load_summaries, run_session_digest
+from app.session_digest import SUMMARIES_FILENAME, format_digest, load_summaries, run_session_digest, start_idle_digest
 from app.store import Store, StoreError
 from app.commands import build_default_registry
 from app.snapshot import SnapshotError, SnapshotMetadata, SnapshotService, load_snapshot_config
@@ -723,6 +723,7 @@ def main() -> int:
             _configure_logging(core.config.logging)
             set_interactive(sys.stdout.isatty())
             timer_stop = _start_purify_drain_timer(core.pager)
+            digest_stop = start_idle_digest(core)
             try:
                 run_repl(
                     core,
@@ -734,8 +735,7 @@ def main() -> int:
                 )
             finally:
                 timer_stop.set()
-            print("正在生成近况摘要…")
-            run_session_digest(core)
+                digest_stop.set()
     except (ConfigError, ContextBuildError, CoreError, StoreError, OSError) as exc:
         print(f"启动失败：{exc}", file=sys.stderr)
         return 1
