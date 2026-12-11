@@ -114,7 +114,7 @@ logging:
   level: INFO                   # DEBUG | INFO | WARNING | ERROR
   format: "%(asctime)s %(levelname)s %(name)s %(message)s"
   file: ""                      # 留空 = 仅输出到 stderr
-  turn_diagnostics: false      # 回合诊断日志；当前版本未接入生产入口
+  turn_diagnostics: false      # 回合诊断日志（B4.1 已接入生产入口：ContextBuilder 构造点）；true 时每轮恰 1 条 JSON
 
 # ---------- 时区（D11：仅影响 [YYYY-MM-DD] 日期戳与当前时间展示） ----------
 timezone: Asia/Shanghai
