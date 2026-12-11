@@ -62,14 +62,14 @@ def _mutate(example_yaml_path, tmp_path):
     return load_mutated
 
 
-def test_template_has_exactly_74_leaves(example_yaml_path):
+def test_template_has_exactly_84_leaves(example_yaml_path):
     template = _load_template_yaml(example_yaml_path)
     assert set(template) == {
         "paths", "api_keys", "endpoints", "models", "window", "retrieval", "pager", "purify_backend",
-        "logging", "timezone", "qq", "output",
+        "logging", "timezone", "qq", "output", "fallback", "async_worker",
     }
     leaves = dict(_leaves(template))
-    assert len(leaves) == 74
+    assert len(leaves) == 84
     assert {path for path, value in leaves.items() if isinstance(value, list)} == {
         "retrieval.anchor_phrases.recall", "retrieval.anchor_phrases.decision", "pager.categories",
         "purify_backend.backoff_seconds", "qq.admin_user_ids", "qq.allow_group_ids",
@@ -80,7 +80,7 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
     template_leaves = dict(_leaves(_load_template_yaml(example_yaml_path)))
     declared = list(iter_leaf_fields())
     dataclass_leaves = dict(declared)
-    assert len(declared) == 74
+    assert len(declared) == 84
     assert template_leaves.keys() == dataclass_leaves.keys()
     assert list(dataclass_leaves) == list(template_leaves)
     for path, value in template_leaves.items():
@@ -93,6 +93,20 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
         assert dataclass_leaves[path] == expected_type, path
     with pytest.raises(ConfigError, match=r"pager\.extra.*unknown"):
         _mutate("pager.extra", 1)
+
+
+_B42_DEFAULTS = {
+    "fallback.enabled": False,
+    "fallback.protocol": "openai",
+    "fallback.model": "",
+    "fallback.endpoint": "",
+    "fallback.api_key": "",
+    "fallback.timeout_seconds": 60,
+    "fallback.max_consecutive_failures": 2,
+    "async_worker.enabled": False,
+    "async_worker.git_commit_interval_seconds": 3600,
+    "async_worker.drain_interval_seconds": 600,
+}
 
 
 def test_all_template_values(example_yaml_path, tmp_path, repo_root):
@@ -174,11 +188,42 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "output.drop_lone_pipes": False,
         "output.drop_cjk_inner_spaces": False,
         "output.drop_trailing_reminder": False,
+        **_B42_DEFAULTS,
     }
-    assert len(expected) == 74
+    assert len(expected) == 84
+    assert list(expected) == [path for path, _ in iter_leaf_fields()]
     for path, value in expected.items():
         assert _get(cfg, path) == value, path
     assert isinstance(cfg.window.hard_limit_tokens, int)
+
+
+def test_b42_legacy_config_defaults_both_omitted_sections(_mutate):
+    cfg = _mutate("fallback", _DELETE, ("async_worker", _DELETE))
+    assert {path: _get(cfg, path) for path in _B42_DEFAULTS} == _B42_DEFAULTS
+
+
+@pytest.mark.parametrize("path, default", _B42_DEFAULTS.items())
+def test_b42_all_new_leaves_reject_wrong_types(_mutate, path, default):
+    wrong, kind = {
+        bool: ("false", "a boolean"),
+        str: (False, "a string"),
+        int: (True, "an integer"),
+    }[type(default)]
+    with pytest.raises(ConfigError, match=rf"^{re.escape(path)}: expected {kind}$"):
+        _mutate(path, wrong)
+
+
+@pytest.mark.parametrize("path", [path for path, value in _B42_DEFAULTS.items() if type(value) is int])
+def test_b42_integer_leaves_have_minimum_one(_mutate, path):
+    with pytest.raises(ConfigError, match=rf"^{re.escape(path)}: must be at least 1$"):
+        _mutate(path, 0)
+    assert _get(_mutate(path, 1), path) == 1
+
+
+def test_b42_fallback_protocol_enum(_mutate):
+    with pytest.raises(ConfigError, match=r"^fallback\.protocol: must be 'openai' or 'google'$"):
+        _mutate("fallback.protocol", "other")
+    assert _mutate("fallback.protocol", "google").fallback.protocol == "google"
 
 
 _B40_OPTIONAL_FLAGS = (

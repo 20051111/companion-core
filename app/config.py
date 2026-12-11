@@ -140,6 +140,24 @@ class OutputCfg:
 
 
 @dataclass(frozen=True, slots=True)
+class FallbackCfg:
+    enabled: bool = False
+    protocol: str = "openai"
+    model: str = ""
+    endpoint: str = ""
+    api_key: str = ""
+    timeout_seconds: int = 60
+    max_consecutive_failures: int = 2
+
+
+@dataclass(frozen=True, slots=True)
+class AsyncWorkerCfg:
+    enabled: bool = False
+    git_commit_interval_seconds: int = 3600
+    drain_interval_seconds: int = 600
+
+
+@dataclass(frozen=True, slots=True)
 class Config:
     paths: PathsCfg
     api_keys: ApiKeysCfg
@@ -153,6 +171,8 @@ class Config:
     timezone: str
     qq: QQCfg
     output: OutputCfg = field(default_factory=OutputCfg)
+    fallback: FallbackCfg = field(default_factory=FallbackCfg)
+    async_worker: AsyncWorkerCfg = field(default_factory=AsyncWorkerCfg)
 
 
 def find_repo_root(start: Path | None = None) -> Path:
@@ -231,6 +251,8 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
                 raise ConfigError(f"{path}: must start with ws:// or wss://")
         if path == "models.main_chat_protocol" and value not in ("google", "openai"):
             raise ConfigError(f"{path}: must be 'google' or 'openai'")
+        if path == "fallback.protocol" and value not in ("openai", "google"):
+            raise ConfigError(f"{path}: must be 'openai' or 'google'")
         if path == "logging.level":
             value = value.upper()
             if value not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
@@ -253,7 +275,11 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
         if isinstance(value, bool) or not isinstance(value, int):
             raise ConfigError(f"{path}: expected an integer")
         minimum = 1 if path.startswith("window.") or path == "retrieval.recency_half_life_days" else 0
-        if path in {"purify_backend.timeout_seconds", "purify_backend.max_attempts"}:
+        if path in {
+            "purify_backend.timeout_seconds", "purify_backend.max_attempts",
+            "fallback.timeout_seconds", "fallback.max_consecutive_failures",
+            "async_worker.git_commit_interval_seconds", "async_worker.drain_interval_seconds",
+        }:
             minimum = 1
         if path == "retrieval.event_neighbor_window_seconds":
             minimum = 1

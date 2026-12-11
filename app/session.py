@@ -179,7 +179,7 @@ class TurnCoordinator:
             if cancel.is_set():
                 return
         with self._log_lock:
-            self._core.commit(ctx, reply)
+            reply = self._core.commit(ctx, reply)
         self._notify(self._on_reply, "on_reply", reply)
         try:
             self._core.pager.evict()

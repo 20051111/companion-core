@@ -139,3 +139,19 @@ output:
   drop_lone_pipes: false
   drop_cjk_inner_spaces: false
   drop_trailing_reminder: false
+
+# ---------- 主链路兜底（默认关闭） ----------
+fallback:
+  enabled: false
+  protocol: openai          # openai | google
+  model: ""                # 模型名从此处读取
+  endpoint: ""
+  api_key: ""
+  timeout_seconds: 60
+  max_consecutive_failures: 2
+
+# ---------- 后台代谢调度（默认关闭） ----------
+async_worker:
+  enabled: false
+  git_commit_interval_seconds: 3600
+  drain_interval_seconds: 600
