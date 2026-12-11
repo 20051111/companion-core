@@ -175,6 +175,7 @@ class MemoryPager:
         alert_callback: Callable[[str], None] | None = None,
         probe: Callable[[], bool] | None = None,
         sleep: Callable[[float], None] | None = None,
+        redline: Callable[[str], str | None] | None = None,
     ) -> None:
         self._raw_log = raw_log
         self._store = store
@@ -186,6 +187,7 @@ class MemoryPager:
         self._alert_callback = alert_callback
         self._probe = default_connectivity_probe if probe is None else probe
         self._sleep = time.sleep if sleep is None else sleep
+        self._redline = redline
         # The timer, manual drain and eviction must not process the same archive concurrently.
         self._paging_lock = RLock()
         self._purify_instruction_sha = hashlib.sha256(purify_instruction.encode("utf-8")).hexdigest()[:12]
@@ -195,6 +197,9 @@ class MemoryPager:
             token_estimator=config.window.token_estimator,
             tiktoken_encoding=config.window.tiktoken_encoding,
         )
+
+    def set_redline(self, checker: Callable[[str], str | None] | None) -> None:
+        self._redline = checker
 
     def window_tokens(self) -> int:
         cursor = self._store.get_active_cursor()
@@ -373,6 +378,21 @@ class MemoryPager:
         )
         return outcome
 
+    def _scan_outcome(self, outcome: _PurifyOutcome) -> str | None:
+        checker = self._redline
+        if checker is None or not outcome.ok:
+            return None
+        if outcome.raw is not None and (rule := checker(outcome.raw)) is not None:
+            return rule
+        for fact in outcome.facts:
+            for field in ("fact", "term", "definition"):
+                if field in fact and (rule := checker(fact[field])) is not None:
+                    return rule
+            for alias in fact.get("aliases", ()):
+                if (rule := checker(alias)) is not None:
+                    return rule
+        return None
+
     def _stamp_date(self, fact: str, ts: int) -> str:
         local_date = datetime.fromtimestamp(ts, _zone(self._config.timezone)).strftime("%Y-%m-%d")
         return f"[{local_date}] {fact}"
@@ -469,6 +489,14 @@ class MemoryPager:
             self._atomic_write_json(path, payload, replace_existing=True)
         except (OSError, ValueError, RecursionError) as exc:
             raise PagerError(f"cannot backfill archive backup: {exc}") from exc
+
+    def _backfill_redline(self, path: Path, rule: str, *, drained: bool = False) -> None:
+        extra = {"pending": False, "redline": rule}
+        if drained:
+            extra["drained_at"] = self._clock()
+        # Keep the raw conversation backup, but never persist the blocked model output.
+        self._backfill(path, purify_raw=None, facts=[], purify_error=None, extra=extra)
+        logger.warning("%s batch=purify:%s", rule, path.stem)
 
     @staticmethod
     def _read_archives(archive: Path) -> Iterator[tuple[tuple[int, int], Path, dict[str, Any]]]:
@@ -600,6 +628,9 @@ class MemoryPager:
 
         if self._store.closed:
             raise PagerError("store is closed")
+        if (rule := self._scan_outcome(outcome)) is not None:
+            self._backfill_redline(entry.path, rule, drained=True)
+            return True
         # The timer may run during a turn. Do not share that turn's SQLite
         # transaction (e.g. Store.mark_accessed could otherwise commit it early).
         with closing(sqlite3.connect(self._store.path)) as conn:
@@ -641,6 +672,9 @@ class MemoryPager:
             raise PagerError(f"cannot prune archive backups: {exc}") from exc
 
         outcome = self._purify_with_attempts(chunk)
+        rule = self._scan_outcome(outcome)
+        if rule is not None:
+            self._backfill_redline(backup_path, rule)
         if not outcome.ok:
             # Publish the pending chunk before advancing the cursor: a crash may
             # replay this chunk but must never drop it from both window and queue.
@@ -659,7 +693,7 @@ class MemoryPager:
         if conn is None:
             raise PagerError("store is closed")
         with self._transaction(conn):
-            if outcome.ok:
+            if outcome.ok and rule is None:
                 inserted, updated, fact_records = self._store_facts(conn, outcome.facts, self._fact_ts(chunk))
             conn.execute(
                 "INSERT OR REPLACE INTO system_state (key, value) VALUES ('active_cursor_id', ?)",
@@ -669,6 +703,8 @@ class MemoryPager:
         if not outcome.ok:
             self._check_pending_alert()
             return EvictResult(cut, len(chunk), (), (), False, "deferred", str(backup_path), deferred=True)
+        if rule is not None:
+            return EvictResult(cut, len(chunk), (), (), False, "redline_blocked", str(backup_path))
 
         self._backfill(backup_path, purify_raw=outcome.raw, facts=fact_records, purify_error=None)
         return EvictResult(cut, len(chunk), tuple(inserted), tuple(updated), False, "ok", str(backup_path))

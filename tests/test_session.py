@@ -1,10 +1,12 @@
 """Offline acceptance tests for the turn coordinator."""
 
+import json
 import re
 import threading
 import time
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -526,6 +528,36 @@ def test_non_zero_window_preemption_keeps_whole_batch_in_window(session, monkeyp
     assert merged_text.splitlines()[-1] == "m3"
     assert _call_history(core.client.call_log[0]) == []
     assert _transcript(core) == [("user", "m1"), ("user", "m2"), ("user", "m3"), ("assistant", "keep")]
+
+
+@pytest.mark.parametrize(("strip_bubbles", "expected_clean"), [
+    (True, "第一条|||第二条 |"),
+    (False, None),
+], ids=["cleanup-enabled", "b41-default-bytes"])
+def test_s10_reply_callback_matches_commit_and_last_raw_log_line(session, monkeypatch, strip_bubbles, expected_clean):
+    raw_reply = "  第一条 \r\n\r\n  第二条 |  "
+    expected = (raw_reply if expected_clean is None else expected_clean).encode("utf-8")
+    replies, commits = [], []
+    core, coordinator = session((raw_reply,), base_window=0.0, on_reply=replies.append)
+    if strip_bubbles:
+        core.config = replace(core.config, output=replace(core.config.output, strip_bubbles=True))
+    original_commit = core.commit
+
+    def capture_commit(ctx, reply):
+        assert reply == raw_reply
+        committed = original_commit(ctx, reply)
+        commits.append(committed)
+        return committed
+
+    monkeypatch.setattr(core, "commit", capture_commit)
+    coordinator.submit("测试展示文本")
+    _wait_for(coordinator.barrier)
+
+    last_row = json.loads(core.raw_log.path.read_bytes().splitlines()[-1])
+    assert last_row["role"] == "assistant"
+    assert [text.encode("utf-8") for text in replies] == [expected]
+    assert [text.encode("utf-8") for text in commits] == [expected]
+    assert last_row["text"].encode("utf-8") == expected
 
 
 def test_prompt_preview_after_turn_coordinator_commit(session):
