@@ -62,14 +62,14 @@ def _mutate(example_yaml_path, tmp_path):
     return load_mutated
 
 
-def test_template_has_exactly_84_leaves(example_yaml_path):
+def test_template_has_exactly_87_leaves(example_yaml_path):
     template = _load_template_yaml(example_yaml_path)
     assert set(template) == {
         "paths", "api_keys", "endpoints", "models", "window", "retrieval", "pager", "purify_backend",
-        "logging", "timezone", "qq", "output", "fallback", "async_worker",
+        "logging", "timezone", "qq", "output", "fallback", "async_worker", "mod_host",
     }
     leaves = dict(_leaves(template))
-    assert len(leaves) == 84
+    assert len(leaves) == 87
     assert {path for path, value in leaves.items() if isinstance(value, list)} == {
         "retrieval.anchor_phrases.recall", "retrieval.anchor_phrases.decision", "pager.categories",
         "purify_backend.backoff_seconds", "qq.admin_user_ids", "qq.allow_group_ids",
@@ -80,7 +80,7 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
     template_leaves = dict(_leaves(_load_template_yaml(example_yaml_path)))
     declared = list(iter_leaf_fields())
     dataclass_leaves = dict(declared)
-    assert len(declared) == 84
+    assert len(declared) == 87
     assert template_leaves.keys() == dataclass_leaves.keys()
     assert list(dataclass_leaves) == list(template_leaves)
     for path, value in template_leaves.items():
@@ -189,12 +189,41 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "output.drop_cjk_inner_spaces": False,
         "output.drop_trailing_reminder": False,
         **_B42_DEFAULTS,
+        "mod_host.enabled": False,
+        "mod_host.config_dir": str((repo_root / "config" / "mods").resolve()),
+        "mod_host.data_dir": str((repo_root / "modsdata").resolve()),
     }
-    assert len(expected) == 84
+    assert len(expected) == 87
     assert list(expected) == [path for path, _ in iter_leaf_fields()]
     for path, value in expected.items():
         assert _get(cfg, path) == value, path
     assert isinstance(cfg.window.hard_limit_tokens, int)
+
+
+def test_b51_mod_host_defaults_and_validation(_mutate, tmp_path):
+    cfg = _mutate("mod_host", _DELETE)
+    assert cfg.mod_host.enabled is False
+    assert cfg.mod_host.config_dir == str((tmp_path / "config" / "mods").resolve())
+    assert cfg.mod_host.data_dir == str((tmp_path / "modsdata").resolve())
+    with pytest.raises(ConfigError, match=r"^mod_host.enabled: expected a boolean$"):
+        _mutate("mod_host.enabled", "false")
+    for path in ("mod_host.config_dir", "mod_host.data_dir"):
+        with pytest.raises(ConfigError, match=rf"^{re.escape(path)}: expected a non-empty string$"):
+            _mutate(path, "")
+    with pytest.raises(ConfigError, match=r"^mod_host.config_dir: expected a string$"):
+        _mutate("mod_host.config_dir", 5)
+    with pytest.raises(ConfigError, match=r"^mod_host.extra: unknown field$"):
+        _mutate("mod_host.extra", 1)
+    with pytest.raises(ConfigError, match=r"^mod_host: expected a mapping$"):
+        _mutate("mod_host", [])
+    partial = _mutate("mod_host", {"enabled": True})
+    assert partial.mod_host.enabled is True
+    assert partial.mod_host.config_dir == cfg.mod_host.config_dir
+    assert partial.mod_host.data_dir == cfg.mod_host.data_dir
+    assert _mutate("mod_host.config_dir", "cfg/../m").mod_host.config_dir == str((tmp_path / "m").resolve())
+    absolute = (tmp_path / "base").as_posix() + "/../custom"
+    for path in ("mod_host.config_dir", "mod_host.data_dir"):
+        assert _get(_mutate(path, absolute), path) == absolute
 
 
 def test_b42_legacy_config_defaults_both_omitted_sections(_mutate):
