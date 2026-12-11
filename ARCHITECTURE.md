@@ -78,7 +78,7 @@ companion-core/
     ├── commands.py             # [v0.1.6/S5.28] 指令注册表 CommandSpec / CommandRegistry（前端无关；CLI 与 QQ 共用；QQ 侧从此冻结，新指令只注册不改网关）
     ├── snapshot.py             # [v0.1.6/S5.28] 快照器：内核白名单只读采集 + sqlite3 backup 一致性导出 + manifest + 密钥扫描 + GIT_ASKPASS 推送私有仓库 + 文本/db 分级滚动 + config/·modsdata/ 整目录同步
     ├── async_worker.py         # [v0.2] 异步代谢、红线拦截与 Git 自动提交
-    ├── mod_host.py             # [v0.2/B5.1] mod 宿主骨架（**主链路零接线**）：声明加载 + 挂钩 3 只读数据口 / 4 自有存储 / 7 统一失败隔离 + 第 9 挂钩 `BackendRegistry`；总开关 `mod_host.enabled` 默认 false（不读声明、不 import 任何 mod 代码）
+    ├── mod_host.py             # [v0.2/B5.1 骨架 + B5.2 接线] mod 宿主：声明加载 + 挂钩 3 只读数据口 / 4 自有存储 / 7 统一失败隔离 + 第 9 挂钩 `BackendRegistry`（B5.1）；挂钩 1/2/5/6/8 分发 + capability 预留口（`capabilities()` / `has()` 恒空，B5.2）；总开关 `mod_host.enabled` 默认 false（不读声明、不 import 任何 mod 代码）
     ├── session_digest.py       # [v0.2/S7] 日结会话摘要与情绪残余（Mood Momentum）结算
     ├── capabilities.py         # [v0.3/C0] 能力协商（capability 常量集 + `ChatClient.capabilities` 只读属性 + `core.capabilities()`；默认全关）
     ├── media.py                # [v0.3/C1] 统一媒体库（落盘去重 sha256 / MIME 嗅探 / 大小类型闸门 / `memory/media/index.jsonl`）
@@ -95,14 +95,22 @@ companion-core/
 
 ### 3.1 mod 宿主接口（v0.2 B5，分两步落地）
 
-**权威规格**：`PLAN.md` §10.4（9 挂钩表）+ §10.2.12（B5.1 详细规格）+ §10.2.13（B5.2 口径，待定稿）；mod 侧规范见 `mods/MOD_SPEC.md` / `mods/AGENTS.md`。
+**权威规格**：`PLAN.md` §10.4（9 挂钩表）+ §10.2.12（B5.1 详细规格）+ §10.2.13（B5.2 详细规格，**已定稿并落地**）；mod 侧规范见 `mods/MOD_SPEC.md` / `mods/AGENTS.md`。
 
 | 批次 | 落地内容 | 主链路 |
 | :--- | :--- | :--- |
 | **B5.1（已完成）** | `app/mod_host.py` 宿主骨架：声明加载（`config/mods/<name>.yaml`）+ **挂钩 3 只读数据口**（`ReadOnlyView`，宿主注入、返回不可变副本、无任何写方法）+ **挂钩 4 自有存储**（路径强制在 `config/mods/` 与 `modsdata/<name>/` 内；拒绝符号链接 / `..` 越界 / `memory/`·`data/`·仓库根；扩展名白名单 + ≤ 20 MB + 密钥扫描，口径与 `app/snapshot.py` 逐项全等）+ **挂钩 7 统一失败隔离**（`call()` 捕获全部异常 → ERROR 日志 → 返回默认值，**不得吞异常**）+ **第 9 挂钩 `BackendRegistry`**（注册表本身，不改 `ChatClient.chat()` 签名 D14）；新增 `mod_host` 配置节 3 叶（`enabled` / `config_dir` / `data_dir`，全部带默认值、缺节不报错） | **零接线**（`app/core.py` / `app/context_builder.py` 零 diff） |
-| **B5.2（待定稿）** | 挂钩 **1 生命周期 / 2 动态区注入槽位 / 5 主动出站 / 6 调度宿主 / 8 推理闸门 + `pending_inbox`** + 第 9 挂钩 client 构造点接线 | 接线 |
+| **B5.2（已完成 `4727856`）** | 挂钩 **1 生命周期 / 2 动态区注入槽位 / 5 主动出站 / 6 调度宿主 / 8 推理闸门 + `pending_inbox`** + **第 9 挂钩 client 构造点接线** + **capability 预留口**（`capabilities()` 恒 `frozenset()`、`has()` 恒 `False`、`OutboundMessage.media` 预留、注入槽位可接 `<attached_file>`；**不实现任何 capability 逻辑、无 `app/capabilities.py`**）。`mod_host` 3 → **6 叶**（+`gate_enabled` / `inject_enabled` / `backend`，均默认关/空）；`<verify_cmd>` **1321 passed / 1 skipped** | 接线（`core` / `context_builder` / `session` / `store` / `async_worker` / `cli_chat` / `config`） |
 
 **推理闸门（挂钩 8）语义**：**消息落盘、回复挂起** —— 判定点插在「user 行已落盘之后、调主模型之前」；拦截时 user 行照常写入 `raw_logs.jsonl`（只增不改 + 消息不丢），不检索 / 不拼 prompt / 不调主模型 / 不写 assistant 行 / 不推气泡（用户侧 = 已读不回）；`pending_inbox` **只记未回复水位**（内存队列 + `system_state` 键，重启可从 `raw_logs` 重建，不另存正文、不写 `memory/`）；放行后由下一条新消息**搭便车**并进同一轮（走 `prepare / generate / commit`，绝不重复 append user 行）；管理员斜杠命令、B4.2 fallback、B4 后台代谢**均不受闸门影响**；无 mod / `enabled=false` / mod 异常 → **一律放行（fail-open）**。
+
+**B5.2 落地口径（L1 验收，2026-12-12）**：
+
+1. **注入块不走 `prepare()` 新 kwarg**，改走 `core.injected_blocks` 瞬时属性 —— 既有测试把 `prepare()` 参数列表锁死为 5 个，**不扩签名更保守**（`handle_turn` / `prepare` / `generate` / `commit` 公开契约一字未改）。
+2. **`pending_inbox` 水位 = 第一条未回复 user 行的 `msg_id`**（存 `system_state`，不另存正文、不写 `memory/`；重启可从 `raw_logs` 重建）。
+3. **关闭态** `core.mod_host` / `core.lifecycle` 均为 `None` → 零行为变更（S1 字节级探针已验证：`raw_logs` 追加序列 / 返回气泡 / `system_instruction` / `stats()` 与基线逐字节一致）。
+4. **第 9 挂钩工厂调用形态定死** `factory(config=cfg)`；`app/llm.py` 零 diff、`ChatClient.chat()` 签名不变（D14）。
+5. **遗留**：① QQ 入口未接 `on_process_start` / `AsyncWorker`（`app/adapters/**` 冻结，如需 QQ 侧跑 mod 定时任务须另立项）；② `tests/test_mod_host.py` 的符号链接用例在本机无 symlink 权限（`WinError 1314`）仍条件 skip，逻辑已实现但未在本机跑到。
 
 **铁律**：mod 出厂默认 `enabled = false`，宿主总开关默认 `false`；关闭态必须**零行为变更**（`raw_logs` 追加序列、返回气泡、`system_instruction` 字节全等）；mod 内容**严禁进 `system_instruction`**，只能走动态区尾部注入；mod 对内核数据**默认只读**，写权限须 L1 单独立项授权。
 
