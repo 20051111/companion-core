@@ -26,6 +26,19 @@
 - 判定口径与全局铁律 §3.1 一致，不凭历史日志或旧会话推断。
 - 提纯质量调试期间（S5.23 配对档案落地后）换模型属于**实验变量**：同一批原料下换模型前先保留旧模型档案，便于对比。
 
+### 2.2 v0.3 多模态输入：依赖与豁免（2026-12-12 L1 定型，用户拍板）
+
+| 项 | 定型口径 |
+| :--- | :--- |
+| **语音解码** | **`rsilk==0.1.4`（PyPI）** —— `rsilk.decode(src: bytes, sample_rate: int, ...) -> bytes` 返回 **PCM**；**解码路径零额外依赖**（`rsilk/utils.py` 里的 PyAV 为可选且不被 `__init__` 导入） |
+| **依赖豁免** | **L1 已批**：豁免「不新增依赖」红线；**`requirements.txt` 随 v0.3 C2b 在同一沙箱内同步**（本轮不改，不给当前 1232 tests 基线引入未使用依赖）；本机 `.venv` / 服务器需 `uv pip install -r requirements.txt` 一次 |
+| **许可证链** | `rsilk` **MIT** → `synodriver/silk-rs` **MIT** → 内含 **Skype SILK SDK BSD-3-Clause**（与 MIT 兼容）；**必须保留三份 notices**（含「不得用 Skype 名背书」条款与专利免责声明） |
+| **三条加固** | ① 版本钉死 + 记录 wheel `sha256`（供应链加固，抵消「二进制不可审计」）；② 单测用固定 silk 样本 → 断言 PCM 长度 / 采样率 + WAV 头（零网络，满足 `<verify_cmd>` 离线秒跑）；③ 解码失败 / 异常**一律降级**（只落日志 + 占位文本，主链路不炸） |
+| **不采用** | ❌ vendored C 源码自编译（需工具链；「预编译产物入库」时运行时仍是二进制，可审计性无实质提升）；❌ **LLBot 协议端转码**（用户拍板：不使用依赖 LLBot 的能力）；❌ ffmpeg（`libavcodec/allcodecs.c` 全文 **0 命中 `silk`** → 装 ffmpeg 也解不了 SILK） |
+| **我们自己写** | ① 纯 Python **WAV 头封装**（`app/audio_silk.py`）；② **采样率探测**（SILK v3 头**不存采样率**；QQ 语音常见 24000 / 16000 / 8000 → 优先 24000，按帧长 / 时长合理性回退）+ 单测矩阵 |
+| **音频计费与闸门** | Gemini 音频约 **32 token/秒** → 单条语音**时长闸门**（建议 ≤ 60 秒，超出只出短描述不直读）+ 体积上限；媒体 token 一律计入 35k 窗口账 |
+| **待真机确认** | **原始 `.silk` 文件获取方式**：① 同机直读 LLBot 数据目录（本机 `ws://127.0.0.1:3001` 即同机）；② `get_record` 取原格式（标准 `out_format` 列表不含 `silk`，未验证）；③ 消息段内是否带 `url`。**C2b 开工前必须确认** |
+
 ---
 
 ## 3. 目录结构
@@ -69,7 +82,8 @@ companion-core/
     ├── session_digest.py       # [v0.2/S7] 日结会话摘要与情绪残余（Mood Momentum）结算
     ├── capabilities.py         # [v0.3/C0] 能力协商（capability 常量集 + `ChatClient.capabilities` 只读属性 + `core.capabilities()`；默认全关）
     ├── media.py                # [v0.3/C1] 统一媒体库（落盘去重 sha256 / MIME 嗅探 / 大小类型闸门 / `memory/media/index.jsonl`）
-    ├── vendor/silk/            # [v0.3/C2b，**待定**] 内封 SILK v3 解码（QQ 语音 → PCM → WAV）；**许可证必须 MIT 兼容，未确认 = 不可用**
+    ├── audio_silk.py           # [v0.3/C2b] QQ 语音 SILK v3 → PCM → WAV（`rsilk.decode` + 纯 Python WAV 头 + 采样率探测）；失败一律降级
+    ├── vendor/silk/            # ~~[v0.3/C2b]~~ **已取消**：SILK 解码改用 pip 依赖 `rsilk`（见 §2.2），不内封源码
     ├── heartbeat.py            # ~~[v0.4/S10]~~ **已下沉 mod `heartbeat-mind`，内核不实现**
     ├── signals/                # ~~[v0.4/S10]~~ **已下沉 mod `ambient-context`（本地暗线）/ `web-surfer`（RSS·音乐），内核不实现**
     └── adapters/
