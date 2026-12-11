@@ -49,8 +49,15 @@ AGENTS.md
 # --- 快照回拉目录（PLAN §9.7：本机只读，绝不入库） ---
 .snapshots/
 
-# --- mod 开发规范（2026-12-09 拍板：暂不入公开仓库，先沙箱测试再并入） ---
-mods/
+# --- mod 开发规范（2026-12-12 用户拍板：规范文档入库；AGENTS/MOD_SPEC/ROADMAP/README，无密钥） ---
+# mods/ 入库
+
+# --- mod 数据（PLAN §9.5/§9.6：主仓库忽略，整目录进快照；禁存密钥） ---
+modsdata/
+
+# --- mod 声明本地覆盖（模板 config/mods/*.example.yaml 入库，本地 *.yaml 忽略；禁存密钥） ---
+config/mods/*.yaml
+!config/mods/*.example.yaml
 
 # --- 快照推送凭据（PLAN §9.4：敏感文件，严禁入库） ---
 data/snapshot_token.txt
