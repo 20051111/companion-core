@@ -36,6 +36,9 @@ companion-core/
 ├── LICENSE                     # MIT
 ├── config.example.yaml         # 唯一入库的配置模板
 ├── config.yaml                 # 本地配置（API Key、模型路由、窗口阈值与检索参数，被 .gitignore 忽略）
+├── config/mods/                # [v0.2/B5.1] mod 声明目录：`config/mods/<name>.yaml`（字段 enabled / module / snapshot_exclude；模板 `*.example.yaml` 入库、本地 `*.yaml` 忽略；**禁存密钥**）
+├── modsdata/                   # [v0.2/B5.1] mod 运行态与个性化数据 `modsdata/<name>/`（主仓库忽略、**整目录进快照**；禁存密钥 / >20 MB / 白名单外扩展名）
+├── mods/                       # [v0.2/B5.1] mod 规范文档（AGENTS.md / MOD_SPEC.md / ROADMAP.md / README.md）与后续 mod 代码 `mods/<name>/`（宿主加载边界：module 解析后必须落在该目录内）
 ├── memory/                     # 【v0.2 独立 Git 仓库】程序自动修改前强制 git commit，随时可回滚
 │   ├── SOUL.md                 # 四段式 XML 人设（去虚构身份、4 条正向规则、8 组回归 <examples>）
 │   ├── USER.md                 # <user_profile> 极简常驻画像（含真实坐标浙江，已移除静态词典）
@@ -61,6 +64,7 @@ companion-core/
     ├── commands.py             # [v0.1.6/S5.28] 指令注册表 CommandSpec / CommandRegistry（前端无关；CLI 与 QQ 共用；QQ 侧从此冻结，新指令只注册不改网关）
     ├── snapshot.py             # [v0.1.6/S5.28] 快照器：内核白名单只读采集 + sqlite3 backup 一致性导出 + manifest + 密钥扫描 + GIT_ASKPASS 推送私有仓库 + 文本/db 分级滚动 + config/·modsdata/ 整目录同步
     ├── async_worker.py         # [v0.2] 异步代谢、红线拦截与 Git 自动提交
+    ├── mod_host.py             # [v0.2/B5.1] mod 宿主骨架（**主链路零接线**）：声明加载 + 挂钩 3 只读数据口 / 4 自有存储 / 7 统一失败隔离 + 第 9 挂钩 `BackendRegistry`；总开关 `mod_host.enabled` 默认 false（不读声明、不 import 任何 mod 代码）
     ├── session_digest.py       # [v0.2/S7] 日结会话摘要与情绪残余（Mood Momentum）结算
     ├── heartbeat.py            # [v0.4/S10] 独立主动唤醒守护进程（APScheduler / Cron）
     ├── signals/                # [v0.4/S10] 真实世界信号适配器（本地天气/跑步/PC 活跃暗线 + RSS/独立音乐源）
@@ -70,6 +74,19 @@ companion-core/
 ```
 
 ---
+
+### 3.1 mod 宿主接口（v0.2 B5，分两步落地）
+
+**权威规格**：`PLAN.md` §10.4（9 挂钩表）+ §10.2.12（B5.1 详细规格）+ §10.2.13（B5.2 口径，待定稿）；mod 侧规范见 `mods/MOD_SPEC.md` / `mods/AGENTS.md`。
+
+| 批次 | 落地内容 | 主链路 |
+| :--- | :--- | :--- |
+| **B5.1（已完成）** | `app/mod_host.py` 宿主骨架：声明加载（`config/mods/<name>.yaml`）+ **挂钩 3 只读数据口**（`ReadOnlyView`，宿主注入、返回不可变副本、无任何写方法）+ **挂钩 4 自有存储**（路径强制在 `config/mods/` 与 `modsdata/<name>/` 内；拒绝符号链接 / `..` 越界 / `memory/`·`data/`·仓库根；扩展名白名单 + ≤ 20 MB + 密钥扫描，口径与 `app/snapshot.py` 逐项全等）+ **挂钩 7 统一失败隔离**（`call()` 捕获全部异常 → ERROR 日志 → 返回默认值，**不得吞异常**）+ **第 9 挂钩 `BackendRegistry`**（注册表本身，不改 `ChatClient.chat()` 签名 D14）；新增 `mod_host` 配置节 3 叶（`enabled` / `config_dir` / `data_dir`，全部带默认值、缺节不报错） | **零接线**（`app/core.py` / `app/context_builder.py` 零 diff） |
+| **B5.2（待定稿）** | 挂钩 **1 生命周期 / 2 动态区注入槽位 / 5 主动出站 / 6 调度宿主 / 8 推理闸门 + `pending_inbox`** + 第 9 挂钩 client 构造点接线 | 接线 |
+
+**推理闸门（挂钩 8）语义**：**消息落盘、回复挂起** —— 判定点插在「user 行已落盘之后、调主模型之前」；拦截时 user 行照常写入 `raw_logs.jsonl`（只增不改 + 消息不丢），不检索 / 不拼 prompt / 不调主模型 / 不写 assistant 行 / 不推气泡（用户侧 = 已读不回）；`pending_inbox` **只记未回复水位**（内存队列 + `system_state` 键，重启可从 `raw_logs` 重建，不另存正文、不写 `memory/`）；放行后由下一条新消息**搭便车**并进同一轮（走 `prepare / generate / commit`，绝不重复 append user 行）；管理员斜杠命令、B4.2 fallback、B4 后台代谢**均不受闸门影响**；无 mod / `enabled=false` / mod 异常 → **一律放行（fail-open）**。
+
+**铁律**：mod 出厂默认 `enabled = false`，宿主总开关默认 `false`；关闭态必须**零行为变更**（`raw_logs` 追加序列、返回气泡、`system_instruction` 字节全等）；mod 内容**严禁进 `system_instruction`**，只能走动态区尾部注入；mod 对内核数据**默认只读**，写权限须 L1 单独立项授权。
 
 ## 4. 核心数据结构设计
 
