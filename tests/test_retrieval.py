@@ -1,4 +1,5 @@
 import ast
+import logging
 import math
 from dataclasses import replace
 from pathlib import Path
@@ -657,3 +658,113 @@ def test_default_anchor_groups_are_preencoded(cfg, store):
     embedder = CountingEmbedder(FakeEmbedder(dim=DIM))
     Retriever(store=store, embedder=embedder, retrieval_cfg=cfg.retrieval, clock=fixed_clock)
     assert embedder.calls == [cfg.retrieval.anchor_phrases.recall, cfg.retrieval.anchor_phrases.decision]
+
+
+def test_glossary_fts_matches_exact_term_below_vector_threshold(cfg, store, make_retriever):
+    glossary = store.insert("project description", mix(0.4), channel="glossary", term=QUERY, importance=4)
+    store.insert("unrelated entry with same cosine", mix(0.4), channel="glossary")
+    retriever, _ = make_retriever(store, query_vec=unit(0))
+
+    hits = retriever.search(QUERY)
+
+    assert [(hit.memory.id, hit.channel) for hit in hits] == [(glossary, "glossary")]
+    hit, = hits
+    settings = cfg.retrieval
+    assert settings.glossary_fts_min_cosine <= hit.cosine < settings.sim_threshold
+    assert hit.score == pytest.approx(
+        settings.weight_sim * 0.4 + settings.weight_recency + settings.weight_importance * (4 / 5),
+    )
+    assert store.get(glossary).access_count == 1
+
+
+def test_glossary_fts_requires_minimum_cosine(cfg, store, make_retriever):
+    below = store.insert("weak match", mix(0.2), term=QUERY, channel="glossary")
+    boundary = store.insert("boundary match", mix(0.4), term=QUERY, channel="glossary")
+    settings = replace(cfg.retrieval, glossary_fts_min_cosine=cosine(unit(0), store.get(boundary).embedding))
+    assert store.fts_match_ids(QUERY) == {below, boundary}
+    assert cosine(unit(0), store.get(below).embedding) < settings.glossary_fts_min_cosine < settings.sim_threshold
+    retriever, _ = make_retriever(store, query_vec=unit(0), retrieval_cfg=settings)
+
+    hits = retriever.search(QUERY, mark_accessed=False)
+
+    assert [(hit.memory.id, hit.channel) for hit in hits] == [(boundary, "glossary")]
+    assert hits[0].cosine == settings.glossary_fts_min_cosine
+
+
+@pytest.mark.parametrize("enabled, reason", [(False, "disabled by config"), (True, "unsupported by store")])
+def test_glossary_fts_falls_back_to_vector_only(cfg, store, make_retriever, monkeypatch, caplog, enabled, reason):
+    event = store.insert("event memory", unit(0))
+    vector = store.insert("vector-only glossary", mix(0.8), channel="glossary")
+    lexical = store.insert("exact-term glossary", mix(0.4), term=QUERY, channel="glossary")
+    assert store.fts_match_ids(QUERY) == {lexical}
+    if enabled:
+        monkeypatch.setattr(Store, "fts_available", property(lambda _: False))
+
+    def unexpected_match(_):
+        pytest.fail("vector-only retrieval must not query FTS")
+
+    monkeypatch.setattr(store, "fts_match_ids", unexpected_match)
+    settings = replace(cfg.retrieval, glossary_fts_enabled=enabled)
+    with caplog.at_level("WARNING", logger="app.retrieval"):
+        retriever, _ = make_retriever(store, query_vec=unit(0), retrieval_cfg=settings)
+        for _ in range(2):
+            hits = retriever.search(QUERY, mark_accessed=False)
+            assert [(hit.memory.id, hit.channel) for hit in hits] == [(event, "recent"), (vector, "glossary")]
+            assert [hit.cosine for hit in hits] == pytest.approx([1.0, 0.8])
+            assert [hit.score for hit in hits] == pytest.approx([
+                settings.weight_sim * sim + settings.weight_recency + settings.weight_importance * (3 / 5)
+                for sim in (1.0, 0.8)
+            ])
+    assert caplog.record_tuples == [
+        ("app.retrieval", logging.WARNING, f"Glossary FTS5 {reason}; using vector-only retrieval")
+    ]
+
+
+def test_glossary_fts_treats_match_syntax_as_literal_fragments(store, noise_gate_retriever):
+    query = '(^"火星计划"* NEAR(other): AND OR -不存在_词)'
+    entry = store.insert("项目定义", mix(0.4), term="火星计划", channel="glossary")
+    alias = store.insert("词条定义", mix(0.4), aliases='["other"]', channel="glossary")
+    retriever, _, _ = noise_gate_retriever(query)
+
+    hits = retriever.search(query, mark_accessed=False)
+
+    assert {hit.memory.id for hit in hits} == {entry, alias}
+    assert all(hit.channel == "glossary" for hit in hits)
+
+
+def test_glossary_fts_competes_for_glossary_quota_using_vector_score(cfg, store, make_retriever):
+    lexical = store.insert(f"{QUERY} " * 20, mix(0.4), term=QUERY, channel="glossary")
+    vector = store.insert("vector-only glossary", mix(0.8), channel="glossary")
+    assert store.fts_match_ids(QUERY) == {lexical}
+
+    for quota, expected in ((2, [vector, lexical]), (1, [vector])):
+        settings = replace(cfg.retrieval, glossary_top_k=quota)
+        retriever, _ = make_retriever(store, query_vec=unit(0), retrieval_cfg=settings)
+        hits = retriever.search(QUERY, mark_accessed=False)
+        assert [hit.memory.id for hit in hits] == expected
+        assert all(hit.channel == "glossary" for hit in hits)
+
+
+def test_glossary_fts_does_not_change_event_pools(cfg, store, make_retriever):
+    settings = replace(cfg.retrieval, top_k_recent=1, top_k_far=1, event_neighbor_max=2)
+    old = NOW - 400 * DAY
+    recent = store.insert("recent", mix(0.8), importance=5, chunk_id="event batch")
+    far = store.insert("far", mix(0.99), importance=1, created_at=old)
+    decision = store.insert("decision", mix(0.9), category="lesson", importance=1, created_at=old)
+    neighbor = store.insert("neighbor", mix(0.4), chunk_id="event batch")
+    retriever, _ = make_retriever(
+        store, query_vec=unit(0), decision_vecs=(unit(0),), retrieval_cfg=settings,
+    )
+    baseline = [(hit.memory.id, hit.channel) for hit in retriever.search(QUERY, mark_accessed=False)]
+    assert baseline == [(far, "far"), (decision, "decision"), (recent, "recent"), (neighbor, "neighbor")]
+
+    glossary = store.insert(
+        "project description", mix(0.4), term=QUERY, category="lesson", channel="glossary",
+        chunk_id="event batch", ts=NOW,
+    )
+    event = store.insert(QUERY, mix(0.4), category="lesson", ts=NOW)
+    assert store.fts_match_ids(QUERY) == {glossary, event}
+
+    hits = retriever.search(QUERY, mark_accessed=False)
+
+    assert [(hit.memory.id, hit.channel) for hit in hits] == baseline + [(glossary, "glossary")]

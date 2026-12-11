@@ -1,8 +1,5 @@
 """Local episodic memory retrieval with noise gating and anchor routing."""
 
-# Future hybrid retrieval: index term, aliases, and fact_text in an FTS5 virtual
-# table and combine BM25 results with vector recall.
-
 from __future__ import annotations
 
 import logging
@@ -79,6 +76,10 @@ class Retriever:
         self._embedder = embedder
         self._cfg = retrieval_cfg
         self._clock = clock
+        self._glossary_fts_enabled = retrieval_cfg.glossary_fts_enabled and store.fts_available
+        if not self._glossary_fts_enabled:
+            reason = "disabled by config" if not retrieval_cfg.glossary_fts_enabled else "unsupported by store"
+            logger.warning("Glossary FTS5 %s; using vector-only retrieval", reason)
         if anchor_phrases is None:
             anchors = retrieval_cfg.anchor_phrases
             anchor_phrases = (anchors.recall, anchors.decision)
@@ -160,6 +161,7 @@ class Retriever:
             hits.extend(self._event_neighbors(hits, candidates))
 
         if cfg.glossary_top_k:
+            fts_ids = self._store.fts_match_ids(query_text) if self._glossary_fts_enabled else set()
             glossary = [
                 Hit(
                     memory,
@@ -171,7 +173,10 @@ class Retriever:
                     channel="glossary",
                 )
                 for memory, sim in candidates
-                if memory.channel == "glossary" and sim >= cfg.sim_threshold
+                if memory.channel == "glossary" and (
+                    sim >= cfg.sim_threshold
+                    or (memory.id in fts_ids and sim >= cfg.glossary_fts_min_cosine)
+                )
             ]
             glossary.sort(key=lambda hit: (-hit.score, hit.memory.id))
             hits.extend(glossary[:cfg.glossary_top_k])

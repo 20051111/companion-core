@@ -130,10 +130,14 @@ class CompanionCore:
                 )
                 for message in self.raw_log.active_window(cursor)
             )
+            memories = self.store.all_memories()
+            glossary_count = sum(memory.channel == "glossary" for memory in memories)
             return {
                 "window_tokens": tokens,
                 "active_cursor_id": cursor,
-                "memory_count": self.store.count(),
+                "memory_count": len(memories),
+                "memories_event": len(memories) - glossary_count,
+                "memories_glossary": glossary_count,
             }
         except (RawLogError, StoreError, PagerError) as exc:
             raise CoreError(str(exc)) from exc

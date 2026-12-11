@@ -891,14 +891,38 @@ def test_stats_output_fields(make_core):
         "still active", token_estimator=core.config.window.token_estimator,
         tiktoken_encoding=core.config.window.tiktoken_encoding,
     )
-    expected = {"window_tokens": tokens, "active_cursor_id": 2, "memory_count": 1}
+    expected = {
+        "window_tokens": tokens, "active_cursor_id": 2, "memory_count": 1,
+        "memories_event": 1, "memories_glossary": 0,
+    }
     assert core.stats() == expected
+    assert all(type(v) is int for v in core.stats().values())
     lines = iter(["/stats", "/quit"])
     output = []
     cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append, base_window=0.0)
-    assert len(output) == 1
-    for field, value in expected.items():
-        assert f"{field}: {value}" in output[0]
+    assert output == [
+        f"window_tokens: {tokens}\nactive_cursor_id: 2\nmemory_count: 1\n"
+        "memories_event: 1; memories_glossary: 0"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("channels", "event_count", "glossary_count"),
+    [
+        pytest.param(("event", "glossary", "event", "glossary", "legacy"), 3, 2, id="mixed"),
+        pytest.param(("event", "event", "event"), 3, 0, id="event-only"),
+    ],
+)
+def test_stats_memory_channel_distribution(make_core, channels, event_count, glossary_count):
+    core = make_core()
+    texts = [f"fixture memory {index}" for index in range(len(channels))]
+    for text, vector, channel in zip(texts, FakeEmbedder(8).embed(texts), channels, strict=True):
+        core.store.insert(text, vector, channel=channel)
+
+    assert core.stats() == {
+        "window_tokens": 0, "active_cursor_id": 0, "memory_count": len(channels),
+        "memories_event": event_count, "memories_glossary": glossary_count,
+    }
 
 
 def test_repl_handles_empty_ctrl_c_eof(make_core):

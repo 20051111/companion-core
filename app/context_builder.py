@@ -249,12 +249,21 @@ class ContextBuilder:
             window = [message for message in window if message.msg_id <= last_msg_id]
         hits = self._retriever.search(user_text, mark_accessed=mark_accessed)
 
-        if hits:
-            recalled = "<recalled_memories>\n" + "".join(
-                f"- {xml_escape(hit.memory.fact_text)}\n" for hit in hits
-            ) + "</recalled_memories>"
-        else:
-            recalled = "<recalled_memories></recalled_memories>"
+        recalled_lines = []
+        glossary_lines = []
+        for hit in hits:
+            fact = xml_escape(hit.memory.fact_text)
+            if hit.channel == "glossary":
+                glossary_lines.append(f"- {fact}\n")
+            else:
+                prefix = "[邻居] " if hit.channel == "neighbor" else ""
+                recalled_lines.append(f"- {prefix}{fact}\n")
+
+        recalled_body = "\n" + "".join(recalled_lines) if recalled_lines else ""
+        recalled = f"<recalled_memories>{recalled_body}</recalled_memories>"
+        glossary_block = (
+            "<glossary>\n" + "".join(glossary_lines) + "</glossary>\n" if glossary_lines else ""
+        )
         recent_sessions = format_session_summaries(
             load_session_summaries(self._memory_dir / "session_summaries.jsonl"), self._timezone_name
         )
@@ -262,7 +271,9 @@ class ContextBuilder:
 
         history, window_user_text = self._history(window)
         final_user_text = user_text if window_user_text is None else window_user_text
-        assembled_user_text = f"{recalled}\n{recent_sessions}{turn_context}\n{xml_escape(final_user_text)}"
+        assembled_user_text = (
+            f"{recalled}\n{glossary_block}{recent_sessions}{turn_context}\n{xml_escape(final_user_text)}"
+        )
         return BuiltContext(
             system_instruction=self._system_instruction,
             history=history,

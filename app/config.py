@@ -76,6 +76,8 @@ class RetrievalCfg:
     event_neighbor_max: int
     event_neighbor_min_cosine: float
     glossary_top_k: int
+    glossary_fts_enabled: bool
+    glossary_fts_min_cosine: float
     recency_half_life_days: int
     access_count_boost: float
     weight_sim: float
@@ -90,6 +92,7 @@ class PagerCfg:
     boundary_gap_cap_seconds: int
     dedup_threshold: float
     glossary_upsert_threshold: float
+    glossary_upsert_cross_term_threshold: float
     purify_max_retries: int
     categories: tuple[str, ...]
 
@@ -254,7 +257,7 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
             if not math.isfinite(number) or number < 0:
                 raise ConfigError(f"{path}: must be a finite number >= 0")
             return number
-        if path == "pager.glossary_upsert_threshold":
+        if path in {"pager.glossary_upsert_threshold", "pager.glossary_upsert_cross_term_threshold"}:
             if not 0.0 < value <= 1.0:
                 raise ConfigError(f"{path}: must be in (0, 1]")
         elif not 0.0 <= value <= 1.0:
@@ -319,6 +322,11 @@ def load_config(path: str | Path, *, repo_root: str | Path | None = None) -> Con
     if abs(retrieval.weight_sim + retrieval.weight_recency + retrieval.weight_importance - 1.0) > 1e-9:
         raise ConfigError(
             "retrieval.weight_sim, retrieval.weight_recency, retrieval.weight_importance: must sum to 1"
+        )
+    pager = cfg.pager
+    if pager.glossary_upsert_cross_term_threshold < pager.glossary_upsert_threshold:
+        raise ConfigError(
+            "pager.glossary_upsert_cross_term_threshold: must be at least pager.glossary_upsert_threshold"
         )
     if cfg.models.main_chat_protocol == "openai" and not cfg.endpoints.gemini:
         raise ConfigError("endpoints.gemini: required when models.main_chat_protocol is 'openai'")

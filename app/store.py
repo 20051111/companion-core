@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import re
 import sqlite3
 import time
 import uuid
@@ -11,6 +13,8 @@ from pathlib import Path
 from typing import Callable
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 
 class StoreError(Exception):
@@ -36,7 +40,6 @@ class Memory:
     term: str | None = None
 
 
-# A future FTS5 virtual table could index term, aliases, and fact_text for BM25 hybrid retrieval.
 _MEMORY_CHANNEL_COLUMNS = (
     "channel TEXT NOT NULL DEFAULT 'event'",
     "chunk_id TEXT",
@@ -63,6 +66,27 @@ CREATE TABLE IF NOT EXISTS memories (
     {_MEMORY_CHANNEL_SCHEMA}
 );
 """
+
+_FTS_CREATE = """
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts
+USING fts5(term, aliases, fact_text, id UNINDEXED, tokenize='trigram')
+"""
+_FTS_INSERT = """
+    INSERT INTO memories_fts(rowid, term, aliases, fact_text, id)
+    VALUES (new.rowid, coalesce(new.term, ''), coalesce(new.aliases, ''), new.fact_text, new.id);
+"""
+_FTS_DELETE = "DELETE FROM memories_fts WHERE rowid = old.rowid;"
+_FTS_TRIGGERS = {
+    "memories_fts_insert": f"AFTER INSERT ON memories BEGIN {_FTS_INSERT} END",
+    "memories_fts_delete": f"AFTER DELETE ON memories BEGIN {_FTS_DELETE} END",
+    "memories_fts_update": f"""
+        AFTER UPDATE ON memories
+        WHEN old.rowid IS NOT new.rowid OR old.id IS NOT new.id
+            OR old.term IS NOT new.term OR old.aliases IS NOT new.aliases
+            OR old.fact_text IS NOT new.fact_text
+        BEGIN {_FTS_DELETE} {_FTS_INSERT} END
+    """,
+}
 
 
 class Store:
@@ -99,9 +123,59 @@ class Store:
                 if definition.split(maxsplit=1)[0] not in existing_columns:
                     self._conn.execute(f"ALTER TABLE memories ADD COLUMN {definition}")
             self._conn.commit()
+            self._fts_available = self._init_fts(self._conn)
         except (OSError, sqlite3.Error) as exc:
             self.close()
             raise StoreError(f"cannot initialize store: {exc}") from exc
+
+    @staticmethod
+    def _init_fts(conn: sqlite3.Connection) -> bool:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(_FTS_CREATE)
+                # IF NOT EXISTS can succeed without opening an existing virtual table.
+                indexed_count = conn.execute("SELECT COUNT(*) FROM memories_fts").fetchone()[0]
+            except sqlite3.OperationalError as exc:
+                if str(exc) not in ("no such module: fts5", "no such tokenizer: trigram"):
+                    raise
+                # A database copied from a capable build may still have triggers
+                # that would make all memory writes fail on this SQLite build.
+                for name in _FTS_TRIGGERS:
+                    conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+                logger.warning("Memory FTS5 unavailable; using vector-only retrieval: %s", exc)
+                return False
+
+            triggers = {row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'memories'"
+            )}
+            for name, body in _FTS_TRIGGERS.items():
+                conn.execute(f"CREATE TRIGGER IF NOT EXISTS {name} {body}")
+            memory_count = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+            # Rebuild even at equal counts if the index lost its triggers while offline.
+            if indexed_count != memory_count or (indexed_count and not triggers.issuperset(_FTS_TRIGGERS)):
+                conn.execute("DELETE FROM memories_fts")
+                conn.execute(
+                    "INSERT INTO memories_fts(rowid, term, aliases, fact_text, id) "
+                    "SELECT rowid, coalesce(term, ''), coalesce(aliases, ''), fact_text, id FROM memories"
+                )
+        return True
+
+    @property
+    def fts_available(self) -> bool:
+        """Whether SQLite could initialize the trigram FTS5 index."""
+        return self._fts_available
+
+    def fts_match_ids(self, query: str) -> set[str]:
+        """Return memory IDs matching any literal trigram-capable query fragment."""
+        if not self.fts_available:
+            return set()
+        terms = re.sub(r"[\W_]+", " ", query).split()
+        match = " OR ".join(f'"{term}"' for term in terms if len(term) >= 3)
+        if not match:
+            return set()
+        rows = self._require_open().execute("SELECT id FROM memories_fts WHERE memories_fts MATCH ?", (match,))
+        return {row[0] for row in rows}
 
     @property
     def closed(self) -> bool:

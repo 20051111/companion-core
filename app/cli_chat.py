@@ -140,7 +140,8 @@ def format_stats(stats: dict[str, int]) -> str:
     return (
         f"window_tokens: {stats['window_tokens']}\n"
         f"active_cursor_id: {stats['active_cursor_id']}\n"
-        f"memory_count: {stats['memory_count']}"
+        f"memory_count: {stats['memory_count']}\n"
+        f"memories_event: {stats['memories_event']}; memories_glossary: {stats['memories_glossary']}"
     )
 
 
