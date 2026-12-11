@@ -155,3 +155,9 @@ async_worker:
   enabled: false
   git_commit_interval_seconds: 3600
   drain_interval_seconds: 600
+
+# ---------- mod 宿主（B5.1：默认关闭；关闭态不读声明、不 import 任何 mod 代码） ----------
+mod_host:
+  enabled: false                # 宿主总开关；false → 不加载任何 mod
+  config_dir: config/mods       # mod 声明目录（config/mods/<name>.yaml），相对路径按仓库根解析
+  data_dir: modsdata            # mod 数据根目录（modsdata/<name>/），相对路径按仓库根解析

@@ -158,6 +158,13 @@ class AsyncWorkerCfg:
 
 
 @dataclass(frozen=True, slots=True)
+class ModHostCfg:
+    enabled: bool = False
+    config_dir: str = "config/mods"
+    data_dir: str = "modsdata"
+
+
+@dataclass(frozen=True, slots=True)
 class Config:
     paths: PathsCfg
     api_keys: ApiKeysCfg
@@ -173,6 +180,7 @@ class Config:
     output: OutputCfg = field(default_factory=OutputCfg)
     fallback: FallbackCfg = field(default_factory=FallbackCfg)
     async_worker: AsyncWorkerCfg = field(default_factory=AsyncWorkerCfg)
+    mod_host: ModHostCfg = field(default_factory=ModHostCfg)
 
 
 def find_repo_root(start: Path | None = None) -> Path:
@@ -217,7 +225,11 @@ def _read_group(schema: type, raw: object, prefix: str, root: Path):
     for field in schema_fields:
         path = _field_path(prefix, field.name)
         if field.name not in raw:
-            if field.default is not MISSING:
+            if field.type is ModHostCfg:
+                values[field.name] = _read_group(ModHostCfg, {}, path, root)
+            elif schema is ModHostCfg:
+                values[field.name] = _read_leaf(field.type, field.default, path, root)
+            elif field.default is not MISSING:
                 values[field.name] = field.default
             elif field.default_factory is not MISSING:
                 values[field.name] = field.default_factory()
@@ -239,7 +251,7 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
         if path in {
             "models.embedding", "window.token_estimator", "window.tiktoken_encoding", "timezone",
             "models.fast_worker_a_effort", "purify_backend.command", "purify_backend.workdir",
-            "purify_backend.print_timeout",
+            "purify_backend.print_timeout", "mod_host.config_dir", "mod_host.data_dir",
         } and not value.strip():
             raise ConfigError(f"{path}: expected a non-empty string")
         if path == "purify_backend.kind" and value not in ("openai", "agy_cli"):
@@ -257,7 +269,10 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
             value = value.upper()
             if value not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
                 raise ConfigError(f"{path}: expected DEBUG, INFO, WARNING, ERROR, or CRITICAL")
-        if path.startswith("paths.") or path == "purify_backend.workdir" or (path == "logging.file" and value):
+        if (
+            path.startswith("paths.") or path.startswith("mod_host.")
+            or path == "purify_backend.workdir" or (path == "logging.file" and value)
+        ):
             try:
                 candidate = Path(value)
                 if not candidate.is_absolute():
