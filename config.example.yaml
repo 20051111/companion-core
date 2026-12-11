@@ -57,10 +57,23 @@ retrieval:
   anchor_threshold: 0.62        # 内存锚点意图路由触发阈值
   recall_anchor_sim_threshold: 0.45   # 回溯锚点命中后放宽的相似度门槛
   recall_anchor_top_k: 8        # 回溯锚点命中后的召回上限
+  # ---- B3.3 E 项门槛校准建议（2026-12-11 只读分布分析；模板默认值未改，实际生效值由用户在 config.yaml 决定）----
+  # 依据：快照 20261211-164127（15 条 event 记忆 / 335 条过噪音门 user 查询；Qwen/Qwen3-Embedding-0.6B）
+  #   * 常规查询 top1 cosine：p50=0.488 p75=0.549 p90=0.628；sim_threshold=0.58 时 82.7% 查询零命中
+  #   * 建议 sim_threshold: 0.52（0.58→0.52 零命中率 82.7%→63.9%，平均候选 0.23→0.57，仍在 top_k_recent=3 内；
+  #     再降到 0.50/0.48 会把「谢谢你的提醒」→拖延（0.495）这类噪声放进来；实证相关样本：跑步 0.546 /
+  #     出游计划 0.530 / 办公室位置 0.545 在 0.52 以上可召回）
+  #   * 建议 recall_anchor_sim_threshold: 0.40（锚点命中 5 条查询：0.45 时 1/5 零命中、平均候选 2.2；
+  #     0.40 时 0/5 零命中、平均候选 4.4；0.35 时平均 8.4 已溢出 recall_anchor_top_k=8）
+  #   * 建议 recall_anchor_top_k: 保持 8（0.40 门槛下中位候选 3、平均 4.4，8 足够；收紧会截断长尾）
+  #   * 附带观察：anchor_threshold=0.62 仅 1.5% 查询触发 recall 锚点（锚点分 p95=0.560），偏严，留待后续评估
+  #   * 该快照为 B3.1 之前 schema（无 channel/term 列），无 glossary 样本，glossary_fts_min_cosine 无法校准，保留默认 0.30
   event_neighbor_window_seconds: 1800  # event 邻域回捞时间窗（秒）
   event_neighbor_max: 2         # event 邻域回捞全局条数上限（0 = 关闭）
   event_neighbor_min_cosine: 0.35  # event 邻域回捞 cosine 下限（0 = 不设门槛）
   glossary_top_k: 2             # glossary 独立池召回条数（0 = 关闭 glossary 召回）
+  glossary_fts_enabled: true             # B3.3：glossary 池 FTS5 候选补充（SQLite 不支持 FTS5/trigram 时自动降级为纯向量）
+  glossary_fts_min_cosine: 0.30          # B3.3：FTS5 命中项的 cosine 下限（0 = 不设门槛）
   recency_half_life_days: 30    # 时间衰减基准（公式中的 30 days）
   access_count_boost: 0.2       # 公式中的 0.2
   weight_sim: 0.65              # 近期通道权重：余弦相似度
@@ -82,6 +95,7 @@ pager:
   boundary_gap_cap_seconds: 1800  # BoundaryScore 中 Δt 的饱和上限（30 分钟）
   dedup_threshold: 0.88         # 高于此值执行状态覆盖更新，否则插入新记录
   glossary_upsert_threshold: 0.88  # glossary Upsert 覆盖的 cosine 阈值（> 该值即覆盖）
+  glossary_upsert_cross_term_threshold: 0.95  # B3.3：异 term 覆盖的 cosine 门槛（> 该值才允许跨 term 覆盖；必须 ≥ glossary_upsert_threshold）
   purify_max_retries: 1         # 提纯 JSON 解析失败重试次数（D4）
   categories: [fact, principle, lesson]
 

@@ -26,7 +26,7 @@ from app.context_builder import (
 from app.embedder import FakeEmbedder, FastEmbedEmbedder
 from app.llm import FakeClient, GeminiClient, OpenAICompatClient
 from app.rawlog import RawLog
-from app.retrieval import Retriever
+from app.retrieval import Hit, Retriever
 from app.store import Store
 
 NOW = 1765082340
@@ -832,6 +832,73 @@ def test_format_session_summaries_exact_xml_and_invalid_time():
         format_session_summaries([row], "Not/AZone")
     with pytest.raises(ContextBuildError, match="invalid timestamp"):
         format_session_summaries([row | {"ts": 10**30}], "Asia/Shanghai")
+
+
+def _recall_hit(channel, memory_id, fact_text):
+    memory = SimpleNamespace(id=memory_id, fact_text=fact_text)
+    return Hit(memory=memory, score=1.0, cosine=1.0, channel=channel)
+
+
+def test_mixed_recall_blocks_keep_hit_order_and_static_head(builder_args):
+    text = "latest & <query>"
+    builder_args["raw_log"].append("user", text)
+    row = summary_row()
+    (builder_args["memory_dir"] / _SUMMARY_FILE).write_text(json.dumps(row) + "\n", encoding="utf-8")
+    hits = []
+    retriever = SimpleNamespace(search=lambda *_args, **_kwargs: hits)
+    builder = ContextBuilder(**(builder_args | {"retriever": retriever}))
+    baseline = builder.build(QUERY)
+    hits.extend([
+        _recall_hit("glossary", "g1", "first & <term>"),
+        _recall_hit("far", "e1", "far & <event>"),
+        _recall_hit("neighbor", "n1", "neighbor & <event>"),
+        _recall_hit("glossary", "g2", "second term"),
+        _recall_hit("decision", "e2", "decision event"),
+        _recall_hit("recent", "e3", "recent event"),
+    ])
+
+    ctx = builder.build(QUERY)
+
+    recall_prefix, tail = ctx.user_text.split("<recent_sessions>", 1)
+    assert recall_prefix.encode("utf-8") == (
+        "<recalled_memories>\n"
+        "- far &amp; &lt;event&gt;\n"
+        "- [邻居] neighbor &amp; &lt;event&gt;\n"
+        "- decision event\n"
+        "- recent event\n"
+        "</recalled_memories>\n"
+        "<glossary>\n"
+        "- first &amp; &lt;term&gt;\n"
+        "- second term\n"
+        "</glossary>\n"
+    ).encode("utf-8")
+    assert "<recent_sessions>" + tail == baseline.user_text.removeprefix(EMPTY_RECALL + "\n")
+    root = ET.fromstring(f"<root>{ctx.user_text}</root>")
+    assert [child.tag for child in root] == ["recalled_memories", "glossary", "recent_sessions", "turn_context"]
+    assert root.find("turn_context").tail == "\n" + text
+    assert ctx.recalled_ids == ("g1", "e1", "n1", "g2", "e2", "e3")
+    assert ctx.system_instruction.encode("utf-8") == baseline.system_instruction.encode("utf-8")
+
+
+@pytest.mark.parametrize("glossary_only", [False, True], ids=["no-hits", "only-glossary"])
+def test_empty_recalled_block_with_optional_glossary(builder_args, glossary_only):
+    hits = [_recall_hit("glossary", "g1", "only term")] if glossary_only else []
+    retriever = SimpleNamespace(search=lambda *_args, **_kwargs: hits)
+    builder = ContextBuilder(**(builder_args | {"retriever": retriever}))
+    row = summary_row()
+    (builder_args["memory_dir"] / _SUMMARY_FILE).write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    ctx = builder.build(QUERY)
+
+    expected_glossary = "<glossary>\n- only term\n</glossary>\n" if glossary_only else ""
+    recall_prefix = ctx.user_text.split("<recent_sessions>", 1)[0]
+    assert recall_prefix.encode("utf-8") == (EMPTY_RECALL + "\n" + expected_glossary).encode("utf-8")
+    root = ET.fromstring(f"<root>{ctx.user_text}</root>")
+    expected_tags = ["recalled_memories", "recent_sessions", "turn_context"]
+    if glossary_only:
+        expected_tags.insert(1, "glossary")
+    assert [child.tag for child in root] == expected_tags
+    assert ctx.recalled_ids == (("g1",) if glossary_only else ())
 
 
 def test_format_gap_round_half_up_boundaries():

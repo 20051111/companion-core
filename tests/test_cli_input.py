@@ -267,7 +267,10 @@ def test_default_path_slash_output_is_single_block_without_prefix(make_core, def
     lines = iter(["/stats", "/exit"])
     default_terminal.run(make_core(), (), input_fn=lambda _: next(lines))
 
-    assert default_terminal.stream.blocks == [CLEAR + "window_tokens: 0\nactive_cursor_id: 0\nmemory_count: 0\n"]
+    assert default_terminal.stream.blocks == [
+        CLEAR + "window_tokens: 0\nactive_cursor_id: 0\nmemory_count: 0\n"
+        "memories_event: 0; memories_glossary: 0\n"
+    ]
     assert default_terminal.output == []
 
 
@@ -536,7 +539,10 @@ def test_slash_command_barrier_precedes_stats_output(make_core, terminal, monkey
     monkeypatch.setattr(cli_chat.TurnCoordinator, "barrier", observed_barrier)
     terminal.run(make_core(), "/stats\r/exit\r", write_fn=write)
     assert events == ["barrier", "stats"]
-    assert CLEAR + "window_tokens: 0\nactive_cursor_id: 0\nmemory_count: 0\n" + PROMPT in terminal.writes
+    assert (
+        CLEAR + "window_tokens: 0\nactive_cursor_id: 0\nmemory_count: 0\n"
+        "memories_event: 0; memories_glossary: 0\n" + PROMPT
+    ) in terminal.writes
 
 
 @pytest.mark.parametrize("original_mode", [0x1F7, None])

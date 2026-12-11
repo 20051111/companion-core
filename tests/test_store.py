@@ -1,5 +1,6 @@
 """Stage 1 acceptance tests for the SQLite store."""
 
+import logging
 import sqlite3
 from contextlib import closing
 from itertools import count
@@ -294,3 +295,145 @@ def test_context_manager_closes(db_path, categories):
 def test_no_print_no_third_party_logging(repo_root):
     source = (repo_root / "app" / "store.py").read_text(encoding="utf-8")
     assert all(token not in source for token in ("print(", "loguru", "structlog", "logbook"))
+
+
+def test_fts_schema_and_trigram_tokenizer(store, vector):
+    assert store.fts_available is True
+    with pytest.raises(AttributeError):
+        store.fts_available = False
+    conn = store._conn
+    (schema,) = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'"
+    ).fetchone()
+    assert schema.startswith("CREATE VIRTUAL TABLE")
+    assert "USING fts5(term, aliases, fact_text, id UNINDEXED, tokenize='trigram')" in schema
+    assert [row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'memories' ORDER BY name"
+    )] == ["memories_fts_delete", "memories_fts_insert", "memories_fts_update"]
+
+    identifier = store.insert("设备定义", vector, term="星际飞船")
+    assert store.fts_match_ids("际飞船") == {identifier}
+    assert not conn.execute(
+        "SELECT id FROM memories_fts WHERE memories_fts MATCH ?", ('"飞船"',)
+    ).fetchall()
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        for query in ('飞船 * (^"火星")', "", "  "):
+            assert store.fts_match_ids(query) == set()
+    finally:
+        conn.set_trace_callback(None)
+    assert statements == []
+
+
+def _assert_fts_synced(store):
+    conn = store._conn
+    assert [tuple(row) for row in conn.execute(
+        "SELECT rowid, term, aliases, fact_text, id FROM memories_fts ORDER BY rowid"
+    )] == [tuple(row) for row in conn.execute(
+        "SELECT rowid, coalesce(term, ''), coalesce(aliases, ''), fact_text, id FROM memories ORDER BY rowid"
+    )]
+
+
+def test_fts_tracks_all_memory_write_paths(store, vector):
+    identifier = store.insert("遥测记录", vector, term="星际飞船", aliases='["巡航者"]', channel="glossary")
+    _assert_fts_synced(store)
+    for query in ("际飞船", "巡航者", "遥测记录"):
+        assert store.fts_match_ids(query) == {identifier}
+
+    store.update_fact(identifier, "轨道参数")
+    _assert_fts_synced(store)
+    assert store.fts_match_ids("遥测记录") == set()
+    assert store.fts_match_ids("轨道参数") == {identifier}
+
+    with store._conn:
+        store._conn.execute(
+            "UPDATE memories SET term = ?, aliases = ?, fact_text = ? WHERE id = ?",
+            ("深空探测器", '["开拓者"]', "新任务简报", identifier),
+        )
+    _assert_fts_synced(store)
+    for query in ("深空探测器", "开拓者", "任务简报"):
+        assert store.fts_match_ids(query) == {identifier}
+    assert store.fts_match_ids("际飞船 巡航者 轨道参数") == set()
+
+    store.delete(identifier)
+    _assert_fts_synced(store)
+    assert store.fts_match_ids("深空探测器 开拓者 任务简报") == set()
+
+
+def test_fts_backfills_preexisting_memories(db_path, categories, vector):
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.executescript(_SCHEMA)
+        conn.execute(
+            "INSERT INTO memories (id, fact_text, embedding, created_at, last_accessed) VALUES (?, ?, ?, ?, ?)",
+            ("legacy", "往期归档", vector.tobytes(), 1, 1),
+        )
+        conn.commit()
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'memories_fts'").fetchone() is None
+
+    with Store(db_path, categories=categories) as reopened:
+        assert reopened.fts_available
+        _assert_fts_synced(reopened)
+        assert reopened.fts_match_ids("往期归档") == {"legacy"}
+
+
+def test_fts_rebuilds_when_counts_differ(db_path, categories, vector):
+    with Store(db_path, categories=categories) as store:
+        first = store.insert("星际飞船", vector)
+        second = store.insert("深空探测器", vector)
+        with store._conn:
+            store._conn.execute("DELETE FROM memories_fts WHERE id = ?", (first,))
+            store._conn.execute("UPDATE memories_fts SET fact_text = '错误文本' WHERE id = ?", (second,))
+
+    with Store(db_path, categories=categories) as reopened:
+        _assert_fts_synced(reopened)
+        assert reopened.fts_match_ids("星际飞船 深空探测器") == {first, second}
+        assert reopened.fts_match_ids("错误文本") == set()
+
+
+@pytest.mark.parametrize("error", ["no such module: fts5", "no such tokenizer: trigram"])
+@pytest.mark.parametrize("preindexed", [False, True], ids=["new-db", "existing-index"])
+def test_fts_downgrades_when_sqlite_lacks_support(
+    db_path, categories, vector, monkeypatch, caplog, error, preindexed,
+):
+    if preindexed:
+        with Store(db_path, categories=categories) as store:
+            store.insert("旧任务简报", vector, memory_id="existing")
+
+    class LimitedConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            probing = (
+                sql == "SELECT COUNT(*) FROM memories_fts" if preindexed
+                else sql.lstrip().startswith("CREATE VIRTUAL TABLE")
+            )
+            if probing:
+                raise sqlite3.OperationalError(error)
+            return super().execute(sql, parameters)
+
+    connect = sqlite3.connect
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", lambda *a, **kw: connect(*a, **kw, factory=LimitedConnection))
+        with caplog.at_level("WARNING", logger="app.store"), Store(db_path, categories=categories) as store:
+            assert store.fts_available is False
+            assert store.fts_match_ids("任务简报") == set()
+            conn = store._conn
+            assert conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall() == []
+            assert (conn.execute(
+                "SELECT name FROM sqlite_master WHERE name = 'memories_fts'"
+            ).fetchone() is not None) == preindexed
+            temporary = store.insert("普通记忆", vector)
+            store.update_fact(temporary, "临时记忆")
+            assert store.get(temporary).fact_text == "临时记忆"
+            store.delete(temporary)
+            assert store.count() == int(preindexed)
+            if preindexed:
+                store.update_fact("existing", "新事件通报")
+
+    assert caplog.record_tuples == [
+        ("app.store", logging.WARNING, f"Memory FTS5 unavailable; using vector-only retrieval: {error}")
+    ]
+    if preindexed:
+        with Store(db_path, categories=categories) as reopened:
+            _assert_fts_synced(reopened)
+            assert reopened.fts_match_ids("旧任务简报") == set()
+            assert reopened.fts_match_ids("新事件通报") == {"existing"}

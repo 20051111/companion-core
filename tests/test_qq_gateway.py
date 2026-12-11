@@ -260,7 +260,10 @@ def test_admin_commands_barrier_precedes_send(make_core, attach, monkeypatch):
     monkeypatch.setattr(core, "evict", fake_evict)
     _wait_for(lambda: _receive(gateway, _event(text="/stats")))
     assert order == ["barrier", "send"]
-    assert all(field in _replies(ws)[0] for field in ("window_tokens:", "active_cursor_id:", "memory_count:"))
+    assert _replies(ws)[0] == (
+        "window_tokens: 0\nactive_cursor_id: 0\nmemory_count: 0\n"
+        "memories_event: 0; memories_glossary: 0"
+    )
     _wait_for(lambda: _receive(gateway, _event(text="/evict")))
     assert evict_calls == [True]
     for command in ("/reset", "/stop", "/foo"):

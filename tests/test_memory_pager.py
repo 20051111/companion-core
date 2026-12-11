@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import urllib.error
 import urllib.request
@@ -830,8 +831,8 @@ def test_invalid_glossary_defers_after_backend_attempts(tmp_path, example_yaml_p
 
 
 @pytest.mark.parametrize("aliases, expected_aliases, expected_text, omit_fact", [
-    ([], [], "词条： 晨间盘点 ｜别名：（无）｜定义：早晨回顾待办事项的流程", False),
-    (["盘点", "晨检", "盘点"], ["盘点", "晨检"], "词条： 晨间盘点 ｜别名：盘点、晨检｜定义：早晨回顾待办事项的流程", True),
+    ([], [], "词条：晨间盘点｜别名：（无）｜定义：早晨回顾待办事项的流程", False),
+    (["盘点", "晨检", "盘点"], ["盘点", "晨检"], "词条：晨间盘点｜别名：盘点、晨检｜定义：早晨回顾待办事项的流程", True),
 ], ids=["no-aliases", "multiple-aliases"])
 def test_glossary_insert_and_archive(tmp_path, example_yaml_path, aliases, expected_aliases, expected_text, omit_fact):
     glossary = _glossary_fact(term=" 晨间盘点 ", aliases=aliases, definition="早晨回顾待办事项的流程  ", ts="2024-02-29")
@@ -849,7 +850,7 @@ def test_glossary_insert_and_archive(tmp_path, example_yaml_path, aliases, expec
         (identifier,) = result.inserted_ids
         assert store.count() == 1
         memory = store.get(identifier)
-        assert (memory.channel, memory.term, memory.chunk_id, memory.ts) == ("glossary", " 晨间盘点 ", None, None)
+        assert (memory.channel, memory.term, memory.chunk_id, memory.ts) == ("glossary", "晨间盘点", None, None)
         assert memory.aliases == json.dumps(expected_aliases, ensure_ascii=False)
         assert memory.fact_text == expected_text
         np.testing.assert_array_equal(memory.embedding, vector)
@@ -867,11 +868,30 @@ def test_glossary_insert_and_archive(tmp_path, example_yaml_path, aliases, expec
         }]
 
 
+def test_glossary_strips_mixed_unicode_term_for_storage_and_embedding(tmp_path, example_yaml_path):
+    term = "\u3000\tAI 词条 \u3000"
+    text = "词条：AI 词条｜别名：（无）｜定义：示例"
+    vector = np.eye(8, dtype=np.float32)[0]
+    _, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[json.dumps([_glossary_fact(term=term, definition="示例")])],
+        vectors={text: vector},
+    )
+    with store:
+        _append_turns(raw, now, 2)
+        result = pager.evict(force=True)
+        (identifier,) = result.inserted_ids
+        memory = store.get(identifier)
+        assert memory.term == "AI 词条"
+        assert memory.fact_text == text
+        np.testing.assert_array_equal(memory.embedding, vector)
+        assert _read_archive(result.backup_path)["facts"][0]["term"] == term
+
+
 def test_glossary_upsert_normalized_term_across_evictions(tmp_path, example_yaml_path):
     first = _glossary_fact(term="Straße", aliases=["旧称"], definition="旧定义")
     second = _glossary_fact(term="  STRASSE ", aliases=["新称", "新称"], definition="新定义", category="lesson", importance=5)
     first_text = "词条：Straße｜别名：旧称｜定义：旧定义"
-    second_text = "词条：  STRASSE ｜别名：新称｜定义：新定义"
+    second_text = "词条：STRASSE｜别名：新称｜定义：新定义"
     old_vector, new_vector = np.eye(8, dtype=np.float32)[:2]
     _, now, raw, store, _, _, pager = _pager(
         tmp_path, example_yaml_path, responses=[json.dumps([item]) for item in (first, second)],
@@ -891,7 +911,7 @@ def test_glossary_upsert_normalized_term_across_evictions(tmp_path, example_yaml
         after = store.get(identifier)
         assert after.created_at == before.created_at
         assert after.last_accessed == now[0] > before.last_accessed
-        assert (after.channel, after.term, after.chunk_id, after.ts) == ("glossary", "  STRASSE ", None, None)
+        assert (after.channel, after.term, after.chunk_id, after.ts) == ("glossary", "STRASSE", None, None)
         assert (after.category, after.importance) == ("lesson", 5)
         assert after.fact_text == second_text and after.aliases == '["新称"]'
         np.testing.assert_array_equal(after.embedding, new_vector)
@@ -911,7 +931,9 @@ def test_glossary_upsert_uses_strict_configured_cosine_threshold(
     basis = np.eye(8, dtype=np.float32)
     _, now, raw, store, _, _, pager = _pager(
         tmp_path, example_yaml_path, responses=[json.dumps([_glossary_fact()])],
-        vectors={text: basis[vector_index]}, pager_overrides={"glossary_upsert_threshold": threshold},
+        vectors={text: basis[vector_index]}, pager_overrides={
+            "glossary_upsert_threshold": threshold, "glossary_upsert_cross_term_threshold": threshold,
+        },
     )
     with store:
         existing = store.insert("旧词条", basis[0], channel="glossary", term="其他词", created_at=123)
@@ -929,6 +951,47 @@ def test_glossary_upsert_uses_strict_configured_cosine_threshold(
             assert store.count() == 2
             assert store.get(existing).fact_text == "旧词条"
             assert store.get(identifier).fact_text == text
+
+
+@pytest.mark.parametrize("stored_term, similarity, pager_overrides, should_update", [
+    (" A I 晨间盘点 ", 0.0, None, True),
+    ("其他词", 0.90, None, False),
+    ("其他词", 0.95, None, False),
+    ("其他词", 0.96, None, True),
+    ("其他词", 0.90, {"glossary_upsert_threshold": 0.88, "glossary_upsert_cross_term_threshold": 0.88}, True),
+], ids=["same-term-ignores-cosine", "between-thresholds", "equal-to-cross-term", "above-cross-term", "legacy-threshold"])
+def test_glossary_upsert_cross_term_threshold(
+    tmp_path, example_yaml_path, monkeypatch, stored_term, similarity, pager_overrides, should_update,
+):
+    # Inject the exact cosine, especially at the strict 0.95 boundary (float32 embeddings round).
+    monkeypatch.setattr(memory_pager, "cosine", lambda a, b: similarity)
+    vector = np.eye(8, dtype=np.float32)[0]
+    _, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[json.dumps([_glossary_fact(term="a i 晨间盘点")])],
+        pager_overrides=pager_overrides,
+    )
+    with store:
+        existing = store.insert(
+            "旧词条", vector, channel="glossary", term=stored_term, created_at=123, chunk_id="old-chunk", ts=456,
+        )
+        before = store.get(existing)
+        assert (before.chunk_id, before.ts) == ("old-chunk", 456)
+        _append_turns(raw, now, 2)
+        result = pager.evict(force=True)
+        text = "词条：a i 晨间盘点｜别名：（无）｜定义：早晨回顾待办事项的流程"
+        if should_update:
+            assert result.updated_ids == (existing,) and result.inserted_ids == ()
+            assert store.count() == 1
+            memory = store.get(existing)
+            assert (memory.channel, memory.term, memory.fact_text) == ("glossary", "a i 晨间盘点", text)
+            assert (memory.created_at, memory.chunk_id, memory.ts) == (123, None, None)
+        else:
+            assert result.updated_ids == ()
+            (identifier,) = result.inserted_ids
+            assert store.count() == 2
+            assert store.get(existing).fact_text == "旧词条"
+            memory = store.get(identifier)
+            assert (memory.channel, memory.term, memory.fact_text) == ("glossary", "a i 晨间盘点", text)
 
 
 def test_glossary_upsert_uses_first_match_by_creation_time_then_id(tmp_path, example_yaml_path):
@@ -996,6 +1059,51 @@ def test_glossary_upsert_sees_new_rows_in_same_batch(tmp_path, example_yaml_path
             {**facts[0], "stamped": first_text, "inserted_id": identifier, "dedup": "insert", "chunk_id": None},
             {**facts[1], "stamped": last_text, "inserted_id": identifier, "dedup": "update", "chunk_id": None},
         ]
+
+
+@pytest.mark.parametrize("drain", [False, True], ids=["evict", "drain"])
+@pytest.mark.parametrize("success", [True, False], ids=["success", "defer"])
+def test_purification_logs_one_summary_per_chunk(tmp_path, example_yaml_path, caplog, drain, success):
+    events = json.loads(_valid_facts(count=2))
+    for event in events:
+        event["ts"] = "2024-02-29"
+    response = json.dumps([*events, _glossary_fact()])
+    attempts = ["not JSON", response] if success else ["not JSON"] * 3
+    responses = ["not JSON"] * 3 + attempts if drain else attempts
+    _, now, raw, store, _, client, pager = _pager(tmp_path, example_yaml_path, responses=responses)
+    with store:
+        _append_turns(raw, now, 2)
+        if drain:
+            result = pager.evict(force=True)
+            assert result.deferred is True and pager.pending_count() == 1
+            caplog.clear()
+        before_calls = client.calls
+        with caplog.at_level(logging.INFO, logger=memory_pager.__name__):
+            if drain:
+                assert pager.drain_pending() == ((1, 0) if success else (0, 1))
+            else:
+                result = pager.evict(force=True)
+                assert result.deferred is (not success)
+        assert client.calls - before_calls == len(attempts)
+        archive = _read_archive(result.backup_path)
+        assert len(archive["messages"]) == result.evicted_count == 2
+        records = [record for record in caplog.records if record.name == memory_pager.__name__]
+        (summary,) = [record for record in records if record.getMessage().startswith("memory purification summary:")]
+        assert summary.levelno == (logging.INFO if success else logging.WARNING)
+        counts = "facts=3 event=2 glossary=1" if success else "facts=0 event=0 glossary=0"
+        assert summary.getMessage() == (
+            f"memory purification summary: {counts} attempts={len(attempts)} "
+            f"deferred={not success} chunk_messages=2"
+        )
+        attempt_failures = [record for record in records if record.getMessage().startswith(
+            "memory purification attempt failed:"
+        )]
+        assert [record.levelno for record in attempt_failures] == [logging.WARNING] * (1 if success else 3)
+        if success and not drain:
+            assert list(archive) == [
+                "archived_at", "cut_msg_id", "evicted_count", "model", "purify_instruction_sha", "messages",
+                "purify_raw", "facts", "purify_error",
+            ]
 
 
 @pytest.mark.parametrize("ts_fields, expected_local", [

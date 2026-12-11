@@ -344,7 +344,8 @@ class MemoryPager:
                     normalized.append(entry)
                 self._last_purify_raw = response
                 self._last_purify_error = None
-                return _PurifyOutcome(True, normalized, response, attempt)
+                outcome = _PurifyOutcome(True, normalized, response, attempt)
+                break
             except Exception as exc:
                 if isinstance(exc, (json.JSONDecodeError, TypeError, ValueError, KeyError)):
                     logger.warning("memory purification attempt failed: %s", exc)
@@ -356,10 +357,21 @@ class MemoryPager:
                 kind = exc.kind if isinstance(exc, LLMError) else ""
                 if kind in NON_RETRYABLE_KINDS or attempt == backend.max_attempts:
                     error = f"{type(exc).__name__}: {kind}" if kind else type(exc).__name__
-                    return _PurifyOutcome(False, [], response, attempt, error, detail[:500], kind)
+                    outcome = _PurifyOutcome(False, [], response, attempt, error, detail[:500], kind)
+                    break
                 backoff = backend.backoff_seconds
                 self._sleep(backoff[min(attempt - 1, len(backoff) - 1)])
-        raise PagerError("purification max_attempts must be positive")
+        else:
+            raise PagerError("purification max_attempts must be positive")
+
+        event_count = sum(fact["channel"] == "event" for fact in outcome.facts)
+        log_summary = logger.info if outcome.ok else logger.warning
+        log_summary(
+            "memory purification summary: facts=%d event=%d glossary=%d attempts=%d deferred=%s chunk_messages=%d",
+            len(outcome.facts), event_count, len(outcome.facts) - event_count,
+            outcome.attempts, not outcome.ok, len(chunk),
+        )
+        return outcome
 
     def _stamp_date(self, fact: str, ts: int) -> str:
         local_date = datetime.fromtimestamp(ts, _zone(self._config.timezone)).strftime("%Y-%m-%d")
@@ -681,7 +693,7 @@ class MemoryPager:
     def _upsert_glossary(
         self, conn: sqlite3.Connection, fact: dict[str, Any], fact_ts: int,
     ) -> tuple[str, str, str]:
-        term = fact["term"]
+        term = fact["term"].strip()
         aliases_text = "、".join(fact["aliases"]) or "（无）"
         text = f"词条：{term}｜别名：{aliases_text}｜定义：{fact['definition']}".strip()
         vector = np.asarray(self._embedder.embed([text])[0], dtype=np.float32)
@@ -689,8 +701,9 @@ class MemoryPager:
             raise PagerError("embedding must be a non-empty one-dimensional array")
         aliases_json = json.dumps(fact["aliases"], ensure_ascii=False)
         values = (text, vector.tobytes(), aliases_json, term, fact["category"], fact["importance"])
-        term_key = term.strip().casefold()
-        threshold = self._config.pager.glossary_upsert_threshold
+        term_key = term.casefold()
+        pager = self._config.pager
+        threshold = max(pager.glossary_upsert_threshold, pager.glossary_upsert_cross_term_threshold)
         # Read the current rows for each glossary item so later items can cover earlier ones.
         existing = conn.execute(
             "SELECT id, term, embedding FROM memories WHERE channel = 'glossary' ORDER BY created_at ASC, id ASC"
