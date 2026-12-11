@@ -30,12 +30,12 @@
 
 | 项 | 定型口径 |
 | :--- | :--- |
-| **语音解码** | **待拍板**（2026-12-12 实测更新）：原件是 **AMR**（魔数 `#!AMR\n`，AMR-NB 8 kHz），**不是 SILK** → ① **PyAV `av`**（BSD-3-Clause 绑定 + 内含 LGPL ffmpeg，有 `cp312-abi3-win_amd64` wheel，零编译；体积大）vs ② **opencore-amr vendored**（Apache-2.0，需编译）；~~ffmpeg `amrnbdec.c` 内封~~ 因 **LGPL-2.1+ 不可用**。**L1 倾向 PyAV** |
+| **语音解码（已定型）** | **PyAV `av`（PyPI）** —— 许可证 **BSD-3-Clause**（绑定）＋ 内含 FFmpeg 库（LGPL-2.1+）；**仅 `pip install` 使用、不构成再分发**；有 `cp312-abi3-win_amd64` wheel，**零编译**；代价：体积大（只为一个 AMR 解码器拖进整个 ffmpeg）、**解不了 SILK** |
 | **原件获取（已确认）** | **`record` 段的 `url` 直接 HTTP GET**（公网 HTTPS）；`get_record` 在服务器**不可用**（缺 `@luckylillia-dev/plugin-ffmpeg`，`retcode 1200`）且**即使可用也不返回原件**（`out_format` 默认 `mp3`）→ **彻底排除**（与「不使用依赖 LLBot 的能力」裁决一致） |
 | **三条硬纪律** | ① `url` 带 **`rkey` 签名凭据且时效** → **绝不写进 `raw_logs.jsonl` 的 `media_refs`**，只存落盘后的本地路径；② 下载后**立即落盘** `memory/media/<date>/<sha>.<ext>`，后续只读本地文件；③ **按魔数判定格式**（`#!AMR` / `#!AMR-WB` / `#!SILK_V3` / `SILK` / `RIFF..WAVE` / `ID3`·`0xFFEx` / `OggS`），**未知格式一律降级** |
 | **已知坑** | 段内 `file_size` **不可信**（实测 3981 vs 实际 1714 字节）→ **大小以 HTTP 响应为准**；LLBot 源码有 **SILK 检测分支**（含 QQ 特有 `0x02` 前缀）→ **不得假设格式固定** |
-| **SILK 去留** | 实测无 SILK → **建议撤销 `rsilk` 依赖与其「新增依赖」豁免**（YAGNI）；遇到 SILK 先降级为占位文本 + 短描述，待真遇到再评估（`rsilk` MIT + 底层 Skype BSD-3，有 cp312 wheel） |
-| **依赖豁免** | 选 PyAV 则**新增依赖豁免改挂 `av`**（`requirements.txt` 随 v0.3 C2b 同沙箱同步；本轮不改，不给当前 1232 tests 基线引入未使用依赖） |
+| **SILK（已撤销）** | **已裁决撤销 `rsilk`**（实测无 SILK，YAGNI）：依赖与其「新增依赖」豁免一并撤销；遇到 SILK（魔数命中）**先降级为占位文本 + 短描述**，待真遇到再评估（备选记录：`rsilk` MIT + 底层 Skype BSD-3，有 cp312 wheel） |
+| **依赖豁免** | **新增依赖豁免改挂 `av`**（PyAV）；**`requirements.txt` 随 v0.3 C2b 同沙箱同步**（本轮不改，不给当前 1232 tests 基线引入未使用依赖）；本机 `.venv` / 服务器需 `uv pip install -r requirements.txt` 一次 |
 | **我们自己写** | `app/audio_voice.py`：下载 → 魔数判定 → 解码 → PCM → **纯 Python WAV 头**；单测用**固定 AMR 样本** → 断言 PCM 长度 / 采样率 + WAV 头（零网络，满足 `<verify_cmd>` 离线秒跑）；失败一律降级（主链路不炸） |
 | **音频计费与闸门** | Gemini 音频约 **32 token/秒** → 单条语音**时长闸门**（建议 ≤ 60 秒，超出只出短描述不直读）+ 体积上限；媒体 token 一律计入 35k 窗口账 |
 
