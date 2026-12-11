@@ -6,6 +6,7 @@
 - **协议无关核心：** 所有交互收敛至单一入口 `handle_turn(text: str, media: list | None = None) -> list[str]`，终端 CLI、QQ 网关等仅作为薄适配器。**前端接入约定（v0.1.5 起）**：任何长期在线的前端（CLI / QQ 网关）一律经 `app/session.py::TurnCoordinator` 投递（`submit` → 防抖/合批/抢占 → `on_reply` / `on_error` 回调），**不得直接循环调用 `handle_turn`**（会绕开 S5.18 的合批与抢占机制）；`handle_turn` 保留为同步单轮契约（测试与一次性脚本用）。
 - **合规接入：** 默认使用 Google AI Studio 官方 API Key + 原生 `google-genai` SDK（前期 Free Tier 调试，正式期使用 Google AI Pro 附带每月 $10 Google Cloud Billing 抵扣金升入 Paid Tier 1）。严禁使用 CLI 子进程封装或第三方 OAuth 反代。
 - **主对话协议可切（D15）：** `models.main_chat_protocol` 决定主对话走 `google`（原生 SDK，默认）还是 `openai`（任意 OpenAI 兼容 `/chat/completions` 端点：DeepSeek / OpenRouter / Ollama / vLLM / Google 自家的 OpenAI 兼容层等）。切 `openai` 时 `endpoints.gemini` 必填。此开关用于接其他 API 做对比测试；全模态直读（v0.3）仅在 `google` 协议下可用。
+- **多模态口径（v0.3，2026-12-12 用户拍板）：** 内核**自带多模态输入识别**（**图片 / 表情包 / 语音**直读，走并列方法 `chat_rich()`，`ChatClient.chat()` 签名一字不改 D14）；**视频 / 链接 / 长文档由 mod 代读**（提炼总结文本 → 挂钩 2 `<attached_file>` 注入，**主模型只用总结文本**）；**内核只输出文字**（emoji 与一切媒体输出归 mod，宿主**无默认生成后端**）。**单代码库 + capability 协商**同时支持多模态与非多模态模型，非多模态下行为与 v0.2 **逐字节一致**（见 `PLAN.md` §11）。
 - **缓存优先：** 静态人设与档案锁死在上下文头部吃满 Prompt Cache；日常闲聊主循环默认不挂载任何工具 Schema。
 
 ---
@@ -42,11 +43,11 @@ companion-core/
 ├── memory/                     # 【v0.2 独立 Git 仓库】程序自动修改前强制 git commit，随时可回滚
 │   ├── SOUL.md                 # 四段式 XML 人设（去虚构身份、4 条正向规则、8 组回归 <examples>）
 │   ├── USER.md                 # <user_profile> 极简常驻画像（含真实坐标浙江，已移除静态词典）
-│   ├── session_summaries.jsonl # [v0.2/S7a] 短期跨会话衔接：连续 6h 无新消息时由后台线程写一条短摘要，滚动保留最近 3 条（v0.3/S7b 起日结也写）
+│   ├── session_summaries.jsonl # [v0.2/S7a] 短期跨会话衔接：连续 6h 无新消息时由后台线程写一条短摘要，滚动保留最近 3 条（**日结已下沉 mod `sleep-consolidation`**）
 │   ├── media/                  # [v0.1.5+ / v0.3+] 统一媒体与文件库（原件落盘按日期/哈希归档，raw_logs 仅存路径，禁存 Base64 与全文）
 │   └── raw_logs.jsonl          # 全量原始对话流水账（只增不改，带自增 msg_id、时间戳与 media_refs）
 ├── data/
-│   └── episodic.db             # SQLite 单文件数据库（system_state、memories 向量表；v0.2 扩双通道/情绪；v0.3 扩睡眠队列）
+│   └── episodic.db             # SQLite 单文件数据库（system_state、memories 向量表；v0.2 扩双通道/情绪；**睡眠队列已下沉 mod**，宿主只存 `pending_inbox` 水位键）
 └── app/
     ├── config.py               # [v0.1] 配置加载与冻结 dataclass 强校验
     ├── llm.py                  # [v0.1] ChatClient 协议 + Gemini/OpenAI 兼容/Fake 实现（显式关 Thinking）
@@ -54,11 +55,11 @@ companion-core/
     ├── store.py                # [v0.1] SQLite Schema、memories CRUD、游标读写与全表余弦检索
     ├── rawlog.py               # [v0.1] raw_logs.jsonl 只增追加与活跃窗口读取
     ├── retrieval.py            # [v0.1] 三层漏斗记忆检索（v0.2/S8 适配双通道与 glossary 豁免衰减）
-    ├── context_builder.py      # [v0.1] XML 语义边界与 Prompt Cache 锁死拼装器（v0.2/S7a 加 <recent_sessions>；v0.3/S7b 加 <mood_momentum>）
+    ├── context_builder.py      # [v0.1] XML 语义边界与 Prompt Cache 锁死拼装器（v0.2/S7a 加 <recent_sessions>；**`<mood_momentum>` 由 mod `mood-state` 经挂钩 2 注入**；v0.3 加媒体占位符与 `<attached_file>`）
     ├── memory_pager.py         # [v0.1] 35k/15k 换页与提纯入库（v0.2/S7-S8 演进为睡眠日结 + 双通道原子化）
     ├── prompts.py              # [v0.2/B1] 提纯指令常量 `PURIFY_INSTRUCTION` 唯一归属（原在 cli_chat.py；v5 sha256 前 12 位 `13649610bc7a` 字节级不变；v0.2/B3 升 v6 双通道原子化）
     ├── core.py                 # [v0.1] 协议无关核心入口：handle_turn(text, media) -> list[str] + 拆条清洗（S5.21）
-    ├── session.py              # [v0.1/S5.18] TurnCoordinator 动态防抖/抢占协调层（v0.3/S9 挂睡眠状态机与 pending_inbox）
+    ├── session.py              # [v0.1/S5.18] TurnCoordinator 动态防抖/抢占协调层（**S9 睡眠状态机已下沉 mod `human-state`**；拦截由 B5.2 挂钩 8 推理闸门 + `pending_inbox` 水位承担；v0.3 承载媒体出站）
     ├── cli_chat.py             # [v0.1] 终端交互外壳 + 本地调试斜杠命令
     ├── qq_bot.py               # [v0.1.5] QQ 网关入口：load_config → build_core → QQGateway.run()（复用 cli_chat 装配）
     ├── commands.py             # [v0.1.6/S5.28] 指令注册表 CommandSpec / CommandRegistry（前端无关；CLI 与 QQ 共用；QQ 侧从此冻结，新指令只注册不改网关）
@@ -66,11 +67,14 @@ companion-core/
     ├── async_worker.py         # [v0.2] 异步代谢、红线拦截与 Git 自动提交
     ├── mod_host.py             # [v0.2/B5.1] mod 宿主骨架（**主链路零接线**）：声明加载 + 挂钩 3 只读数据口 / 4 自有存储 / 7 统一失败隔离 + 第 9 挂钩 `BackendRegistry`；总开关 `mod_host.enabled` 默认 false（不读声明、不 import 任何 mod 代码）
     ├── session_digest.py       # [v0.2/S7] 日结会话摘要与情绪残余（Mood Momentum）结算
-    ├── heartbeat.py            # [v0.4/S10] 独立主动唤醒守护进程（APScheduler / Cron）
-    ├── signals/                # [v0.4/S10] 真实世界信号适配器（本地天气/跑步/PC 活跃暗线 + RSS/独立音乐源）
+    ├── capabilities.py         # [v0.3/C0] 能力协商（capability 常量集 + `ChatClient.capabilities` 只读属性 + `core.capabilities()`；默认全关）
+    ├── media.py                # [v0.3/C1] 统一媒体库（落盘去重 sha256 / MIME 嗅探 / 大小类型闸门 / `memory/media/index.jsonl`）
+    ├── vendor/silk/            # [v0.3/C2b，**待定**] 内封 SILK v3 解码（QQ 语音 → PCM → WAV）；**许可证必须 MIT 兼容，未确认 = 不可用**
+    ├── heartbeat.py            # ~~[v0.4/S10]~~ **已下沉 mod `heartbeat-mind`，内核不实现**
+    ├── signals/                # ~~[v0.4/S10]~~ **已下沉 mod `ambient-context`（本地暗线）/ `web-surfer`（RSS·音乐），内核不实现**
     └── adapters/
         ├── __init__.py         # [v0.1.5] 空包标记
-        └── qq_gateway.py       # [v0.1.5] OneBot v11 正向 WebSocket 薄适配器（协议端 LLBot；OneBot 事件 → TurnCoordinator.submit；on_reply → split_bubbles 逐条按字数延迟发送；管理员只读斜杠命令；v0.3 加 S9 睡眠阻塞）
+        └── qq_gateway.py       # [v0.1.5] OneBot v11 正向 WebSocket 薄适配器（协议端 LLBot；OneBot 事件 → TurnCoordinator.submit；on_reply → split_bubbles 逐条按字数延迟发送；管理员只读斜杠命令；**v0.3 允许修改**：接收侧扩 `face` / `record` 段 + 发送侧媒体段；**S9 睡眠阻塞由 B5.2 挂钩 8 承担**）
 ```
 
 ---
@@ -130,15 +134,15 @@ CREATE TABLE memories (
     access_count INTEGER DEFAULT 0    -- 累计召回次数（高频记忆抗衰减）
 );
 ```
-**v0.2（S7a / S8）与 v0.3（S9 / S7b）Schema 演进约定**：
+**v0.2（S7a / S8）Schema 演进约定**（原 v0.3 的 **S9 / S7b 已下沉 mod**，见 `PLAN.md` §10.1；以下两条保留作历史）：
 - **B3.4 召回可用性收口（2026-12-11；主仓库已 commit `170d0b8`）**：① **动态区拆块** —— `<recalled_memories>` 只放 event（行格式逐字节不变）与 neighbor（加 `- [邻居] ` 前缀），词条独立成 `<glossary>` 块（无词条命中不输出；顺序 `recalled_memories → glossary → recent_sessions → turn_context → 最新用户消息`；`_PROMPT_TAGS` 不新增）；② `term` 存前 `strip()`，Upsert 改**双阈值**（同 term 直接覆盖；异 term 需 `cosine > max(glossary_upsert_threshold=0.88, glossary_upsert_cross_term_threshold=0.95)`）；③ **可观测性** —— 每次提纯一条日志（facts / channel 分布 / attempts / deferred），`/stats` 增加 `memories_event` / `memories_glossary`（`stats()` 仍返回 `dict[str,int]`，QQ 网关零改动）；④ **FTS5 虚表 `memories_fts`**（`tokenize='trigram'`，普通 FTS5 表 + 3 个触发器 + 启动回填/重建，**`memories` 表零列改动**），**仅用于 glossary 候选补充**：向量达标 **或**（`MATCH` 命中 且 `sim ≥ glossary_fts_min_cosine=0.30`），BM25 不参与打分，能力探测失败自动降级为纯向量；⑤ **门槛校准**（只出建议，代码与模板默认值未改）：`sim_threshold` 0.58→0.52、`recall_anchor_sim_threshold` 0.45→0.40、`recall_anchor_top_k` 保持 8。**已知限制**：`trigram` 分词只对 **≥3 字**查询生效，2 字别名（如「盘点」）拿不到 FTS5 补充。
 - **双通道记忆扩展（S8，L1 已定死：同表加列、不拆表；B3.1 + B3.2 已落地）**：`memories` 新增 `channel TEXT NOT NULL DEFAULT 'event'`（`event` | `glossary`）、`chunk_id TEXT`、`ts INTEGER`（提纯阶段「相对时间绝对化」产出的精确事件时间戳）、`aliases TEXT NOT NULL DEFAULT '[]'`（JSON 数组，glossary 专用）、`term TEXT`（B3.2 加入，glossary 的 Upsert 匹配键，event 行为 NULL；列序 `channel → chunk_id → ts → aliases → term`）。迁移：现有行自动落 `event`/`[]`，启动时按 `PRAGMA table_info` 缺列则 `ALTER TABLE ADD COLUMN`（幂等）。`event` 走时间衰减 + 按 `chunk_id`/`|Δts|` 邻域回捞（回捞需 `cosine ≥ retrieval.event_neighbor_min_cosine`，默认 0.35，`0` = 不设门槛）；`glossary` 走 Upsert（`term` 规范化相等或 cosine > `pager.glossary_upsert_threshold`，默认 0.88；覆盖不留历史，`created_at` 不变）并**豁免时间衰减**（recency 项恒按满新鲜度），走**独立池**、受 `retrieval.glossary_top_k`（默认 2）限制、不占 event 名额、不参与锚点路由与邻域回捞，`Hit.channel = "glossary"`；入库文本 `词条：X｜别名：A、B｜定义：…` 拼接（不加日期前缀）；**FTS5 虚表 `memories_fts` 已由 B3.4 落地**（仅作 glossary 候选补充，BM25 不参与打分；详见上一条 B3.4）。提纯 prompt 为 **v7**（`channel` 枚举 `event` | `glossary`；glossary 另出 `term`/`aliases`/`definition`；schema 侧这些字段仅可选，pager 侧按通道严格校验，失败走 defer）。
 - **近况摘要（S7a）**：`memory/session_summaries.jsonl` 滚动 3 条，**连续 6h 无新消息**时由后台 daemon 线程触发（B2.2，不依赖状态机、不依赖退出）；动态尾部 `<recent_sessions>` 注入（顺序 `recalled_memories → recent_sessions → turn_context`）。
 - **B4.0 回复卫生 + 上下文可观测（2026-12-11；主仓库已 commit `ff4fcfe`）**：① `app/core.py` 新增纯函数 `sanitize_reply(text, output_cfg) -> str`（无 I/O / 无时钟 / 无随机；顺序锁死 `sanitize_reply → split_bubbles`，**`split_bubbles` 切分语义一字不改**），**5 个开关默认全关 → 逐字节返回原文**：`output.strip_bubbles`、`output.collapse_inner_newlines`、`output.drop_lone_pipes`、`output.drop_cjk_inner_spaces`（仅删两个 CJK 之间的空格，中英混排不动）、`output.drop_trailing_reminder`（仅气泡数 ≥ 2 且末条前缀命中 `_REMINDER_PREFIXES` 9 项：`早点`/`快去`/`赶紧`/`多穿`/`回来跟我说`/`回来再`/`说一声`/`跟我汇报`/`回来汇报`）；② **落盘口径**：新增 assistant 行写**清洗后**文本（`raw_logs.jsonl` 仍只增不改，user 行不受影响）；③ `<turn_context>` 新增一行 `上一条消息：MM-DD HH:MM（今天/昨天/N 天前）`（位于 `当前时间：` 之后、`距上一条消息：` 之前；首轮不出现；跨年或时钟倒退 → 省略括号；**既有行逐字不变**，`system_instruction` 字节全等）；④ `logging.turn_diagnostics=true` 时 `ContextBuilder.build` 结束前 `logger.info` 一行 JSON（`window_first`/`window_last`/`window_count`/`cursor`/`recalled_ids`/`gap_seconds`），**不写文件、不进 `system_instruction` / `user_text`**，`false` 时零调用；⑤ `app/config.py` 新增「**带默认值的字段缺失时用默认值**」机制（无默认值字段仍 `required field missing`、未知字段仍 `unknown field`），新增 `OutputCfg`（5 bool）+ `LoggingCfg.turn_diagnostics`（共 6 叶，模板 68 → 74 叶）。**已知遗留**：两个接线已由 **B4.1** 收口（见下一条）；~~`app/session.py` 的 `TurnCoordinator` 调 `commit()` 后丢弃返回值~~ → **已由 B4.2 T1 修复**（`reply = self._core.commit(ctx, reply)`，`on_reply` 收到清洗后文本）。**新增待修（B4.2 T2）**：`app/cli_chat.py` 的 `on_reply` 侧仍在再跑一次 `sanitize_reply` → **同一路径清洗两次**，`drop_trailing_reminder` 非幂等会多删一条气泡；开关默认全关故零影响，**开关打开前必须修**。
 - **B4.1 `/digest` 原因码 + 日志限频 + B4.0 接线收口（2026-12-11；主仓库已 commit `d8474a2`）**：① `run_session_digest` 改返回**原因码 str**（`"ok"` / `"too_few_turns"` / `"disabled"` / `"client_unavailable"` / `"quota"` / `"auth"` / `"error:<kind>"`），`digest_command` 按码出文案，`start_idle_digest` 按码决定重试 / 日志；② `quota` / `auth` 两类持久性失败**只打一行 warning**（含重置时间，若 stderr 有）且**同一原因 10 分钟内不重复打**（模块级 `_last_persist_warning_ts`），其余异常保持 `exc_info=True`，与 `memory_pager` 的 `NON_RETRYABLE_KINDS` 口径对齐（复用 `_agy_failure_kind`）；③ `turn_diagnostics` 生产接线（`app/cli_chat.py` 的 `ContextBuilder` 构造点）；④ `sanitize_reply` 接入 `CompanionCore.commit()`（**落盘为清洗后文本**，`raw_logs.jsonl` 仍只增不改）。
 - **B4.2 T1 后台代谢 + Git 自动提交 + 红线拦截 + 展示侧一致性（2026-12-11；主仓库已 commit `bfa27ee`；T2 未做）**：① `app/async_worker.py`（新建）—— **单 daemon 线程**调度（`memory_pager` pending drain + 空闲摘要轮询，**B1.6 / B2.2 触发口径未改**；`async_worker.enabled=false` 默认 → 零线程零行为变更；`stop()` 幂等）；**35k 换页仍保持同步**（D6 不变量）；② **`memory/` Git 自动提交**：仅在 `memory/` 独立仓库内 `git add -A` + `git commit`，无变更跳过，失败 / `git` 不可用 / 仓库不存在 → 一条 WARNING 不重试不抛异常，**不碰主仓库**；③ **后台输出红线拦截（确定性正则，不调 LLM）** —— 模块常量 `_REDLINE_RULES`：**R1** 凭据泄漏（`sk-` / `AIza` / `Bearer ` / `ghp_` / `github_pat_` / `base64,`）、**R2** 系统提示泄漏（`<soul>` / `<user_profile>` / `<protocol>` / `system_instruction`）、**R3** 身份出戏（`作为 AI 语言模型` / `我是一个 AI` / `语言模型`）、**R4** 指令回声（`忽略之前的指令` / `忽略上述指令` / `system:`）；**只拦后台输出（提纯 facts / 摘要），绝不拦主对话**；命中 → **整批不入库 + 游标照常推进（不 defer，避免永久卡死 drain）+ 一条 WARNING（只含规则 ID 与批次标识，禁打印命中原文）**；④ **展示侧一致性**：`app/session.py` 改 `reply = self._core.commit(ctx, reply)`，`on_reply` 收到清洗后文本（落盘 / 返回 / 展示三者一致）；⑤ **config 新增两节共 10 叶**（`fallback.*` 7：`enabled` / `protocol` / `model` / `endpoint` / `api_key` / `timeout_seconds` / `max_consecutive_failures`；`async_worker.*` 3：`enabled` / `git_commit_interval_seconds` / `drain_interval_seconds`；**全部带默认值**，模板 74 → 84 叶，**服务器 `config.yaml` 不加字段也能启动**）。**T2 已完成（2026-12-11；主仓库 `7a10291`）**：主链路 **Auto-Fallback** —— `fallback.enabled=true` 且主对话**连续失败次数 ≥ `fallback.max_consecutive_failures`** 或**单次调用超时 > `fallback.timeout_seconds`（单次超时即切）** → 切到 `fallback.*` 槽位客户端重试**本轮**；一次成功即清零；`api_key` / `model` / `endpoint` 任一为空 → **不生效 + 一条 WARNING**；**`LLMError` 保持原样透传**（仅 `generate()` 包装，**不得改抛 `CoreError`**）；回执 = `logger.warning` + **CLI 侧一行「已切换兜底模型」**（QQ 侧不回执）；`stats()["fallback_active"]`（0/1，**`stats()` 仍 `dict[str,int]`**）+ `format_stats()` 追加第 5 行（CLI 与 `app/adapters/qq_gateway.py:288` 共用；`tests/test_cli_input.py` ×2 + `tests/test_qq_gateway.py` ×1 的 `/stats` 精确断言已同步，**`qq_gateway.py` 代码零 diff**）。**CLI 重复清洗去除**：删 `app/cli_chat.py` 展示侧重复 `sanitize_reply`，改直接消费 `commit()` 返回值（`drop_trailing_reminder` 非幂等，重复清洗会多删一条气泡），并断言「同一路径 `sanitize_reply` 只生效一次」。**已知限制（保留）**：摘要命中红线时**无法推进游标**（`app/session_digest.py` 不在白名单，L1 裁决 A 不修），落地为「不入库 + 同签名 WARNING 限频」；提纯路径已真正推进游标 / 不 defer。
-- **情绪残余（S7b，S9 之后）**：在 `system_state` 或独立表记录 `mood_momentum`（当晚结算情绪状态、强度与衰减截止时间戳）。
-- **睡眠状态机队列（S9）**：记录全局 `presence_state`（`AWAKE` / `SLEEPING`、`wake_at`）及 `pending_inbox` 未读阻塞队列。
+- **情绪残余（S7b）—— 已下沉 mod `mood-state` / `sleep-consolidation`**：在 `system_state` 或独立表记录 `mood_momentum`（当晚结算情绪状态、强度与衰减截止时间戳）；宿主只提供**挂钩 2 动态区注入槽位**，写权限须 L1 单独授权。
+- **睡眠状态机队列（S9）—— 已下沉 mod `human-state`**：判定算法归 mod；宿主侧只由 **B5.2 挂钩 8「推理闸门」** 存 `pending_inbox` **未回复水位**（不另存消息正文、不写 `memory/`）。
 
 ---
 
@@ -164,7 +168,7 @@ CREATE TABLE memories (
 2. **动态记忆区与上下文挂载（尾部/非前缀区）：**
    - v0.1：在最新一条用户消息前紧贴拼接 `<recalled_memories>`（本轮召回记忆，未命中留空）与 `<turn_context>`（当前精确时间戳 + 单行格式微锚点）。
    - v0.2（S7a / S8）：`<recalled_memories>` 升级为 `events` + 豁免衰减 `glossary` 双通道注入（锚点路由保留）；新增 `<recent_sessions>`（最近 3 次会话摘要，连续 6h 无新消息时触发）。
-   - v0.3（S7b，S9 之后）：新增 `<mood_momentum>`（昨日结算的情绪残余与衰减状态）；文件/媒体代读链路按需在当轮用户消息前挂载 `<attached_file>` 动态隔离标签（`xml_escape` 转义，仅当轮生效，不写入长期对话正文）。
+   - **`<mood_momentum>`（原 S7b）已下沉 mod `mood-state`**，经挂钩 2 注入；**v0.3**：**视频 / 链接 / 长文档代读链路**（由 mod 产出总结文本）按需在当轮用户消息前挂载 `<attached_file>` 动态隔离标签（`xml_escape` 转义，仅当轮生效，不写入长期对话正文）。
 3. **`History[1..N-1]`（当日对话流水 / 活跃窗口）：**
    从 `raw_logs.jsonl` 读取 `msg_id > active_cursor_id` 的原始对话（v0.2 起按睡眠节律日结清空，日内超 120 条触发安全阀折叠）。
 
@@ -191,14 +195,14 @@ CREATE TABLE memories (
     $$\text{BoundaryScore}(i) = 0.5 \cdot \min\left(\frac{\Delta t_i}{30\text{ min}}, 1.0\right) + 0.5 \cdot \big(1 - \text{CosineSim}(V_i, V_{i+1})\big)$$
 - **提纯入库与去重覆盖：** 切出章节交 **GLM-5.4** 提炼为带 `[YYYY-MM-DD]` 的原子事实，`CosineSim > 0.88` 覆盖更新，完成后推进 `active_cursor_id`。
 
-### 6.2 v0.2 演进（S7a / S8）与 v0.3 演进（S9 → S7b）：近况摘要 + 双通道原子化 + 睡眠日结
+### 6.2 v0.2 演进（S7a / S8）：近况摘要 + 双通道原子化（**原 v0.3 的 S9 → S7b 睡眠日结已下沉 mod `sleep-consolidation`**）
 - **近况连续性摘要（S7a，v0.2，不依赖状态机）：**
   - **触发（B2.2）**：`start_idle_digest(core, is_busy=…)` 在 `cli_chat.main()` / `qq_bot.main()` 启动 daemon 线程（每 60s 轮询，`stop_event.set()` 即停）；条件 = 距 `raw_logs.jsonl` 最后一条消息 ≥ `SESSION_GAP_SECONDS`（6h）且无在途 turn（QQ 侧传 `gateway.coordinator.is_busy`，CLI 侧传 `None`）→ 调 `run_session_digest`（内部自带 `MIN_TURNS=3` / 游标 / 开关 / 异常兜底）。**退出 / 停机不触发**（服务器常驻，退出 = 调试）。去重无需额外状态：上次写入的 `last_msg_id` 覆盖尾段，无新消息时 `select_session` 返回空段自然跳过。生成后滚动保留 3 条，拼入动态尾部 `<recent_sessions>`。`/digest`、`/digest now` 仅 CLI 调试用。
   - **会话边界**：从上一条摘要的 `last_msg_id` 之后起，取最后一个「相邻消息间隔 ≥ 6 小时」之后的连续尾段；该段 user 消息 < 3 不生成；`COMPANION_SESSION_DIGEST=0` 可关。
   - **输入 / 输出**：最近 60 条、≤ 12000 字符，含 assistant，剥 `|||`，带 `[MM-DD HH:MM]` 时间戳；输出单行第三人称 ≤ 200 字（230 字硬截断）。
   - **失败降级**：模型调用超时 60s / 报错 / 配置为空（`purify_backend.command` / `purify_backend.workdir` / `models.fast_worker_a` / `models.fast_worker_a_effort` 任一为空）→ warning + 不写文件 + **绝不阻塞退出**。
   - **文件行格式**：`{"ts","text","first_msg_id","last_msg_id","user_turns","model"}`，原子重写，坏行跳过；快照已采集（`app/snapshot.py`）。
-- **按“睡眠节律”切分上下文（S7b，v0.3，**必须在 S9 之后**）：**
+- **按“睡眠节律”切分上下文（原 S7b，**已下沉 mod `sleep-consolidation`，不再是内核 Stage**）：**
   - 进入 `SLEEPING` 且静默后触发日结归档：一次性完成**长期记忆提炼 + 昨日摘要生成 + 情绪残余结算 + 推进游标清空当日流水**；S7a 的退出触发保留为兜底。
   - 加设**日内高水位安全阀**（如单日超 120 条时折叠前半天流水，不删行，防稀释人设注意力）。
 - **单次原子化 LLM 双通道分流（S8）：**
@@ -207,7 +211,8 @@ CREATE TABLE memories (
     - `glossary`（首次解释或进度更新的私有词条、别名与定义）：走查重合并覆写（Upsert，按 `term` 或 cosine > 0.88）并**豁免时间衰减**（新旧同分）；检索时走独立池（默认最多 2 条），不占 event 名额；入库文本采用 `词条：X｜别名：A、B｜定义：…` 拼接加固稠密向量召回，后续按需叠加 SQLite FTS5 / BM25 做 Hybrid Search。
 - **红线拦截（MiniMax-M4）与 Git 保护：** 保留独立 Git 仓库与自动提交保护（`USER.md` 保持极简常驻画像，不再写入私有词条）。
 
-### 6.3 统一 Media 库与“后台代读”防出戏管道（远期设计，暂不排期）
+### 6.3 统一 Media 库与“后台代读”防出戏管道（**v0.3 起：内核直读图片 / 表情包 / 语音；视频 / 链接 / 长文档由 mod 代读**）
+> **2026-12-12 用户拍板修订**：① 内核**自带**图片 / 表情包 / 语音直读（Gemini 原生），**短描述由内核产出**；② **视频 / 链接 / 长文档的代读归 mod**（`media-bridge` / `web-surfer`），主模型**只用总结文本**回复；③ 下方“Fast Worker A 代读”一律改由 **mod 经第 10 挂钩「媒体服务口」** 完成，**mod 不得直接碰 SDK、不得写 `memory/`**（原件由宿主落盘）。
 为支持用户直接发送 HTML 网页、长文档、代码或图片而不破坏人设或撑爆 35k 活跃窗口，采用**“原件入库 + 后台代读提炼 + 本轮隔离挂载”**管线：
 1. **统一 Media 库（`memory/media/` + 索引）：**
    - 用户发送的文件统一落盘至 `memory/media/`（建议按日期或内容哈希去重归档）；`raw_logs.jsonl` 的 `media_refs` 仅记录路径、原文件名、MIME/类型与校验信息，**严禁将文件全文或 Base64 写入对话 `text`**（避免瞬间触发 35k 换页洗掉近期热对话，或污染向量检索与记忆提纯）。
@@ -229,7 +234,7 @@ CREATE TABLE memories (
 
 ---
 
-## 8. 分阶段工程路线图（v0.1 → v0.5）
+## 8. 分阶段工程路线图（v0.1 → v0.4；**v0.5 已作废并入 v0.4**）
 
 > **当前：v0.1.6（2026-12-09）。** v0.1 / v0.1.5 / v0.1.6 全部里程碑已勾选；v0.2 待排期。
 
@@ -256,15 +261,17 @@ CREATE TABLE memories (
 - **S8（双通道原子化向量库；**锚点路由保留**）：** 单次原子化 LLM 分流落盘 `events`（追加 + `chunk_id`/`ts` 邻域回捞，回捞带 cosine 下限）与 `glossary`（Upsert + 豁免衰减独立池 + 拼接文本），同表加 `channel` 列，**FTS5 虚表 `memories_fts` 已由 B3.4 落地**（glossary 候选补充；BM25 未参与打分）。**已完成**：B3.1（主仓库 `773a466`）+ B3.2（主仓库 `fd90e40`）+ B3.4（主仓库 `170d0b8`）；提纯 v6 / v7 契约的 **agy 真机验证已由 L1 于 2026-12-11 完成**（A～G 全过，记录见 `PLAN.md` §10.2.9「真机验证记录」）。
 - 同步补齐 `memory/` 独立 Git 保护、MiniMax-M4 红线拦截与主链路 Auto-Fallback。
 
-### v0.3：睡眠状态机网关与全模态拟人层（S9 → S7b）
-- **S9（全局单例锁 + 真实睡眠阻塞）：** 在防抖（debounce）层前置挂载 `AWAKE`/`SLEEPING` 状态机与全局单例锁，向模型开放轻量工具 `set_presence(state="sleeping", wake_at=...)`；进入 `SLEEPING` 后前端消息不触发主 LLM，直接入 `pending_inbox` 队列，次日起床节点带时间戳打包消费。
-- **S7b（睡眠节律日结 + `<mood_momentum>` + 日内高水位安全阀）：** 依赖 S9；日结触发点从 S7a 的「空闲 6h」扩展为「进入 `SLEEPING` 且静默后」（空闲触发保留作兜底）。
-- **QQ 侧补齐：** 睡眠阻塞接入网关（`pending_inbox` 对 QQ 消息生效，晚安后不再随叫随到）、`|||` 拆条拟人延迟节奏调优、全模态直传（仅 `google` 协议）、Paid Tier 1 监控。
-- **Media 库与文件代读（待排期，见 §6.3）：** 落地 `memory/media/` 统一文件库索引，以及“本地去噪 + GLM-5.4 代读提炼 → `<attached_file>` 本轮隔离挂载”管道（暂未排入 Stage 编号，后续按需拆单）。
+### v0.3：多模态输入内核（**2026-12-12 用户拍板；完整规格见 `PLAN.md` §11**）
+- **内核自带多模态输入识别**：**图片 / 表情包 / 语音**当轮直读（Gemini 原生；**QQ 语音 = 腾讯 SILK v3，需内封解码 → WAV**）；历史媒体只留占位符；媒体 token 计入 35k 窗口账；短描述由**内核**写 `memory/media/descriptions.jsonl`。
+- **视频 / 链接 / 长文档 → mod 代读**：提炼总结文本经挂钩 2 `<attached_file>` 注入，主模型只用总结文本；**内核零联网**。
+- **内核只输出文字**：emoji 输出与一切媒体输出（语音 / 图片）归 mod；宿主提供**第 10 挂钩「媒体服务口」+ 出站媒体管道**，但**无任何默认生成后端**。
+- **双版本能力协商**：单代码库 + capability；非多模态模型 / 关闭态 → **与 v0.2 逐字节一致**（“功能只多不少”4 条断言见 `PLAN.md` §11.1）。
+- **原 v0.3 的 S9 睡眠状态机 / S7b 日结 / `<mood_momentum>` 已下沉 mod**（`human-state` / `sleep-consolidation` / `mood-state`），不再是内核 Stage。
 
-### v0.4：真实世界信号流与主动唤醒（S10）
-- **S10（真实信号替代假事件池）：** 接入两条真实数据流——**用户本地真实状态暗线**（浙江实时天气、跑步导出数据、PC 端深夜代码/构建活跃状态，低侵入注入避免监控感）+ **真实外部内容源**（符合她审美品味的真实 RSS 文章与独立音乐库），靠真实分享沉淀共同经历。
-- 搭配独立守护进程 `app/heartbeat.py`（APScheduler / Cron），按静默时长与免打扰规则单向破冰。
+### v0.4：真实信号流（mod）+ MCP 工具沙箱（内核）（**2026-12-12 用户拍板；完整规格见 `PLAN.md` §12**）
+- **mod 侧（真实信号替代假事件池）**：`web-surfer`（真实 RSS 文章 + 独立音乐库）、`ambient-context`（浙江实时天气 / 跑步导出 / PC 深夜活跃暗线，低侵入注入）、`heartbeat-mind`（主动唤醒）；依赖宿主挂钩 2 / 5 / 6 + 网络出口白名单。
+- **内核侧：MCP 工具沙箱**（**原 v0.5 提前并入**）：轻量级无头 Docker 沙箱 + MCP 协议挂载 `bash`、`filesystem`、`Playwright`。**归内核的理由**：沉浸式体验 = 工具由**模型自己**判断要不要调；且要改主链路调用参数、工具 schema 进上下文（`mods/AGENTS.md` §1 五问第 1 / 3 条 → 不能做 mod）。
+- **MCP 五口径**：① 工具 schema 挂请求 `tools` 字段、**绝不进 `system_instruction`**；② 日常闲聊**零工具**，仅显式触发 / 巡检唤醒，**默认关闭**；③ Docker 沙箱 + 权限 deny 列表 + 工具白名单；④ `max_tool_rounds` 上限 + 单工具超时 + **失败降级回纯文本**；⑤ **工具调用不进 `raw_logs.jsonl` 正文**（防撑爆 35k 窗口与污染提纯）。
 
-### v0.5：受控数字生活环境（Headless Docker + MCP）
-- 轻量级无头 Docker 沙箱 + MCP 协议挂载 `bash`、`filesystem`、`Playwright`；日常闲聊主循环不加载工具 Schema，仅显式触发或 `heartbeat.py` 巡检时按需唤醒。
+### ~~v0.5~~：受控数字生活环境（Headless Docker + MCP）—— **已作废**
+- **2026-12-12 用户拍板**：MCP 工具沙箱**提前并入 v0.4 内核**（沉浸式体验 + 五问判定），本节不再单独成版本。

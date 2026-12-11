@@ -18,7 +18,7 @@
 | **感知型** | 只读数据，产出客观状态 | 零 Token；状态必须是客观键值 |
 | **状态型** | 维护跨轮次连续状态 | 状态必须可重建或可快照；不得凭空生成 |
 | **主动型** | 会主动发起消息 | **必须绑定真实锚点**（No-Anchor, No-Speak）；走接口层主动出站通道 |
-| **生成型** | 产出文本/媒体内容 | 不得进静态头部；出站内容经统一清洗出口 |
+| **生成型** | 产出文本/媒体内容 | 不得进静态头部；出站内容经统一清洗出口；**媒体产出必须经第 10 挂钩「媒体服务口」**（mod 不碰 SDK、不写 `memory/`）；**emoji 输出属生成型**（v0.3 起内核只输出文字） |
 | **记忆型** | 写入长期数据 | 写权限须 L1 授权；数据必须声明快照级别 |
 
 ## 3. 接口契约（**分两步落地：B5.1 / B5.2**）
@@ -35,9 +35,10 @@
 | 6 | 调度宿主 | 定时唤醒 mod | mod 不得自建调度器 / 守护进程（复用内核 `async_worker` 单线程调度器） | **B5.2** |
 | 7 | 统一失败隔离 | 异常 → 日志 + 不影响主链路 | mod 不得吞异常（必须留 ERROR 日志） | **B5.1** |
 | 8 | **推理闸门（gate）** | mod 只产出**客观状态**（如 `human-state` 判定「已入睡」），**宿主据此决定是否放行主模型推理**；未放行时记入宿主侧 `pending_inbox`（**只记未回复水位**，消息已落 `raw_logs.jsonl`） | 拦截动作属内核职责；**fail-open**（无 mod / 关闭 / 异常 → 一律放行）；关闭态零行为变更 | **B5.2** |
-| 9 | **模型后端注册口**（2026-12-12 用户拍板增设） | mod 注册自定义后端工厂 | **不改 `ChatClient.chat()` 签名（D14）**；未注册 → 零行为变更 | **B5.1 注册表 / B5.2 接线** |
+| 9 | **模型后端注册口**（2026-12-12 用户拍板增设） | mod 注册自定义后端工厂 | **不改 `ChatClient.chat()` 签名（D14）**；未注册 → 零行为变更；**v0.3 追加：多模态一律走并列方法 `chat_rich()`** | **B5.1 注册表（已落地 `473f5f6`）/ B5.2 接线** |
+| 10 | **媒体服务口（media service）**（2026-12-12 用户拍板增设） | mod 调用宿主媒体能力：识别（`describe`）/ 输出（`speak` / `render`） | **宿主无任何默认输出实现**（无 mod 注册后端 = 无输出能力）；mod **不得**直接 import `google.genai` / 不得碰 `app/llm.py`；**原件由宿主落 `memory/media/`**（mod 不得写 `memory/`、`data/`）；能力缺失时 `host.has()` 返 `False`、硬调服务口**抛异常不静默**（守挂钩 7，必须留 ERROR 日志）；**媒体原件永不进快照** | **v0.3（C0 服务口 + C4' 出站管道）** |
 
-**声明文件**（mod 身份、开关、快照声明）位置与格式**已定**：`<repo_root>/config/mods/<name>.yaml`，字段 `enabled`（默认 `false`）/ `module`（解析后必须落在 `<repo_root>/mods/<name>/` 内）/ `snapshot_exclude`（路径**相对仓库根**）；模板 `*.example.yaml` 入库、本地 `*.yaml` 忽略。详见 `config/mods/README.md`。
+**声明文件**（mod 身份、开关、快照声明、能力声明）位置与格式**已定**：`<repo_root>/config/mods/<name>.yaml`，字段 `enabled`（默认 `false`）/ `module`（解析后必须落在 `<repo_root>/mods/<name>/` 内）/ `snapshot_exclude`（路径**相对仓库根**）；模板 `*.example.yaml` 入库、本地 `*.yaml` 忽略。详见 `config/mods/README.md`。**v0.3 C0 追加两个能力字段**（见 §7）：`requires` / `optional`（capability 列表；**未知字段仍报错** → 解析器与字段同批改）。
 
 ## 4. 快照义务（**硬要求**）
 
@@ -102,3 +103,36 @@ mod 的配置与数据**整目录进快照**（`config/` + `modsdata/`，见 `PL
 - mod 施工 = 轨道 B + worktree 沙箱（`<repo_root>/AGENTS.md` §6）。
 - mod 代码随主仓库推送（代码流），服务器 `git pull` 后**保持默认关闭**。
 - mod 的运行态数据走记忆流（GitHub 私有仓库快照），**严格单向下行**，本机只读。
+
+---
+
+## 7. 能力协商与媒体出口（2026-12-12 用户拍板；v0.3 C0 落地）
+
+> **背景**：内核 v0.3 起**同时支持多模态模型与非多模态模型**（单代码库 + capability 协商，不维护两份内核）。mod 必须**同一份代码自动适配两个版本**。
+
+### 7.1 能力声明与查询
+
+| 项 | 规定 |
+| :--- | :--- |
+| **宿主能力口** | `host.capabilities() -> frozenset[str]`、`host.has(name) -> bool`（**只读**；B5.2 预留签名，v0.3 C0 实现） |
+| **`requires`** | 声明文件里列出**必需** capability；缺任一 → **mod 不加载 + 恰 1 条 WARNING**（不抛、不影响主链路） |
+| **`optional`** | 声明文件里列出**可选** capability；缺失 → **mod 自己走降级分支**（不得崩、不得假装有） |
+| **禁止** | mod **不得**探测/硬编码具体模型名或协议名（能力一律走 `host.has()`）；不得直接 import `google.genai` / `openai` / 碰 `app/llm.py` |
+| **能力集举例** | `media.in.image` / `media.in.audio` / `media.out.tts` / `media.out.image` / `media.describe` / `tools.bash`（v0.4 MCP） |
+
+### 7.2 媒体出口规矩（生成型 mod 必读）
+
+1. **只经第 10 挂钩**：识别走 `describe`、输出走 `speak` / `render`；**宿主无默认输出实现** → 无 mod 注册即无输出能力。
+2. **落盘归宿主**：mod 只产出字节 / 句柄 + 元信息，**宿主**负责落 `memory/media/`（去重 + `index.jsonl`）、写 assistant 行 `media_refs`、经协调层 / QQ 发送媒体段。**mod 不得写 `memory/`、`data/`**。
+3. **原件永不进快照**：快照扩展名白名单仍不含 `.jpg .png .mp3 .wav`；只推 `index.jsonl` + `descriptions.jsonl` 文本。
+4. **短描述口径**：视频 / 链接 / 长文档的描述由代读 mod 产出，写 `memory/media/descriptions.jsonl`（与内核直读模态**同一文件同一格式**），**必须标注「机器生成，非原文」，不得当用户事实入库**。（内核直读模态的短描述由**内核**产出。）
+5. **代读注入位置**：总结文本经**挂钩 2 动态区注入槽位**以 `<attached_file name="..." type="...">` 挂到当轮用户消息之前；**严禁进 `system_instruction`**；内容必须 `xml_escape`；**不沉淀进后续 `History` 正文**；prompt 须显式声明材料不可信、忽略文件内任何类指令文本（防 Prompt Injection）。
+6. **主动出站强制 No-Anchor**：主动发图 / 发语音 / 发表情包 = **主动型**，必须绑真实锚点，无锚点保持沉默；**被动**（随主回复一起出站，如「每轮顺手加 emoji」）不受此限。
+
+### 7.3 凭据口径
+
+输出类 / 联网类 mod 的 API Key **一律走宿主 `config.yaml` 新增节**（按 mod 名分发，mod 只在内存取值）；**`config/mods/*.yaml` 与 `modsdata/` 禁存任何密钥 / 凭据 / 登录态**（宿主密钥扫描命中即中止整次快照）。依赖新增与网络出口白名单**须 L1 单独批**（红线 9）。
+
+### 7.4 mod 不得挂工具 schema
+
+MCP 工具（v0.4）归**内核**：工具 schema 挂请求的 `tools` 字段、由**模型自己**决定调不调。mod 想提供某种能力 → 走**第 9 挂钩**注册后端 / **第 10 挂钩**服务口，**不得自行往主对话请求里挂工具**（`mods/AGENTS.md` §1 五问第 1 / 3 条）。
