@@ -1,13 +1,13 @@
 """Load config.yaml into nested frozen dataclasses.
 
-Relative paths resolve against the repository root. Missing fields, invalid types,
-and out-of-range values raise ConfigError; no defaults or environment fallbacks
-are applied.
+Relative paths resolve against the repository root. Missing required fields,
+invalid types, and out-of-range values raise ConfigError. Omitted optional fields
+use their dataclass defaults; no environment fallbacks are applied.
 """
 
 import math
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import MISSING, dataclass, field, fields, is_dataclass
 from pathlib import Path
 
 import yaml
@@ -113,6 +113,7 @@ class LoggingCfg:
     level: str
     format: str
     file: str
+    turn_diagnostics: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +131,15 @@ class QQCfg:
 
 
 @dataclass(frozen=True, slots=True)
+class OutputCfg:
+    strip_bubbles: bool = False
+    collapse_inner_newlines: bool = False
+    drop_lone_pipes: bool = False
+    drop_cjk_inner_spaces: bool = False
+    drop_trailing_reminder: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class Config:
     paths: PathsCfg
     api_keys: ApiKeysCfg
@@ -142,6 +152,7 @@ class Config:
     logging: LoggingCfg
     timezone: str
     qq: QQCfg
+    output: OutputCfg = field(default_factory=OutputCfg)
 
 
 def find_repo_root(start: Path | None = None) -> Path:
@@ -186,7 +197,13 @@ def _read_group(schema: type, raw: object, prefix: str, root: Path):
     for field in schema_fields:
         path = _field_path(prefix, field.name)
         if field.name not in raw:
-            raise ConfigError(f"{path}: required field missing")
+            if field.default is not MISSING:
+                values[field.name] = field.default
+            elif field.default_factory is not MISSING:
+                values[field.name] = field.default_factory()
+            else:
+                raise ConfigError(f"{path}: required field missing")
+            continue
         value = raw[field.name]
         if is_dataclass(field.type):
             values[field.name] = _read_group(field.type, value, path, root)

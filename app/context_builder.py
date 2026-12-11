@@ -42,16 +42,20 @@ def _get_zone(timezone_name: str) -> ZoneInfo:
         raise ContextBuildError(f"invalid timezone: {timezone_name!r}") from exc
 
 
+def _local_datetime(ts: int, timezone_name: str) -> datetime:
+    try:
+        return datetime.fromtimestamp(ts, _get_zone(timezone_name))
+    except (OverflowError, OSError, ValueError) as exc:
+        raise ContextBuildError(f"invalid timestamp: {ts!r}") from exc
+
+
 def format_local_time(ts: int, timezone_name: str) -> str:
     """Format a UTC Unix timestamp in the requested IANA local timezone."""
     if isinstance(ts, bool) or not isinstance(ts, int):
         raise ContextBuildError("timestamp must be an integer")
     if not isinstance(timezone_name, str) or not timezone_name:
         raise ContextBuildError("timezone name must be a non-empty string")
-    try:
-        local = datetime.fromtimestamp(ts, _get_zone(timezone_name))
-    except (OverflowError, OSError, ValueError) as exc:
-        raise ContextBuildError(f"invalid timestamp: {ts!r}") from exc
+    local = _local_datetime(ts, timezone_name)
     weekday = ("一", "二", "三", "四", "五", "六", "日")[local.weekday()]
     return f"{local:%Y-%m-%d %H:%M:%S} 星期{weekday}"
 
@@ -91,11 +95,7 @@ def format_gap(seconds: int) -> str:
 
 def format_history_stamp(ts: int, timezone_name: str) -> str:
     """Format a message timestamp as a compact ``MM-DD HH:MM`` local-time anchor."""
-    try:
-        local = datetime.fromtimestamp(ts, _get_zone(timezone_name))
-    except (OverflowError, OSError, ValueError) as exc:
-        raise ContextBuildError(f"invalid timestamp: {ts!r}") from exc
-    return f"{local:%m-%d %H:%M}"
+    return f"{_local_datetime(ts, timezone_name):%m-%d %H:%M}"
 
 
 def _history_text(message: RawMessage, prev: RawMessage | None, timezone_name: str) -> str:
@@ -186,6 +186,7 @@ class ContextBuilder:
         memory_dir: str | Path,
         timezone_name: str,
         clock: Callable[[], int],
+        turn_diagnostics: bool = False,
     ) -> None:
         self._raw_log = raw_log
         self._store = store
@@ -193,6 +194,7 @@ class ContextBuilder:
         self._memory_dir = Path(memory_dir)
         self._timezone_name = timezone_name
         self._clock = clock
+        self._turn_diagnostics = turn_diagnostics
         try:
             soul = (self._memory_dir / "SOUL.md").read_text(encoding="utf-8")
             profile = (self._memory_dir / "USER.md").read_text(encoding="utf-8")
@@ -229,9 +231,17 @@ class ContextBuilder:
         ]
         return (history, final_user_text)
 
-    def _turn_context(self, now: int, window: list[RawMessage]) -> str:
+    def _turn_context(self, now: int, prev: RawMessage | None) -> str:
         lines = [f"当前时间：{format_local_time(now, self._timezone_name)}"]
-        prev = self._previous_message(window)
+        if prev is not None:
+            prev_local = _local_datetime(prev.ts, self._timezone_name)
+            now_local = _local_datetime(now, self._timezone_name)
+            anchor = f"上一条消息：{prev_local:%m-%d %H:%M}"
+            if prev.ts <= now and prev_local.year == now_local.year:
+                days = (now_local.date() - prev_local.date()).days
+                label = {0: "今天", 1: "昨天"}.get(days, f"{days} 天前")
+                anchor += f"（{label}）"
+            lines.append(anchor)
         if prev is not None and now - prev.ts >= _TIME_GAP_SECONDS:
             lines.append(f"距上一条消息：{format_gap(now - prev.ts)}")
         lines.append(_PACE_REMINDER)
@@ -267,14 +277,15 @@ class ContextBuilder:
         recent_sessions = format_session_summaries(
             load_session_summaries(self._memory_dir / "session_summaries.jsonl"), self._timezone_name
         )
-        turn_context = self._turn_context(now, window)
+        prev = self._previous_message(window)
+        turn_context = self._turn_context(now, prev)
 
         history, window_user_text = self._history(window)
         final_user_text = user_text if window_user_text is None else window_user_text
         assembled_user_text = (
             f"{recalled}\n{glossary_block}{recent_sessions}{turn_context}\n{xml_escape(final_user_text)}"
         )
-        return BuiltContext(
+        context = BuiltContext(
             system_instruction=self._system_instruction,
             history=history,
             user_text=assembled_user_text,
@@ -282,3 +293,13 @@ class ContextBuilder:
             cursor=cursor,
             window_msg_ids=tuple(message.msg_id for message in window),
         )
+        if self._turn_diagnostics:
+            logger.info(json.dumps({
+                "window_first": window[0].msg_id if window else None,
+                "window_last": window[-1].msg_id if window else None,
+                "window_count": len(window),
+                "cursor": cursor,
+                "recalled_ids": list(context.recalled_ids),
+                "gap_seconds": now - prev.ts if prev is not None else None,
+            }))
+        return context

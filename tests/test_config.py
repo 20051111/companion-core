@@ -62,14 +62,14 @@ def _mutate(example_yaml_path, tmp_path):
     return load_mutated
 
 
-def test_template_has_exactly_68_leaves(example_yaml_path):
+def test_template_has_exactly_74_leaves(example_yaml_path):
     template = _load_template_yaml(example_yaml_path)
     assert set(template) == {
         "paths", "api_keys", "endpoints", "models", "window", "retrieval", "pager", "purify_backend",
-        "logging", "timezone", "qq",
+        "logging", "timezone", "qq", "output",
     }
     leaves = dict(_leaves(template))
-    assert len(leaves) == 68
+    assert len(leaves) == 74
     assert {path for path, value in leaves.items() if isinstance(value, list)} == {
         "retrieval.anchor_phrases.recall", "retrieval.anchor_phrases.decision", "pager.categories",
         "purify_backend.backoff_seconds", "qq.admin_user_ids", "qq.allow_group_ids",
@@ -80,7 +80,7 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
     template_leaves = dict(_leaves(_load_template_yaml(example_yaml_path)))
     declared = list(iter_leaf_fields())
     dataclass_leaves = dict(declared)
-    assert len(declared) == 68
+    assert len(declared) == 74
     assert template_leaves.keys() == dataclass_leaves.keys()
     assert list(dataclass_leaves) == list(template_leaves)
     for path, value in template_leaves.items():
@@ -157,6 +157,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "logging.level": "INFO",
         "logging.format": "%(asctime)s %(levelname)s %(name)s %(message)s",
         "logging.file": "",
+        "logging.turn_diagnostics": False,
         "timezone": "Asia/Shanghai",
         "qq.enabled": False,
         "qq.admin_user_ids": (),
@@ -168,11 +169,51 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "qq.reply_delay_base": 0.6,
         "qq.reply_delay_per_char": 0.04,
         "qq.reply_delay_max": 4.0,
+        "output.strip_bubbles": False,
+        "output.collapse_inner_newlines": False,
+        "output.drop_lone_pipes": False,
+        "output.drop_cjk_inner_spaces": False,
+        "output.drop_trailing_reminder": False,
     }
-    assert len(expected) == 68
+    assert len(expected) == 74
     for path, value in expected.items():
         assert _get(cfg, path) == value, path
     assert isinstance(cfg.window.hard_limit_tokens, int)
+
+
+_B40_OPTIONAL_FLAGS = (
+    "output.strip_bubbles", "output.collapse_inner_newlines", "output.drop_lone_pipes",
+    "output.drop_cjk_inner_spaces", "output.drop_trailing_reminder", "logging.turn_diagnostics",
+)
+
+
+@pytest.mark.parametrize("path", _B40_OPTIONAL_FLAGS)
+@pytest.mark.parametrize("bad_value", ["false", 0, None])
+def test_b40_flags_require_bool(_mutate, path, bad_value):
+    with pytest.raises(ConfigError, match=rf"^{re.escape(path)}: expected a boolean$"):
+        _mutate(path, bad_value)
+
+
+def test_b40_legacy_config_defaults_all_new_flags(_mutate):
+    cfg = _mutate("output", _DELETE, ("logging.turn_diagnostics", _DELETE))
+    assert all(_get(cfg, path) is False for path in _B40_OPTIONAL_FLAGS)
+
+
+def test_b40_partial_output_section_and_explicit_diagnostics(_mutate):
+    cfg = _mutate("output", {"drop_lone_pipes": True}, ("logging.turn_diagnostics", True))
+    assert cfg.output.drop_lone_pipes is cfg.logging.turn_diagnostics is True
+    assert all(_get(cfg, path) is False for path in _B40_OPTIONAL_FLAGS if path not in {
+        "output.drop_lone_pipes", "logging.turn_diagnostics",
+    })
+
+
+def test_b40_existing_sections_remain_strict(_mutate):
+    with pytest.raises(ConfigError, match=r"^logging\.file: required field missing$"):
+        _mutate("logging.file", _DELETE)
+    with pytest.raises(ConfigError, match=r"^output\.extra: unknown field$"):
+        _mutate("output.extra", True)
+    with pytest.raises(ConfigError, match=r"^output: expected a mapping$"):
+        _mutate("output", None)
 
 
 @pytest.mark.parametrize("path", [

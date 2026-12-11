@@ -114,6 +114,7 @@ logging:
   level: INFO                   # DEBUG | INFO | WARNING | ERROR
   format: "%(asctime)s %(levelname)s %(name)s %(message)s"
   file: ""                      # 留空 = 仅输出到 stderr
+  turn_diagnostics: false      # 回合诊断日志；当前版本未接入生产入口
 
 # ---------- 时区（D11：仅影响 [YYYY-MM-DD] 日期戳与当前时间展示） ----------
 timezone: Asia/Shanghai
@@ -130,3 +131,11 @@ qq:
   reply_delay_base: 0.6           # 秒，>=0
   reply_delay_per_char: 0.04      # 秒/字符，>=0
   reply_delay_max: 4.0            # 秒，>=0；单条气泡延迟封顶
+
+# ---------- 回复清洗（默认保留模型原文） ----------
+output:
+  strip_bubbles: false
+  collapse_inner_newlines: false
+  drop_lone_pipes: false
+  drop_cjk_inner_spaces: false
+  drop_trailing_reminder: false

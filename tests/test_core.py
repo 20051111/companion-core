@@ -18,9 +18,9 @@ import pytest
 import yaml
 
 from app import cli_chat
-from app.config import load_config
+from app.config import OutputCfg, load_config
 from app.context_builder import ContextBuilder
-from app.core import CompanionCore, CoreError, configure, handle_turn, split_bubbles
+from app.core import CompanionCore, CoreError, configure, handle_turn, sanitize_reply, split_bubbles
 
 from app.embedder import FakeEmbedder
 from app.llm import FakeClient, GeminiClient, LLMError, OpenAICompatClient
@@ -286,6 +286,104 @@ def test_split_bubbles_rules():
     }
     for text, expected in cases.items():
         assert split_bubbles(text) == expected
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("", []), ("|||", []), ("\r\n\r\n", []), (" \u3000\t", []),
+    ("你好", ["你好"]), (" a ", ["a"]), ("\u3000a\u3000", ["a"]),
+    ("a|||b", ["a", "b"]), ("a||||b", ["a", "b"]), ("|||a|||", ["a"]),
+    ("a|", ["a|"]), ("a | b", ["a | b"]), ("a || b", ["a || b"]),
+    ("a\nb", ["a\nb"]), ("a\r\nb", ["a\r\nb"]), ("a\r\nb\r\n\r\nc", ["a\r\nb", "c"]),
+    ("a\n\nb", ["a", "b"]), ("a\rb", ["a\rb"]),
+    ("lo-fi 歌单|||辛苦啦|||早点睡", ["lo-fi 歌单", "辛苦啦", "早点睡"]),
+    (" \u3000早 上|好\r\n||| \u3000later\u3000 ", ["早 上|好", "later"]),
+])
+def test_sanitize_reply_defaults_preserve_legacy_bytes(make_core, text, expected):
+    assert sanitize_reply(text, OutputCfg()).encode("utf-8") == text.encode("utf-8")
+    core = make_core(replies=(text,))
+    core.pager = SimpleNamespace(evict=lambda: None)
+    assert core.handle_turn("query") == expected
+    assert _read_jsonl(core.raw_log)[-1]["text"].encode("utf-8") == text.encode("utf-8")
+
+
+def test_sanitize_reply_strip_bubbles():
+    text = " \u3000a | b\nline\u3000||| \t |||\u3000前几 天 \r\n"
+    assert sanitize_reply(text, OutputCfg(strip_bubbles=True)) == "a | b\nline|||前几 天"
+
+
+@pytest.mark.parametrize("blank_line", ["\n\n", "\r\n\r\n", "\n\r\n"])
+def test_sanitize_reply_collapse_inner_newlines_keeps_two_bubbles(blank_line):
+    text = f"\u3000第一\r\n行\n接着说 {blank_line}\t第二\n条\u3000"
+    cleaned = sanitize_reply(text, OutputCfg(collapse_inner_newlines=True))
+    assert cleaned == "第一行接着说|||第二条"
+    assert split_bubbles(cleaned) == ["第一行接着说", "第二条"]
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("a|", "a"), ("a|||b", "a|||b"), ("a||||b", "a|||b"), ("a | b", "a  b"),
+    ("a||b", "ab"), ("a\x00|b|||c", "a\x00b|||c"),
+])
+def test_sanitize_reply_drop_lone_pipes(text, expected):
+    assert sanitize_reply(text, OutputCfg(drop_lone_pipes=True)) == expected
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("前几 天", "前几天"), ("前几\u3000 天", "前几天"),
+    ("Ca2+ 中和", "Ca2+ 中和"), ("lo-fi 歌单", "lo-fi 歌单"),
+    ("kitten 的向量", "kitten 的向量"), ("R-M 系统", "R-M 系统"), ("（无）", "（无）"),
+    ("（ 无 ）", "（ 无 ）"), ("中\t文", "中\t文"),
+])
+def test_sanitize_reply_drop_cjk_inner_spaces(text, expected):
+    assert sanitize_reply(text, OutputCfg(drop_cjk_inner_spaces=True)).encode("utf-8") == expected.encode("utf-8")
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("辛苦啦|||早点睡", ["辛苦啦"]), ("早点睡", ["早点睡"]),
+    ("辛苦啦|||\u3000快去吧！?～ ", ["辛苦啦"]), ("辛苦啦|||赶紧休息", ["辛苦啦"]),
+    ("辛苦啦|||多穿一点", ["辛苦啦"]), ("辛苦啦|||回来跟我说一声", ["辛苦啦"]),
+    ("辛苦啦|||回来再聊", ["辛苦啦"]), ("辛苦啦|||说一声就好", ["辛苦啦"]),
+    ("辛苦啦|||跟我汇报一下", ["辛苦啦"]), ("辛苦啦|||回来汇报一下", ["辛苦啦"]),
+    ("辛苦啦|||我走了", ["辛苦啦", "我走了"]), ("辛苦啦|||别难过，我陪你", ["辛苦啦", "别难过，我陪你"]),
+    ("辛苦啦|||记得喝水", ["辛苦啦", "记得喝水"]), ("辛苦啦|||注意保暖", ["辛苦啦", "注意保暖"]),
+    ("辛苦啦|||小心着凉", ["辛苦啦", "小心着凉"]), ("早点睡|||晚安", ["早点睡", "晚安"]),
+    ("好|||快去吧|||早点睡", ["好", "快去吧"]), (" |||早点睡|||\u3000", ["早点睡"]),
+])
+def test_sanitize_reply_drop_trailing_reminder(text, expected):
+    assert sanitize_reply(text, OutputCfg(drop_trailing_reminder=True)) == "|||".join(expected)
+
+
+@pytest.mark.parametrize(("output_cfg", "reply", "expected"), [
+    (OutputCfg(strip_bubbles=True), " a\r\n\r\nb |||   ", ["a", "b"]),
+    (OutputCfg(collapse_inner_newlines=True), " a\r\nb\n\n c ", ["ab", "c"]),
+    (OutputCfg(collapse_inner_newlines=True), "a| ||\n|b", ["a", "b"]),
+    (OutputCfg(drop_lone_pipes=True), " a | b||||c| ", ["a  b", "c"]),
+    (OutputCfg(drop_cjk_inner_spaces=True), " 前几 天\n\n lo-fi 歌单 ", ["前几天", "lo-fi 歌单"]),
+    (OutputCfg(drop_trailing_reminder=True), " 辛苦啦\r\n\r\n 早点睡 ", ["辛苦啦"]),
+    (OutputCfg(drop_lone_pipes=True, drop_trailing_reminder=True), "|| |||早点睡", ["早点睡"]),
+    (OutputCfg(strip_bubbles=True, collapse_inner_newlines=True, drop_lone_pipes=True,
+               drop_cjk_inner_spaces=True, drop_trailing_reminder=True),
+     " \u3000前几 天\r\n的事 |\n\n lo-fi 歌单|||| 早点睡！ ", ["前几天的事", "lo-fi 歌单"]),
+    (OutputCfg(drop_lone_pipes=True), " ||  |||\u3000", []),
+])
+def test_handle_turn_sanitized_reply_log_matches_bubbles(make_core, output_cfg, reply, expected):
+    core = make_core(replies=(reply,))
+    core.config = replace(core.config, output=output_cfg)
+    core.pager = SimpleNamespace(evict=lambda: None)
+    user_text = " \u3000我的 | 问 题\r\n "
+    bubbles = core.handle_turn(user_text)
+    assert bubbles == expected
+    user, assistant = _read_jsonl(core.raw_log)
+    assert (user["role"], user["text"]) == ("user", user_text)
+    assert (assistant["role"], assistant["text"]) == ("assistant", "|||".join(bubbles))
+
+
+def test_handle_turn_cleanup_keeps_rawlog_error_for_non_string_reply(make_core):
+    core = make_core()
+    core.config = replace(core.config, output=OutputCfg(strip_bubbles=True))
+    core.client = SimpleNamespace(chat=lambda **_: None)
+    with pytest.raises(CoreError, match="^text must be a string$"):
+        core.handle_turn("query")
+    assert [row["role"] for row in _read_jsonl(core.raw_log)] == ["user"]
 
 
 def _lf_only_reference(text: str) -> list[str]:
