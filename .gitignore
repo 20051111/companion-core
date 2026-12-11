@@ -51,6 +51,8 @@ AGENTS.md
 
 # --- mod 开发规范（2026-12-12 用户拍板：规范文档入库；AGENTS/MOD_SPEC/ROADMAP/README，无密钥） ---
 # mods/ 入库
+# 注意：上方全局 `AGENTS.md` 规则会连带忽略 mods/AGENTS.md（mod 铁律文件），此处显式豁免
+!mods/AGENTS.md
 
 # --- mod 数据（PLAN §9.5/§9.6：主仓库忽略，整目录进快照；禁存密钥） ---
 modsdata/
