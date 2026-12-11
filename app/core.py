@@ -77,6 +77,8 @@ class CompanionCore:
         pager: MemoryPager,
         purify_client: ChatClient | None = None,
         clock: Callable[[], int] | None = None,
+        fallback_client: ChatClient | None = None,
+        monotonic: Callable[[], float] | None = None,
     ) -> None:
         self.config = config
         self.raw_log = raw_log
@@ -88,16 +90,56 @@ class CompanionCore:
         self.purify_client = purify_client
         self._now = clock if clock is not None else (lambda: int(time.time()))
         self._last_prompt: BuiltContext | None = None
+        self.fallback_client = fallback_client
+        self.fallback_active = 0
+        self.on_fallback: Callable[[], None] | None = None
+        self._consecutive_main_failures = 0
+        self._monotonic = monotonic if monotonic is not None else time.monotonic
+
+    def _fallback_threshold_reached(self, started: float | None = None) -> bool:
+        cfg = self.config.fallback
+        return self._consecutive_main_failures >= cfg.max_consecutive_failures or (
+            started is not None and self._monotonic() - started > cfg.timeout_seconds
+        )
+
+    def _chat(self, ctx: BuiltContext) -> str:
+        request = dict(
+            system_instruction=ctx.system_instruction, history=ctx.history, user_text=ctx.user_text,
+        )
+        fallback = self.fallback_client
+        if not self.config.fallback.enabled or fallback is None:
+            return self.client.chat(**request)
+        if self.fallback_active:
+            return fallback.chat(**request)
+
+        if not self._fallback_threshold_reached():
+            started = self._monotonic()
+            try:
+                reply = self.client.chat(**request)
+            except LLMError:
+                self._consecutive_main_failures += 1
+                if not self._fallback_threshold_reached(started):
+                    raise
+            else:
+                self._consecutive_main_failures = 0
+                if not self._fallback_threshold_reached(started):
+                    return reply
+
+        self.fallback_active = 1
+        logger.warning("Main chat switched to fallback model")
+        if (notify := self.on_fallback) is not None:
+            try:
+                notify()
+            except Exception:
+                # A terminal output failure must not change the model error contract.
+                logger.error("Fallback switch notice could not be displayed")
+        return fallback.chat(**request)
 
     def handle_turn(self, text: str, media: list | None = None) -> list[str]:
         try:
             self.raw_log.append("user", text, media_refs=media)
             prompt = self.context_builder.build(text)
-            reply = self.client.chat(
-                system_instruction=prompt.system_instruction,
-                history=prompt.history,
-                user_text=prompt.user_text,
-            )
+            reply = self._chat(prompt)
             # Leave invalid return types to RawLog so its existing error path stays intact.
             if isinstance(reply, str):
                 reply = sanitize_reply(reply, self.config.output)
@@ -139,11 +181,7 @@ class CompanionCore:
         if cancel is not None and cancel.is_set():
             raise CoreError("turn cancelled")
         try:
-            return self.client.chat(
-                system_instruction=ctx.system_instruction,
-                history=ctx.history,
-                user_text=ctx.user_text,
-            )
+            return self._chat(ctx)
         except LLMError as exc:
             raise CoreError(str(exc)) from exc
 
@@ -180,6 +218,7 @@ class CompanionCore:
                 "memory_count": len(memories),
                 "memories_event": len(memories) - glossary_count,
                 "memories_glossary": glossary_count,
+                "fallback_active": self.fallback_active,
             }
         except (RawLogError, StoreError, PagerError) as exc:
             raise CoreError(str(exc)) from exc

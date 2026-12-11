@@ -262,7 +262,8 @@ def test_admin_commands_barrier_precedes_send(make_core, attach, monkeypatch):
     assert order == ["barrier", "send"]
     assert _replies(ws)[0] == (
         "window_tokens: 0\nactive_cursor_id: 0\nmemory_count: 0\n"
-        "memories_event: 0; memories_glossary: 0"
+        "memories_event: 0; memories_glossary: 0\n"
+        "fallback_active: 0"
     )
     _wait_for(lambda: _receive(gateway, _event(text="/evict")))
     assert evict_calls == [True]

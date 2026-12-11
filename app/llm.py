@@ -1,6 +1,7 @@
 """统一聊天客户端协议（D14）及实现。"""
 
 import json
+import logging
 import os
 import subprocess
 from collections.abc import Callable, Sequence
@@ -8,9 +9,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from app.config import ConfigError
+from app.config import Config, ConfigError
 from app.prompts import PURIFY_JSON_SCHEMA
 
+logger = logging.getLogger(__name__)
 
 NON_RETRYABLE_KINDS = frozenset({"auth", "quota", "region", "not_found"})
 
@@ -164,6 +166,22 @@ class OpenAICompatClient:
         if text is None:
             raise LLMError("empty response")
         return text
+
+
+def build_fallback_client(config: Config) -> ChatClient | None:
+    """Assemble the optional fallback without opening an SDK connection."""
+    slot = config.fallback
+    if not slot.enabled:
+        return None
+    if not all(value.strip() for value in (slot.api_key, slot.model, slot.endpoint)):
+        logger.warning("Fallback is enabled but requires fallback.api_key, fallback.model and fallback.endpoint")
+        return None
+    if slot.protocol == "google":
+        return GeminiClient(api_key=slot.api_key, model=slot.model, endpoint=slot.endpoint)
+    return OpenAICompatClient(
+        api_key=slot.api_key, model=slot.model, base_url=slot.endpoint, provider="fallback",
+        disable_thinking_kwargs=config.models.disable_thinking_kwargs,
+    )
 
 
 _AGY_DEFAULT_SETTINGS = {
