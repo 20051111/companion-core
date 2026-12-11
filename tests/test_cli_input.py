@@ -817,7 +817,7 @@ def test_digest_now_with_too_few_turns_does_not_write_summary(make_core, default
     path = cli_chat.Path(core.config.paths.memory_dir) / "session_summaries.jsonl"
 
     assert _run_digest_command(core, default_terminal, "/digest now").splitlines() == [
-        "近况摘要未生成（user 消息不足 3 条 / 开关关闭 / 生成失败）",
+        "近况摘要未生成：user 消息不足 3 条",
         "（还没有近况摘要）",
     ]
     assert not path.exists()
@@ -837,7 +837,7 @@ def test_digest_now_reports_generated_summary(make_core, default_terminal, monke
                 '{"ts":1,"text":"测试近况","first_msg_id":1,"last_msg_id":6,'
                 '"user_turns":3,"model":"fake-model"}\n'
             )
-        return True
+        return "ok"
 
     monkeypatch.setattr(cli_chat, "run_session_digest", generate)
     assert _run_digest_command(core, default_terminal, "/digest now").splitlines() == [

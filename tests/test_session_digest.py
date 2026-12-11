@@ -3,6 +3,7 @@
 import inspect
 import json
 import logging
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import replace
@@ -77,6 +78,13 @@ def summary_path(digest_core):
 
 
 @pytest.fixture
+def warning_timestamps(monkeypatch):
+    timestamps = {}
+    monkeypatch.setattr(digest, "_last_persist_warning_ts", timestamps)
+    return timestamps
+
+
+@pytest.fixture
 def fake_config(tmp_path, example_yaml_path):
     cfg = load_config(example_yaml_path, repo_root=tmp_path)
     backend = replace(cfg.purify_backend, command="agy", workdir=str(tmp_path / "agy"))
@@ -106,15 +114,16 @@ def test_s1_selects_after_cursor_and_latest_of_multiple_gaps(tmp_path):
     assert digest.select_session([]) == []
 
 
-def test_s2_fewer_than_three_user_turns_does_not_call_or_write(digest_core, summary_path):
+def test_s2_fewer_than_three_user_turns_does_not_call_or_write(digest_core, summary_path, caplog):
     _append_turns(digest_core.raw_log, 2)
     for _ in range(4):
         digest_core.raw_log.append("assistant", "extra")
     client = FakeDigestClient()
 
-    assert digest.run_session_digest(digest_core, client=client) is False
+    assert digest.run_session_digest(digest_core, client=client) == "too_few_turns"
     assert client.calls == []
     assert summary_path.exists() == False
+    assert caplog.records == []
 
 
 @pytest.mark.parametrize("value", ["0", "false", " FALSE "])
@@ -124,7 +133,7 @@ def test_s3_disabled_does_not_read_call_or_write(digest_core, summary_path, monk
     monkeypatch.setenv("COMPANION_SESSION_DIGEST", value)
     monkeypatch.setattr(digest_core.raw_log, "read_all", lambda: pytest.fail("raw log read with digest disabled"))
 
-    assert digest.run_session_digest(digest_core, client=client) is False
+    assert digest.run_session_digest(digest_core, client=client) == "disabled"
     assert client.calls == []
     assert summary_path.exists() == False
     assert caplog.records == []
@@ -145,7 +154,7 @@ def test_s4_success_writes_exact_record_and_prompt(digest_core, summary_path):
         "user_text": f"<conversation>\n{rendered}\n</conversation>\n\n{digest.DIGEST_USER_PROMPT}",
     }
 
-    assert digest.run_session_digest(digest_core, client=client) is True
+    assert digest.run_session_digest(digest_core, client=client) == "ok"
     data = summary_path.read_bytes().decode("utf-8")
     assert data == _line(expected)
     (line,) = data.splitlines()
@@ -155,7 +164,7 @@ def test_s4_success_writes_exact_record_and_prompt(digest_core, summary_path):
     assert client.calls == [request]
     assert digest_core.raw_log.path.read_bytes() == raw_before
 
-    assert digest.run_session_digest(digest_core, client=client) is False
+    assert digest.run_session_digest(digest_core, client=client) == "too_few_turns"
     assert client.calls == [request]
     assert summary_path.read_bytes().decode("utf-8") == data
 
@@ -164,7 +173,7 @@ def test_s5_four_sessions_keep_only_the_newest_three(digest_core, summary_path):
     client = FakeDigestClient()
     for _ in range(4):
         _append_turns(digest_core.raw_log, 3)
-        assert digest.run_session_digest(digest_core, client=client) is True
+        assert digest.run_session_digest(digest_core, client=client) == "ok"
 
     lines = summary_path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 3
@@ -177,11 +186,52 @@ def test_s6_model_errors_do_not_write(digest_core, summary_path, caplog, error):
     _append_turns(digest_core.raw_log, 3)
     client = FakeDigestClient(error=error)
 
-    assert digest.run_session_digest(digest_core, client=client) is False
+    assert digest.run_session_digest(digest_core, client=client) == "error:api_error"
     assert len(client.calls) == 1
     assert summary_path.exists() == False
     assert caplog.record_tuples == [(digest.__name__, logging.WARNING, "生成近况摘要失败")]
     assert caplog.records[0].exc_info[1] == error
+
+
+@pytest.mark.parametrize(("error", "code"), [
+    (LLMError("authentication required", kind="not_found"), "error:not_found"),
+    (LLMError("authentication required"), "auth"),
+    (LLMError("You have exhausted your quota on this model."), "quota"),
+    (LLMError("user location is not supported"), "error:region"),
+    (RuntimeError("authentication required"), "error:auth"),
+])
+def test_failure_code_prefers_llm_kind_and_reuses_agy_classifier(
+    digest_core, summary_path, caplog, warning_timestamps, error, code,
+):
+    _append_turns(digest_core.raw_log, 3)
+
+    assert digest.run_session_digest(digest_core, client=FakeDigestClient(error=error)) == code
+    assert not summary_path.exists()
+    (warning,) = caplog.records
+    if code.startswith("error:"):
+        assert warning.getMessage() == "生成近况摘要失败"
+        assert warning.exc_info[1] is error
+        assert warning_timestamps == {}
+    else:
+        assert warning.getMessage() == f"生成近况摘要失败：agy {code}"
+        assert warning.exc_info is None
+        assert warning_timestamps.keys() == {code}
+
+
+def test_run_does_not_raise_for_unexpected_raw_log_failure(digest_core, monkeypatch, caplog):
+    error = OSError("simulated read failure")
+
+    def fail_read():
+        raise error
+
+    monkeypatch.setattr(digest_core.raw_log, "read_all", fail_read)
+    monkeypatch.setattr(digest, "_agy_failure_kind", lambda text: "")
+    client = FakeDigestClient()
+
+    assert digest.run_session_digest(digest_core, client=client) == "error:OSError"
+    assert client.calls == []
+    assert caplog.record_tuples == [(digest.__name__, logging.WARNING, "生成近况摘要失败")]
+    assert caplog.records[0].exc_info[1] is error
 
 
 def test_s6_timeout_returns_without_waiting_for_model(digest_core, summary_path, monkeypatch, caplog):
@@ -190,7 +240,7 @@ def test_s6_timeout_returns_without_waiting_for_model(digest_core, summary_path,
     monkeypatch.setattr(digest, "DIGEST_TIMEOUT_SECONDS", 0.3)
 
     started = time.monotonic()
-    assert digest.run_session_digest(digest_core, client=client) is False
+    assert digest.run_session_digest(digest_core, client=client) == "error:api_error"
     assert (0.25 <= time.monotonic() - started < 1.5) == True
     assert len(client.calls) == 1
     assert summary_path.exists() == False
@@ -214,7 +264,7 @@ def test_s7_bad_rows_are_skipped_and_removed_on_success(digest_core, summary_pat
         for number in range(2, 8)
     ]
     client = FakeDigestClient("第三段")
-    assert digest.run_session_digest(digest_core, client=client) is True
+    assert digest.run_session_digest(digest_core, client=client) == "ok"
     third = {**_record(12, "第三段"), "ts": START + 11 * 60, "first_msg_id": 7}
     assert summary_path.read_bytes().decode("utf-8") == _line(first) + _line(second) + _line(third)
 
@@ -247,7 +297,7 @@ def test_run_resets_cursor_beyond_raw_log(digest_core, summary_path, caplog):
     summary_path.write_text(_line(external_summary), encoding="utf-8")
     client = FakeDigestClient("新摘要")
 
-    assert digest.run_session_digest(digest_core, client=client) is True
+    assert digest.run_session_digest(digest_core, client=client) == "ok"
     assert len(client.calls) == 1
     assert digest.load_summaries(summary_path) == [
         external_summary,
@@ -265,7 +315,7 @@ def test_s8_output_length_boundary(digest_core, summary_path, caplog, size):
     raw_cleaned = raw_cleaned[:size]
     client = FakeDigestClient(f"  <x>{raw_cleaned}</x>\n")
 
-    assert digest.run_session_digest(digest_core, client=client) is True
+    assert digest.run_session_digest(digest_core, client=client) == "ok"
     (record,) = digest.load_summaries(summary_path)
     assert len(record["text"]) == 230
     assert record["text"] == raw_cleaned[:230]
@@ -278,7 +328,7 @@ def test_s9_empty_output_is_discarded(digest_core, summary_path, caplog, text):
     _append_turns(digest_core.raw_log, 3)
     client = FakeDigestClient(text)
 
-    assert digest.run_session_digest(digest_core, client=client) is False
+    assert digest.run_session_digest(digest_core, client=client) == "error:empty_digest"
     assert summary_path.exists() == False
     assert caplog.record_tuples == [(digest.__name__, logging.WARNING, "近况摘要为空，判废")]
 
@@ -329,7 +379,7 @@ def test_s11_client_config_failure_disables_worker(digest_core, summary_path, fa
     cfg = replace(fake_config, paths=replace(fake_config.paths, memory_dir=summary_path.parent))
     digest_core.config = replace(cfg, **{section: replace(getattr(cfg, section), **{field: ""})})
 
-    assert digest.run_session_digest(digest_core) is False
+    assert digest.run_session_digest(digest_core) == "client_unavailable"
     assert summary_path.exists() == False
     assert caplog.record_tuples == [(digest.__name__, logging.WARNING, "近况摘要功能已降级关闭：客户端构造失败")]
 
@@ -373,7 +423,7 @@ def test_run_session_digest_signature():
 
 
 def test_run_is_silent_when_core_has_no_raw_log(caplog):
-    assert digest.run_session_digest(SimpleNamespace()) is False
+    assert digest.run_session_digest(SimpleNamespace()) == "disabled"
     assert caplog.records == []
 
 
@@ -383,7 +433,7 @@ def test_run_uses_explicit_raw_log_and_memory_dir(digest_core, tmp_path):
     memory_dir = tmp_path / "override"
     client = SimpleNamespace(chat=FakeDigestClient("摘要").chat)
 
-    assert digest.run_session_digest(core, client=client, raw_log=digest_core.raw_log, memory_dir=memory_dir) is True
+    assert digest.run_session_digest(core, client=client, raw_log=digest_core.raw_log, memory_dir=memory_dir) == "ok"
     assert digest.load_summaries(memory_dir / digest.SUMMARIES_FILENAME) == [
         {**_record(6, "摘要"), "ts": START + 5 * 60, "first_msg_id": 1, "model": ""}
     ]
@@ -398,7 +448,7 @@ def test_append_rereads_disk_after_model_returns(digest_core, summary_path):
         return json.dumps("新摘要", ensure_ascii=False)
 
     client = SimpleNamespace(chat=chat, model="fake-model")
-    assert digest.run_session_digest(digest_core, client=client) is True
+    assert digest.run_session_digest(digest_core, client=client) == "ok"
     assert digest.load_summaries(summary_path) == [
         intervening, {**_record(6, "新摘要"), "ts": START + 5 * 60, "first_msg_id": 1},
     ]
@@ -417,7 +467,7 @@ def test_failed_replace_preserves_original_and_cleans_temp_file(digest_core, sum
         raise OSError("simulated replacement error")
 
     monkeypatch.setattr(digest.os, "replace", fail_replace)
-    assert digest.run_session_digest(digest_core, client=FakeDigestClient()) is False
+    assert digest.run_session_digest(digest_core, client=FakeDigestClient()) == "error:write_failed"
     assert digest.append_summary(summary_path, _record(12, "另一次失败")) is None
     assert summary_path.read_bytes().decode("utf-8") == _line(previous)
     assert [path.exists() for path in temporary_paths] == [False, False]
@@ -452,27 +502,53 @@ def test_digest_command_formats_four_loaded_summaries(digest_core, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("generated,head", [
-    (True, "已生成近况摘要：\n"),
-    (False, "近况摘要未生成（user 消息不足 3 条 / 开关关闭 / 生成失败）\n"),
+@pytest.mark.parametrize("code,head", [
+    ("ok", "已生成近况摘要：\n"),
+    ("too_few_turns", "近况摘要未生成：user 消息不足 3 条\n"),
+    ("disabled", "近况摘要未生成：开关关闭\n"),
+    ("client_unavailable", "近况摘要未生成：客户端不可用\n"),
+    ("error:api_error", "近况摘要未生成：生成失败（api_error）\n"),
+    ("unexpected", "近况摘要未生成：生成失败（unexpected）\n"),
+    (None, "近况摘要未生成：生成失败（None）\n"),
 ])
-def test_digest_command_now_generates_before_display(digest_core, summary_path, monkeypatch, generated, head):
+def test_digest_command_now_generates_before_display(digest_core, summary_path, monkeypatch, code, head):
     calls = []
     digest.append_summary(summary_path, _record(3, "既有摘要"))
 
     def generate(core):
         calls.append(core)
-        if generated:
+        if code == "ok":
             digest.append_summary(summary_path, _record(6, "新摘要"))
-        return generated
+        return code
 
     monkeypatch.setattr(cli_chat, "run_session_digest", generate)
     expected = head + "- [2024-01-01 08:00] 既有摘要"
-    if generated:
+    if code == "ok":
         expected += "\n- [2024-01-01 08:00] 新摘要"
 
     assert cli_chat.digest_command(digest_core, " NOW ") == expected
     assert calls == [digest_core]
+
+
+@pytest.mark.parametrize(("code", "head"), [
+    ("quota", "近况摘要未生成：agy 配额耗尽"),
+    ("auth", "近况摘要未生成：agy 认证失效，请重新登录"),
+])
+def test_digest_now_explains_persistent_agy_failure(
+    digest_core, summary_path, monkeypatch, caplog, warning_timestamps, code, head,
+):
+    _append_turns(digest_core.raw_log, 3)
+    client = FakeDigestClient(error=LLMError("fake agy error", kind=code))
+    monkeypatch.setattr(digest, "build_digest_client", lambda config: client)
+
+    result = cli_chat.digest_command(digest_core, "now")
+    assert result.splitlines() == [head, "（还没有近况摘要）"]
+    assert "user 消息不足 3 条 / 开关关闭 / 生成失败" not in result
+    assert len(client.calls) == 1
+    assert not summary_path.exists()
+    assert caplog.record_tuples == [(digest.__name__, logging.WARNING, f"生成近况摘要失败：agy {code}")]
+    assert caplog.records[0].exc_info is None
+    assert warning_timestamps.keys() == {code}
 
 
 @contextmanager
@@ -495,7 +571,7 @@ def test_digest_accepts_json_string_payload(digest_core, summary_path):
     _append_turns(digest_core.raw_log, 3)
     client = SimpleNamespace(chat=lambda **kwargs: '"摘要"')
 
-    assert digest.run_session_digest(digest_core, client=client) is True
+    assert digest.run_session_digest(digest_core, client=client) == "ok"
     (record,) = digest.load_summaries(summary_path)
     assert record["text"] == "摘要"
 
@@ -504,7 +580,7 @@ def test_digest_rejects_list_payload(digest_core, summary_path, caplog):
     _append_turns(digest_core.raw_log, 3)
     client = SimpleNamespace(chat=lambda **kwargs: "[]")
 
-    assert digest.run_session_digest(digest_core, client=client) is False
+    assert digest.run_session_digest(digest_core, client=client) == "error:api_error"
     assert not summary_path.exists()
     assert any(record.levelno == logging.WARNING and record.name == digest.__name__ for record in caplog.records)
 
@@ -572,6 +648,119 @@ def test_idle_digest_survives_exception(digest_core, summary_path, caplog):
     stop.set()
     assert len(digest.load_summaries(summary_path)) == 1
     assert (digest.__name__, logging.WARNING, "生成近况摘要失败") in caplog.record_tuples
+
+
+def test_idle_digest_limits_auth_warning_across_twenty_polls(
+    digest_core, summary_path, monkeypatch, caplog, warning_timestamps,
+):
+    messages = _append_turns(digest_core.raw_log, 3)
+    now_ts = [messages[-1].ts + SESSION_GAP_SECONDS]
+    monkeypatch.setattr(digest, "time", SimpleNamespace(time=lambda: now_ts[0]))
+    client = FakeDigestClient(error=LLMError("fake auth failure", kind="auth"))
+    first_batch_done = threading.Event()
+    resume = threading.Event()
+    next_round_done = threading.Event()
+    idle_thread = None
+
+    def is_busy():
+        nonlocal idle_thread
+        idle_thread = threading.current_thread()
+        if len(client.calls) == 20:
+            first_batch_done.set()
+            return not resume.wait(5)
+        if len(client.calls) == 21:
+            next_round_done.set()
+            return True
+        return False
+
+    stop = start_idle_digest(
+        digest_core, is_busy=is_busy, clock=lambda: now_ts[0], poll_seconds=0.001, client=client,
+    )
+    warning = (digest.__name__, logging.WARNING, "生成近况摘要失败：agy auth")
+    try:
+        assert first_batch_done.wait(5)
+        assert len(client.calls) == 20
+        assert caplog.record_tuples == [warning]
+        assert caplog.records[0].exc_info is None
+        assert "Traceback" not in caplog.text
+        assert warning_timestamps == {"auth": now_ts[0]}
+
+        now_ts[0] += 600
+        resume.set()
+        assert next_round_done.wait(5)
+        assert len(client.calls) == 21
+        assert caplog.record_tuples == [warning, warning]
+        assert all(record.exc_info is None for record in caplog.records)
+        assert "Traceback" not in caplog.text
+        assert warning_timestamps == {"auth": now_ts[0]}
+        assert not summary_path.exists()
+    finally:
+        stop.set()
+        resume.set()
+        if idle_thread is not None:
+            idle_thread.join(5)
+
+
+def test_persistent_warning_tracks_codes_independently_and_extracts_only_reset_hint(caplog, warning_timestamps):
+    quota = LLMError("failed; stderr: 19:55 No quota. Resets at 2026-12-11T20:00:00+08:00\ninternal details")
+    auth = LLMError("failed; stderr: retry after\n  10 minutes\ninternal details")
+    digest._warn_persistent_failure("error:region", quota, now_ts=0)
+    digest._warn_persistent_failure("quota", quota, now_ts=0)
+    digest._warn_persistent_failure("quota", quota, now_ts=599)
+    digest._warn_persistent_failure("auth", auth, now_ts=599)
+    digest._warn_persistent_failure("quota", quota, now_ts=600)
+
+    quota_warning = (digest.__name__, logging.WARNING, "生成近况摘要失败：agy quota；Resets at 2026-12-11T20:00:00+08:00")
+    assert caplog.record_tuples == [
+        quota_warning, (digest.__name__, logging.WARNING, "生成近况摘要失败：agy auth；retry after 10 minutes"),
+        quota_warning,
+    ]
+    assert all(record.exc_info is None for record in caplog.records)
+    assert warning_timestamps == {"quota": 600, "auth": 599}
+
+
+def test_reset_hint_extraction_failure_does_not_break_throttling(caplog, warning_timestamps):
+    class UnprintableError(LLMError):
+        def __str__(self):
+            raise ValueError("could not render error")
+
+    error = UnprintableError("bad stderr")
+    digest._warn_persistent_failure("auth", error, now_ts=0)
+    digest._warn_persistent_failure("auth", error, now_ts=1)
+
+    assert caplog.record_tuples == [(digest.__name__, logging.WARNING, "生成近况摘要失败：agy auth")]
+    assert warning_timestamps == {"auth": 0}
+
+
+def test_idle_digest_stops_when_run_returns_disabled(digest_core, summary_path, monkeypatch, caplog):
+    messages = _append_turns(digest_core.raw_log, 3)
+    polled = threading.Event()
+    idle_thread = None
+    clock_calls = []
+    client = FakeDigestClient()
+
+    def disable_on_first_eligible_poll():
+        nonlocal idle_thread
+        idle_thread = threading.current_thread()
+        clock_calls.append(1)
+        monkeypatch.setenv("COMPANION_SESSION_DIGEST", "false")
+        polled.set()
+        return messages[-1].ts + SESSION_GAP_SECONDS
+
+    stop = start_idle_digest(digest_core, clock=disable_on_first_eligible_poll, poll_seconds=0.01, client=client)
+    try:
+        assert polled.wait(5)
+        idle_thread.join(2)
+        assert not idle_thread.is_alive()
+        assert not stop.is_set()
+        assert clock_calls == [1]
+        assert client.calls == []
+        assert not summary_path.exists()
+        assert caplog.records == []
+    finally:
+        stop.set()
+        if idle_thread is not None:
+            idle_thread.join(5)
 
 
 # ---- I5 ----
