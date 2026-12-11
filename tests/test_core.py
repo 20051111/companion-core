@@ -17,8 +17,8 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from app import cli_chat
-from app.config import OutputCfg, load_config
+from app import cli_chat, core as core_module
+from app.config import FallbackCfg, OutputCfg, load_config
 from app.context_builder import ContextBuilder
 from app.core import CompanionCore, CoreError, configure, handle_turn, sanitize_reply, split_bubbles
 
@@ -171,6 +171,145 @@ def test_generate_checks_cancel_before_llm_call(make_core):
     with pytest.raises(CoreError, match="turn cancelled"):
         core.generate(ctx, cancel=cancel)
     assert core.client.calls == 0
+
+
+class _ScriptedChat:
+    def __init__(self, *outcomes):
+        self._outcomes = iter(outcomes)
+        self.call_log = []
+
+    def chat(self, *, system_instruction, history, user_text):
+        self.call_log.append((system_instruction, tuple(history), user_text))
+        outcome = next(self._outcomes)
+        if isinstance(outcome, LLMError):
+            raise outcome
+        return outcome
+
+
+_FALLBACK_SLOT = {
+    "enabled": True, "model": "test-fallback", "endpoint": "https://example.invalid/v1",
+    "api_key": "unused-fixture-key",
+}
+
+
+def _enable_fallback(core, **overrides):
+    core.config = replace(core.config, fallback=FallbackCfg(**(_FALLBACK_SLOT | overrides)))
+
+
+def test_default_fallback_disabled_preserves_handle_turn_bytes(make_core, caplog):
+    def unexpected_clock():
+        pytest.fail("A disabled fallback must not time primary calls")
+
+    reply = " \u3000原文 |\r\n第二行\r\n\r\n第二条 \u3000"
+    fallback = FakeClient(("unused",))
+    core = make_core(replies=(reply,), fallback_client=fallback, monotonic=unexpected_clock)
+    assert core.config.fallback.enabled is False
+
+    assert [bubble.encode("utf-8") for bubble in core.handle_turn("你好")] == [
+        "原文 |\r\n第二行".encode("utf-8"), "第二条".encode("utf-8"),
+    ]
+    assert _read_jsonl(core.raw_log)[-1]["text"].encode("utf-8") == reply.encode("utf-8")
+    assert fallback.calls == 0
+    stats = core.stats()
+    assert stats["fallback_active"] == 0
+    assert all(type(value) is int for value in stats.values())
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def test_fallback_retries_when_primary_reaches_failure_limit(make_core, caplog):
+    error = LLMError("primary failed")
+    fallback = FakeClient(("兜底|||第一条", "兜底第二条"))
+    core = make_core(fallback_client=fallback, monotonic=lambda: 0.0)
+    _enable_fallback(core, max_consecutive_failures=2)
+    core.client = primary = _ScriptedChat(error, error)
+    core.raw_log.append("user", "earlier question")
+    core.raw_log.append("assistant", "earlier reply")
+
+    with pytest.raises(LLMError) as caught:
+        core.handle_turn("first failure")
+    assert caught.value is error
+    assert len(primary.call_log) == 1 and fallback.calls == 0
+    assert core.stats()["fallback_active"] == 0
+
+    # Exactly N failures: a strict > here would incorrectly raise on this turn.
+    assert core.handle_turn("retry this turn", media=["fixture.png"]) == ["兜底", "第一条"]
+    assert len(primary.call_log) == 2 and fallback.calls == 1
+    assert primary.call_log[-1][1]  # Compare a request with a nonempty history.
+    assert fallback.call_log[0] == primary.call_log[-1]
+    assert core.handle_turn("next turn") == ["兜底第二条"]
+    assert len(primary.call_log) == 2 and fallback.calls == 2
+    active = core.stats()["fallback_active"]
+    assert type(active) is int and active == 1
+    assert [(row["role"], row["text"], row["media_refs"]) for row in _read_jsonl(core.raw_log)[2:]] == [
+        ("user", "first failure", []), ("user", "retry this turn", ["fixture.png"]),
+        ("assistant", "兜底|||第一条", []), ("user", "next turn", []), ("assistant", "兜底第二条", []),
+    ]
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
+        "Main chat switched to fallback model",
+    ]
+
+
+@pytest.mark.parametrize(("elapsed", "primary_error", "switched"), [
+    (59.5, False, False), (60.0, False, False), (60.5, False, True),
+    (60.0, True, False), (60.5, True, True),
+])
+def test_fallback_uses_independent_single_call_timeout(make_core, elapsed, primary_error, switched):
+    ticks = iter((100.0, 100.0 + elapsed))
+    fallback = FakeClient(("fallback reply",))
+    core = make_core(fallback_client=fallback, monotonic=lambda: next(ticks))
+    _enable_fallback(core, timeout_seconds=60, max_consecutive_failures=2)
+    error = LLMError("primary failed")
+    core.client = primary = _ScriptedChat(error if primary_error else "primary reply")
+
+    if primary_error and not switched:
+        with pytest.raises(LLMError) as caught:
+            core.handle_turn("check timeout")
+        assert caught.value is error
+    else:
+        assert core.handle_turn("check timeout") == ["fallback reply" if switched else "primary reply"]
+    assert len(primary.call_log) == 1
+    assert fallback.call_log == (primary.call_log if switched else [])
+    assert core.stats()["fallback_active"] == int(switched)
+
+
+def test_fallback_success_resets_consecutive_primary_failures(make_core):
+    fallback = FakeClient(("fallback reply",))
+    core = make_core(fallback_client=fallback, monotonic=lambda: 0.0)
+    _enable_fallback(core, max_consecutive_failures=2)
+    error = LLMError("primary failed")
+    core.client = _ScriptedChat(error, "primary success", error, error)
+
+    with pytest.raises(LLMError):
+        core.handle_turn("first failure")
+    assert core.handle_turn("success resets streak") == ["primary success"]
+    with pytest.raises(LLMError):
+        core.handle_turn("first failure after reset")
+    assert fallback.calls == 0 and core.stats()["fallback_active"] == 0
+    assert core.handle_turn("second failure after reset") == ["fallback reply"]
+    assert fallback.calls == 1 and core.stats()["fallback_active"] == 1
+
+
+@pytest.mark.parametrize("entrypoint", ["handle_turn", "generate"])
+def test_fallback_failure_preserves_entrypoint_error_contract(make_core, entrypoint):
+    fallback_error = LLMError("fallback failed", kind="quota")
+    fallback = _ScriptedChat(fallback_error)
+    core = make_core(fallback_client=fallback, monotonic=lambda: 0.0)
+    _enable_fallback(core, max_consecutive_failures=1)
+    core.client = primary = _ScriptedChat(LLMError("primary failed"))
+
+    if entrypoint == "handle_turn":
+        with pytest.raises(LLMError) as caught:
+            core.handle_turn("chat")
+        assert caught.value is fallback_error
+        assert [(message.role, message.text) for message in core.history()] == [("user", "chat")]
+    else:
+        ctx = core.prepare("chat")
+        with pytest.raises(CoreError, match="^fallback failed$") as caught:
+            core.generate(ctx)
+        assert caught.value.__cause__ is fallback_error
+        assert core.history() == []
+    assert len(primary.call_log) == 1 and fallback.call_log == primary.call_log
+    assert core.stats()["fallback_active"] == 1
 
 
 def test_commit_writes_assistant_log_and_defers_mark_accessed(make_core):
@@ -670,22 +809,79 @@ def test_repl_cleans_the_reply_before_splitting_for_display(make_core, monkeypat
         drop_cjk_inner_spaces=True, drop_lone_pipes=True, drop_trailing_reminder=True,
     ))
     split_inputs = []
+    sanitized_inputs = []
 
     def record_split(text):
         split_inputs.append(text)
         return split_bubbles(text)
 
+    def record_sanitize(text, output_cfg):
+        sanitized_inputs.append(text)
+        return sanitize_reply(text, output_cfg)
+
     monkeypatch.setattr(cli_chat, "_interactive", False)
     monkeypatch.setattr(cli_chat, "split_bubbles", record_split)
+    monkeypatch.setattr(core_module, "sanitize_reply", record_sanitize)
+    monkeypatch.setattr(cli_chat, "sanitize_reply", record_sanitize, raising=False)
     lines = iter(["user | text", "/exit"])
     output = []
     cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append, base_window=0.0)
 
+    assert sanitized_inputs == [reply]
     assert split_inputs == ["辛苦啦|||晚安"]
     assert output == ["TA：辛苦啦", "TA：晚安"]
     assert [(row["role"], row["text"]) for row in _read_jsonl(core.raw_log)] == [
         ("user", "user | text"), ("assistant", "辛苦啦|||晚安"),
     ]
+
+
+def test_repl_displays_committed_bytes_without_dropping_second_reminder(make_core, monkeypatch):
+    core = make_core(replies=(" \u3000晚安  |||  早点睡  |||  快去休息！ ",))
+    core.config = replace(core.config, output=OutputCfg(strip_bubbles=True, drop_trailing_reminder=True))
+    commit = core.commit
+    committed = []
+    shown = []
+
+    def record_commit(ctx, reply):
+        cleaned = commit(ctx, reply)
+        committed.append(cleaned.encode("utf-8"))
+        return cleaned
+
+    def record_display(reply):
+        shown.append(reply.encode("utf-8"))
+        return split_bubbles(reply)
+
+    monkeypatch.setattr(core, "commit", record_commit)
+    monkeypatch.setattr(cli_chat, "split_bubbles", record_display)
+    monkeypatch.setattr(cli_chat, "_interactive", False)
+    lines = iter(["晚安", "/exit"])
+    output = []
+    cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append, base_window=0.0)
+
+    assistant = _read_jsonl(core.raw_log)[-1]
+    assert assistant["role"] == "assistant"
+    assert shown == committed == [assistant["text"].encode("utf-8")] == ["晚安|||早点睡".encode("utf-8")]
+    assert output == ["TA：晚安", "TA：早点睡"]
+
+
+@pytest.mark.parametrize("first_outcome", ["first fallback reply", LLMError("fallback failed")])
+def test_repl_shows_fallback_notice_once_before_turn_output(make_core, monkeypatch, first_outcome):
+    fallback = _ScriptedChat(first_outcome, "second fallback reply")
+    core = make_core(fallback_client=fallback, monotonic=lambda: 0.0)
+    _enable_fallback(core, max_consecutive_failures=1)
+    core.client = primary = _ScriptedChat(LLMError("primary failed"))
+    monkeypatch.setattr(cli_chat, "_interactive", False)
+    lines = iter(["first", "/stats", "second", "/exit"])
+    output = []
+    cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append, base_window=0.0)
+
+    first_output = "错误：fallback failed" if isinstance(first_outcome, LLMError) else "TA：first fallback reply"
+    assert sum("已切换兜底模型" in block for block in output) == 1
+    assert output[0:2] == ["系统：已切换兜底模型", first_output]
+    assert output[2].endswith("\nfallback_active: 1")
+    assert output[3:] == ["TA：second fallback reply"]
+    assert len(primary.call_log) == 1 and len(fallback.call_log) == 2
+    assert core.on_fallback is None
 
 
 def test_slash_commands_never_call_model(make_core):
@@ -1039,7 +1235,7 @@ def test_stats_output_fields(make_core):
     )
     expected = {
         "window_tokens": tokens, "active_cursor_id": 2, "memory_count": 1,
-        "memories_event": 1, "memories_glossary": 0,
+        "memories_event": 1, "memories_glossary": 0, "fallback_active": 0,
     }
     assert core.stats() == expected
     assert all(type(v) is int for v in core.stats().values())
@@ -1048,7 +1244,8 @@ def test_stats_output_fields(make_core):
     cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append, base_window=0.0)
     assert output == [
         f"window_tokens: {tokens}\nactive_cursor_id: 2\nmemory_count: 1\n"
-        "memories_event: 1; memories_glossary: 0"
+        "memories_event: 1; memories_glossary: 0\n"
+        "fallback_active: 0"
     ]
 
 
@@ -1067,7 +1264,7 @@ def test_stats_memory_channel_distribution(make_core, channels, event_count, glo
 
     assert core.stats() == {
         "window_tokens": 0, "active_cursor_id": 0, "memory_count": len(channels),
-        "memories_event": event_count, "memories_glossary": glossary_count,
+        "memories_event": event_count, "memories_glossary": glossary_count, "fallback_active": 0,
     }
 
 
@@ -1363,6 +1560,70 @@ def test_build_core_wires_real_clients(tmp_path, example_yaml_path, monkeypatch,
         assert core.client.model == "test-main"
         assert core.purify_client.model == "test-purify"
         assert core.raw_log.read_all() == []
+
+
+@pytest.fixture
+def fallback_config_path(tmp_path, example_yaml_path, monkeypatch):
+    profiles = tmp_path / "profiles"
+    _write_profiles(profiles)
+    cfg = yaml.safe_load(example_yaml_path.read_text(encoding="utf-8"))
+    cfg["purify_backend"]["kind"] = "openai"
+    cfg["paths"] = {"memory_dir": str(profiles), "db_path": str(tmp_path / "episodic.db")}
+    cfg["api_keys"].update(gemini="unused-test-key", glm="unused-test-key")
+    path = tmp_path / "config.yaml"
+
+    def blocked(*args, **kwargs):
+        pytest.fail("Building the core must not initialize an SDK, call a model or load FastEmbed")
+
+    monkeypatch.setattr("google.genai.Client", blocked)
+    monkeypatch.setattr("openai.OpenAI", blocked)
+    monkeypatch.setattr(GeminiClient, "chat", blocked)
+    monkeypatch.setattr(OpenAICompatClient, "chat", blocked)
+    monkeypatch.setattr(cli_chat, "FastEmbedEmbedder", blocked)
+
+    def write(**overrides):
+        cfg["fallback"].update(_FALLBACK_SLOT | overrides)
+        path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        return path
+
+    return write
+
+
+@pytest.mark.parametrize(("protocol", "enabled", "client_type", "endpoint_attr"), [
+    ("openai", True, OpenAICompatClient, "base_url"), ("google", True, GeminiClient, "endpoint"),
+    ("openai", False, type(None), None),
+])
+def test_build_core_wires_fallback_client(fallback_config_path, caplog, protocol, enabled, client_type, endpoint_attr):
+    path = fallback_config_path(protocol=protocol, enabled=enabled)
+    core = cli_chat.build_core(path, embedder=FakeEmbedder(8))
+    with core.store:
+        client = core.fallback_client
+        assert isinstance(client, client_type)
+        if enabled:
+            cfg = core.config.fallback
+            assert (client.model, getattr(client, endpoint_attr), client.api_key) == (cfg.model, cfg.endpoint, cfg.api_key)
+            if isinstance(client, OpenAICompatClient):
+                assert client.provider == "fallback"
+                assert client.disable_thinking_kwargs is True and client.thinking_effort is None
+        assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize("missing", ["model", "api_key", "endpoint"])
+def test_fallback_incomplete_slot_keeps_primary_with_one_warning(fallback_config_path, caplog, missing):
+    core = cli_chat.build_core(fallback_config_path(**{missing: ""}), embedder=FakeEmbedder(8))
+    with core.store:
+        assert core.fallback_client is None
+        error = LLMError("primary failed")
+        core.client = primary = _ScriptedChat(error, error, error)
+        for turn in range(3):
+            with pytest.raises(LLMError) as caught:
+                core.handle_turn(f"turn {turn}")
+            assert caught.value is error
+        assert len(primary.call_log) == 3
+        assert core.stats()["fallback_active"] == 0
+        [notice] = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert f"fallback.{missing}" in notice.getMessage()
+        assert _FALLBACK_SLOT["api_key"] not in notice.getMessage()
 
 
 @pytest.mark.parametrize("enabled", [True, False])

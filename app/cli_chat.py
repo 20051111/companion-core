@@ -25,9 +25,9 @@ if not __package__:
 
 from app.config import ConfigError, LoggingCfg, find_repo_root, load_config
 from app.context_builder import ContextBuildError, ContextBuilder, format_local_time
-from app.core import CompanionCore, CoreError, sanitize_reply, split_bubbles
+from app.core import CompanionCore, CoreError, split_bubbles
 from app.embedder import Embedder, FastEmbedEmbedder
-from app.llm import AgyCliClient, GeminiClient, LLMError, OpenAICompatClient
+from app.llm import AgyCliClient, GeminiClient, LLMError, OpenAICompatClient, build_fallback_client
 from app.memory_pager import EvictResult, MemoryPager, PURIFY_DRAIN_INTERVAL_SECONDS
 from app.rawlog import RawLog, RawLogError, RawMessage
 from app.retrieval import Hit, Retriever
@@ -85,6 +85,7 @@ def build_core(
             base_url=cfg.endpoints.glm, provider="glm",
             disable_thinking_kwargs=cfg.models.disable_thinking_kwargs,
         )
+    fallback_client = build_fallback_client(cfg)
     if embedder is None:
         embedder = FastEmbedEmbedder(cfg.models.embedding)
 
@@ -106,6 +107,7 @@ def build_core(
         return CompanionCore(
             config=cfg, raw_log=raw_log, store=store, retriever=retriever,
             context_builder=context_builder, client=client, pager=pager, purify_client=purify_client,
+            fallback_client=fallback_client,
         )
     except BaseException:
         store.close()
@@ -142,7 +144,8 @@ def format_stats(stats: dict[str, int]) -> str:
         f"window_tokens: {stats['window_tokens']}\n"
         f"active_cursor_id: {stats['active_cursor_id']}\n"
         f"memory_count: {stats['memory_count']}\n"
-        f"memories_event: {stats['memories_event']}; memories_glossary: {stats['memories_glossary']}"
+        f"memories_event: {stats['memories_event']}; memories_glossary: {stats['memories_glossary']}\n"
+        f"fallback_active: {stats['fallback_active']}"
     )
 
 
@@ -580,8 +583,7 @@ def run_repl(
             write_block(block, submitted_text=text)
 
     def on_reply(raw: str) -> None:
-        cleaned = sanitize_reply(raw, core.config.output)
-        lines = [line for bubble in split_bubbles(cleaned) for line in with_speaker(assistant_name, bubble)]
+        lines = [line for bubble in split_bubbles(raw) for line in with_speaker(assistant_name, bubble)]
         if editor is not None:
             editor.show_output("\n".join(lines) + "\n" if lines else "")
         else:
@@ -598,6 +600,8 @@ def run_repl(
     )
     just_empty = False
     original_mode = None
+    previous_on_fallback = core.on_fallback
+    core.on_fallback = lambda: emit("系统：已切换兜底模型", consume_input=False)
     try:
         if editor is not None:
             original_mode = _console.get_mode()
@@ -691,6 +695,7 @@ def run_repl(
             if editor is not None:
                 editor.close_line()
         finally:
+            core.on_fallback = previous_on_fallback
             if original_mode is not None:
                 _console.set_mode(original_mode)
 

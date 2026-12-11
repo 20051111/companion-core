@@ -217,6 +217,29 @@ def test_history_media_refs_are_ignored(fake_config):
     assert "media_refs" not in sdk.messages[1]
 
 
+@pytest.mark.parametrize("disable_thinking_kwargs", [True, False])
+def test_build_fallback_client_forwards_openai_thinking_flag(fake_config, monkeypatch, disable_thinking_kwargs):
+    from app.llm import build_fallback_client
+
+    def blocked(*args, **kwargs):
+        pytest.fail("Building the fallback must not initialize the OpenAI SDK client")
+
+    monkeypatch.setattr("openai.OpenAI", blocked)
+    cfg = replace(
+        fake_config,
+        fallback=replace(
+            fake_config.fallback, enabled=True, protocol="openai", model="test-fallback",
+            endpoint="https://example.invalid/v1", api_key="unused-fixture-key",
+        ),
+        models=replace(fake_config.models, disable_thinking_kwargs=disable_thinking_kwargs),
+    )
+    client = build_fallback_client(cfg)
+    assert isinstance(client, OpenAICompatClient)
+    assert client.api_key == cfg.fallback.api_key
+    assert client.disable_thinking_kwargs is disable_thinking_kwargs
+    assert client.thinking_effort is None
+
+
 class _SequenceSDK:
     def __init__(self, outcomes):
         self.models = SimpleNamespace(generate_content=self._generate)

@@ -270,6 +270,7 @@ def test_default_path_slash_output_is_single_block_without_prefix(make_core, def
     assert default_terminal.stream.blocks == [
         CLEAR + "window_tokens: 0\nactive_cursor_id: 0\nmemory_count: 0\n"
         "memories_event: 0; memories_glossary: 0\n"
+        "fallback_active: 0\n"
     ]
     assert default_terminal.output == []
 
@@ -541,7 +542,8 @@ def test_slash_command_barrier_precedes_stats_output(make_core, terminal, monkey
     assert events == ["barrier", "stats"]
     assert (
         CLEAR + "window_tokens: 0\nactive_cursor_id: 0\nmemory_count: 0\n"
-        "memories_event: 0; memories_glossary: 0\n" + PROMPT
+        "memories_event: 0; memories_glossary: 0\n"
+        "fallback_active: 0\n" + PROMPT
     ) in terminal.writes
 
 
