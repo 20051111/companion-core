@@ -193,6 +193,28 @@ def test_commit_writes_assistant_log_and_defers_mark_accessed(make_core):
     assert core.store.get(memory_id).access_count == 1
 
 
+@pytest.mark.parametrize(("output_cfg", "reply", "expected"), [
+    (OutputCfg(drop_trailing_reminder=True), "辛苦啦|||早点睡", "辛苦啦"),
+    (OutputCfg(), " \u3000raw|\r\n|||reply \u3000", " \u3000raw|\r\n|||reply \u3000"),
+])
+def test_commit_returns_the_reply_it_appended(make_core, output_cfg, reply, expected):
+    core = make_core()
+    core.config = replace(core.config, output=output_cfg)
+    user_text = " \u3000用户 原文|\r\n "
+    core.ingest_user(user_text)
+    before = core.raw_log.path.read_bytes()
+    ctx = core.prepare(user_text)
+
+    committed = core.commit(ctx, reply)
+    assert isinstance(committed, str)
+    assert committed.encode("utf-8") == expected.encode("utf-8")
+    assert core.raw_log.path.read_bytes().startswith(before)
+    user, assistant = _read_jsonl(core.raw_log)
+    assert (user["role"], user["text"]) == ("user", user_text)
+    assert assistant["role"] == "assistant"
+    assert assistant["text"].encode("utf-8") == expected.encode("utf-8")
+
+
 def test_commit_updates_last_prompt_like_handle_turn(make_core):
     direct = make_core("direct")
     phased = make_core("phased")
@@ -347,6 +369,7 @@ def test_sanitize_reply_drop_cjk_inner_spaces(text, expected):
     ("辛苦啦|||记得喝水", ["辛苦啦", "记得喝水"]), ("辛苦啦|||注意保暖", ["辛苦啦", "注意保暖"]),
     ("辛苦啦|||小心着凉", ["辛苦啦", "小心着凉"]), ("早点睡|||晚安", ["早点睡", "晚安"]),
     ("好|||快去吧|||早点睡", ["好", "快去吧"]), (" |||早点睡|||\u3000", ["早点睡"]),
+    ("赶紧休息|||晚安|||早点睡", ["赶紧休息", "晚安"]), ("快去吧|||早点睡", ["快去吧"]),
 ])
 def test_sanitize_reply_drop_trailing_reminder(text, expected):
     assert sanitize_reply(text, OutputCfg(drop_trailing_reminder=True)) == "|||".join(expected)
@@ -638,6 +661,31 @@ def test_evict_hook_after_reply_and_failure_isolated(make_core, caplog):
     assert failure.stats()["active_cursor_id"] > 0
     assert observed == _read_jsonl(exception.raw_log)
     assert "Memory paging failed after reply" in caplog.text
+
+
+def test_repl_cleans_the_reply_before_splitting_for_display(make_core, monkeypatch):
+    reply = " \u3000辛 苦|啦\r\n\r\n晚安|||早点睡！ "
+    core = make_core(replies=(reply,))
+    core.config = replace(core.config, output=OutputCfg(
+        drop_cjk_inner_spaces=True, drop_lone_pipes=True, drop_trailing_reminder=True,
+    ))
+    split_inputs = []
+
+    def record_split(text):
+        split_inputs.append(text)
+        return split_bubbles(text)
+
+    monkeypatch.setattr(cli_chat, "_interactive", False)
+    monkeypatch.setattr(cli_chat, "split_bubbles", record_split)
+    lines = iter(["user | text", "/exit"])
+    output = []
+    cli_chat.run_repl(core, input_fn=lambda _: next(lines), output_fn=output.append, base_window=0.0)
+
+    assert split_inputs == ["辛苦啦|||晚安"]
+    assert output == ["TA：辛苦啦", "TA：晚安"]
+    assert [(row["role"], row["text"]) for row in _read_jsonl(core.raw_log)] == [
+        ("user", "user | text"), ("assistant", "辛苦啦|||晚安"),
+    ]
 
 
 def test_slash_commands_never_call_model(make_core):
@@ -1315,6 +1363,39 @@ def test_build_core_wires_real_clients(tmp_path, example_yaml_path, monkeypatch,
         assert core.client.model == "test-main"
         assert core.purify_client.model == "test-purify"
         assert core.raw_log.read_all() == []
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_build_core_wires_turn_diagnostics(tmp_path, example_yaml_path, caplog, monkeypatch, enabled):
+    profiles = tmp_path / "profiles"
+    _write_profiles(profiles)
+    cfg = yaml.safe_load(example_yaml_path.read_text(encoding="utf-8"))
+    cfg["purify_backend"]["kind"] = "openai"
+    cfg["paths"] = {"memory_dir": str(profiles), "db_path": str(tmp_path / "episodic.db")}
+    cfg["api_keys"].update(gemini="unused-test-key", glm="unused-test-key")
+    cfg["models"].update(main_chat="test-main", fast_worker_a="test-purify")
+    cfg["logging"]["turn_diagnostics"] = enabled
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+
+    def blocked(*args, **kwargs):
+        pytest.fail("Building context must not call a model")
+
+    monkeypatch.setattr(GeminiClient, "chat", blocked)
+    monkeypatch.setattr(OpenAICompatClient, "chat", blocked)
+    caplog.set_level(logging.INFO, logger="app.context_builder")
+    core = cli_chat.build_core(path, embedder=FakeEmbedder(8))
+    with core.store:
+        assert core.context_builder._turn_diagnostics is enabled
+        for turn in (1, 2):
+            ctx = core.context_builder.build(f"offline query {turn}")
+            records = [r for r in caplog.records if r.name == "app.context_builder" and r.levelno == logging.INFO]
+            assert len(records) == (turn if enabled else 0)
+            if enabled:
+                assert json.loads(records[-1].getMessage()) == {
+                    "window_first": None, "window_last": None, "window_count": 0,
+                    "cursor": ctx.cursor, "recalled_ids": list(ctx.recalled_ids), "gap_seconds": None,
+                }
 
 
 def test_prepare_last_msg_id_matches_log_truncated_at_that_id(make_core):

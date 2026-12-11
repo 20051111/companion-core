@@ -15,7 +15,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from app.config import Config, ConfigError
-from app.llm import AgyCliClient, ChatClient
+from app.llm import AgyCliClient, ChatClient, LLMError, _agy_failure_kind
 from app.rawlog import RawMessage
 
 logger = logging.getLogger(__name__)
@@ -28,6 +28,21 @@ DIGEST_MAX_CHARS = 12000
 DIGEST_MAX_CHARS_SOFT = 230
 DIGEST_TIMEOUT_SECONDS = 60
 SUMMARIES_FILENAME = "session_summaries.jsonl"
+PERSISTENT_FAILURE_CODES = frozenset({"quota", "auth"})
+PERSIST_WARNING_INTERVAL_SECONDS = 600
+_last_persist_warning_ts: dict[str, float] = {}
+_persist_warning_lock = threading.Lock()
+_RESET_CLOCK_PATTERN = (
+    r"\b(?:\d{4}-\d{2}-\d{2}[T ])?\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?"
+    r"(?:Z|[+-]\d{2}:?\d{2}|[ \t]+(?:UTC|GMT|AM|PM))?(?!\d)"
+)
+_RESET_CLOCK = re.compile(_RESET_CLOCK_PATTERN, re.IGNORECASE)
+_RESET_HINT = re.compile(
+    r"\b(?:resets?\s+(?:at|in|after)|will\s+reset|retry\s+after)\s+(?:at\s+|in\s+)?"
+    rf"(?:{_RESET_CLOCK_PATTERN}|(?:\d+(?:\.\d+)?\s*(?:hours?|hrs?|h|minutes?|mins?|m|"
+    r"seconds?|secs?|s|am|pm)\b\s*)+)",
+    re.IGNORECASE,
+)
 
 DIGEST_JSON_SCHEMA: dict = {
     "type": "object", "additionalProperties": False, "required": ["digest"],
@@ -194,14 +209,55 @@ def _chat_with_timeout(client: ChatClient, *, timeout: float, **kwargs) -> str:
     return result
 
 
-def run_session_digest(core, *, client=None, raw_log=None, memory_dir=None) -> bool:
-    """Generate and persist one digest, if eligible. Timestamps come only from the raw log."""
+def _warn_persistent_failure(code: str, exc: LLMError, *, now_ts: float | None = None) -> None:
+    if code not in PERSISTENT_FAILURE_CODES:
+        return
+    if now_ts is None:
+        now_ts = time.time()
+    with _persist_warning_lock:
+        last_ts = _last_persist_warning_ts.get(code)
+        if last_ts is not None and now_ts - last_ts < PERSIST_WARNING_INTERVAL_SECONDS:
+            return
+        _last_persist_warning_ts[code] = now_ts
+
+    reset_hint = ""
     try:
-        if os.environ.get("COMPANION_SESSION_DIGEST", "").strip().lower() in {"0", "false"}:
-            return False
+        message, delimiter, stderr = str(exc).partition("; stderr: ")
+        detail = stderr if delimiter else message
+        match = _RESET_HINT.search(detail) or _RESET_CLOCK.search(detail)
+        if match is not None:
+            reset_hint = "；" + " ".join(match.group().split())
+    except Exception:
+        pass  # Diagnostic details must not interfere with failure handling or throttling.
+    logger.warning("生成近况摘要失败：agy %s%s", code, reset_hint)
+
+
+def _digest_failure_code(exc: Exception, *, from_model: bool = False) -> str:
+    kind = exc.kind if isinstance(exc, LLMError) else ""
+    if not kind:
+        try:
+            kind = _agy_failure_kind(str(exc))
+        except Exception:
+            pass  # Even an exception whose text cannot be rendered needs a reason code.
+    if from_model and isinstance(exc, LLMError) and kind in PERSISTENT_FAILURE_CODES:
+        _warn_persistent_failure(kind, exc)
+        return kind
+    logger.warning("生成近况摘要失败", exc_info=True)
+    return f"error:{kind or type(exc).__name__}"
+
+
+def _digest_disabled() -> bool:
+    return os.environ.get("COMPANION_SESSION_DIGEST", "").strip().lower() in {"0", "false"}
+
+
+def run_session_digest(core, *, client=None, raw_log=None, memory_dir=None) -> str:
+    """Generate and persist one eligible digest; return its outcome as a reason code."""
+    try:
+        if _digest_disabled():
+            return "disabled"
         raw_log = raw_log or getattr(core, "raw_log", None)
         if raw_log is None:
-            return False
+            return "disabled"
         messages = raw_log.read_all()
         path = Path(core.config.paths.memory_dir if memory_dir is None else memory_dir) / SUMMARIES_FILENAME
         summaries = load_summaries(path)
@@ -213,23 +269,26 @@ def run_session_digest(core, *, client=None, raw_log=None, memory_dir=None) -> b
         session = select_session(messages, last_summarized_msg_id=last_id)
         user_turns = sum(message.role == "user" for message in session)
         if user_turns < MIN_TURNS:
-            return False
+            return "too_few_turns"
         if client is None:
             try:
                 client = build_digest_client(core.config)
             except Exception:
                 logger.warning("近况摘要功能已降级关闭：客户端构造失败", exc_info=True)
-                return False
+                return "client_unavailable"
         system_instruction, history, user_text = build_digest_request(session, timezone_name=core.config.timezone)
-        raw = _chat_with_timeout(
-            client, timeout=DIGEST_TIMEOUT_SECONDS,
-            system_instruction=system_instruction, history=history, user_text=user_text,
-        )
+        try:
+            raw = _chat_with_timeout(
+                client, timeout=DIGEST_TIMEOUT_SECONDS,
+                system_instruction=system_instruction, history=history, user_text=user_text,
+            )
+        except LLMError as exc:
+            return _digest_failure_code(exc, from_model=True)
         payload = json.loads(raw)
         text = clean_digest_text(payload)
         if not text:
             logger.warning("近况摘要为空，判废")
-            return False
+            return "error:empty_digest"
         record = {
             "ts": session[-1].ts,
             "text": text,
@@ -238,10 +297,9 @@ def run_session_digest(core, *, client=None, raw_log=None, memory_dir=None) -> b
             "user_turns": user_turns,
             "model": getattr(client, "model", ""),
         }
-        return _append_summary(path, record)
-    except Exception:
-        logger.warning("生成近况摘要失败", exc_info=True)
-        return False
+        return "ok" if _append_summary(path, record) else "error:write_failed"
+    except Exception as exc:
+        return _digest_failure_code(exc)
 
 
 def format_digest(summaries: list[dict], timezone_name: str) -> str:
@@ -263,8 +321,8 @@ def start_idle_digest(
 ) -> threading.Event:
     """Start a daemon thread that digests once the log has been idle for SESSION_GAP_SECONDS.
 
-    The thread never raises: any failure is logged and the loop continues. ``stop_event.set()``
-    ends it. Idleness is measured from the last raw-log message, never from process start.
+    The thread never raises and stops when disabled or when ``stop_event.set()`` is called.
+    Idleness is measured from the last raw-log message, never from process start.
     """
     stop_event = threading.Event()
     now = clock if clock is not None else (lambda: int(time.time()))
@@ -273,15 +331,18 @@ def start_idle_digest(
     def loop() -> None:
         while not stop_event.wait(poll_seconds):
             try:
+                if _digest_disabled():
+                    return
                 if busy():
                     continue
                 raw_log = getattr(core, "raw_log", None)
                 if raw_log is None:
-                    continue
+                    return
                 messages = raw_log.read_all()
                 if not messages or now() - messages[-1].ts < SESSION_GAP_SECONDS:
                     continue
-                run_session_digest(core, client=client)
+                if run_session_digest(core, client=client) == "disabled":
+                    return
             except Exception:
                 logger.warning("空闲近况摘要失败", exc_info=True)
 

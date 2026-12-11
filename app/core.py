@@ -147,15 +147,18 @@ class CompanionCore:
         except LLMError as exc:
             raise CoreError(str(exc)) from exc
 
-    def commit(self, ctx: BuiltContext | None, reply: str) -> None:
-        """写入原始助手回复并同步补记延后的访问统计，不检查取消。"""
+    def commit(self, ctx: BuiltContext | None, reply: str) -> str:
+        """写入清洗后的助手回复并同步补记延后的访问统计，不检查取消。"""
         self._last_prompt = ctx
+        if isinstance(reply, str):
+            reply = sanitize_reply(reply, self.config.output)
         self.raw_log.append("assistant", reply)
         if ctx is not None and ctx.recalled_ids:
             try:
                 self.store.mark_accessed(list(ctx.recalled_ids), accessed_at=self._now())
             except StoreError:
                 logger.warning("deferred mark_accessed failed", exc_info=True)
+        return reply
 
     def stats(self) -> dict[str, int]:
         window = self.config.window

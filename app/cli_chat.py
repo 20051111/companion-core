@@ -25,7 +25,7 @@ if not __package__:
 
 from app.config import ConfigError, LoggingCfg, find_repo_root, load_config
 from app.context_builder import ContextBuildError, ContextBuilder, format_local_time
-from app.core import CompanionCore, CoreError, split_bubbles
+from app.core import CompanionCore, CoreError, sanitize_reply, split_bubbles
 from app.embedder import Embedder, FastEmbedEmbedder
 from app.llm import AgyCliClient, GeminiClient, LLMError, OpenAICompatClient
 from app.memory_pager import EvictResult, MemoryPager, PURIFY_DRAIN_INTERVAL_SECONDS
@@ -96,6 +96,7 @@ def build_core(
         context_builder = ContextBuilder(
             raw_log=raw_log, store=store, retriever=retriever, memory_dir=memory_dir,
             timezone_name=cfg.timezone, clock=_now,
+            turn_diagnostics=cfg.logging.turn_diagnostics,
         )
         pager = MemoryPager(
             raw_log=raw_log, store=store, embedder=embedder, client=purify_client,
@@ -206,12 +207,18 @@ def digest_command(core, argument: str) -> str:
     if argument not in {"", "now"}:
         return "用法：/digest [now]"
     summaries_path = Path(core.config.paths.memory_dir) / SUMMARIES_FILENAME
-    generated = run_session_digest(core) if argument == "now" else False
-    summaries = load_summaries(summaries_path)
+    head = ""
     if argument == "now":
-        head = "已生成近况摘要：\n" if generated else "近况摘要未生成（user 消息不足 3 条 / 开关关闭 / 生成失败）\n"
-    else:
-        head = ""
+        code = str(run_session_digest(core))
+        head = {
+            "ok": "已生成近况摘要：\n",
+            "too_few_turns": "近况摘要未生成：user 消息不足 3 条\n",
+            "disabled": "近况摘要未生成：开关关闭\n",
+            "client_unavailable": "近况摘要未生成：客户端不可用\n",
+            "quota": "近况摘要未生成：agy 配额耗尽\n",
+            "auth": "近况摘要未生成：agy 认证失效，请重新登录\n",
+        }.get(code, f"近况摘要未生成：生成失败（{code.removeprefix('error:')}）\n")
+    summaries = load_summaries(summaries_path)
     return head + format_digest(summaries, core.config.timezone)
 
 
@@ -573,7 +580,8 @@ def run_repl(
             write_block(block, submitted_text=text)
 
     def on_reply(raw: str) -> None:
-        lines = [line for bubble in split_bubbles(raw) for line in with_speaker(assistant_name, bubble)]
+        cleaned = sanitize_reply(raw, core.config.output)
+        lines = [line for bubble in split_bubbles(cleaned) for line in with_speaker(assistant_name, bubble)]
         if editor is not None:
             editor.show_output("\n".join(lines) + "\n" if lines else "")
         else:
