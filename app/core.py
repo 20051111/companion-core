@@ -6,7 +6,7 @@ import threading
 import time
 from collections.abc import Callable
 
-from app.config import Config
+from app.config import Config, OutputCfg
 from app.context_builder import BuiltContext, ContextBuildError, ContextBuilder
 from app.llm import ChatClient, LLMError
 from app.memory_pager import EvictResult, MemoryPager, PagerError, estimate_tokens
@@ -17,6 +17,8 @@ from app.store import Store, StoreError
 logger = logging.getLogger(__name__)
 
 _PROMPT_TAGS = ("soul", "user_profile", "recalled_memories", "turn_context")
+_REMINDER_PREFIXES = ("早点", "快去", "赶紧", "多穿", "回来跟我说", "回来再", "说一声", "跟我汇报", "回来汇报")
+_CJK_INNER_SPACES = re.compile(r"(?<=[\u4e00-\u9fff])[ \u3000]+(?=[\u4e00-\u9fff])")
 
 
 class CoreError(Exception):
@@ -26,6 +28,40 @@ class CoreError(Exception):
 def split_bubbles(text: str) -> list[str]:
     normalized = re.sub(r"(?:\r?\n){2,}", "|||", text)
     return [bubble for part in re.split(r"\|{3,}", normalized) if (bubble := part.strip())]
+
+
+def sanitize_reply(text: str, output_cfg: OutputCfg) -> str:
+    """Apply opted-in mechanical cleanup before persisting a reply."""
+    if not any((
+        output_cfg.strip_bubbles,
+        output_cfg.collapse_inner_newlines,
+        output_cfg.drop_lone_pipes,
+        output_cfg.drop_cjk_inner_spaces,
+        output_cfg.drop_trailing_reminder,
+    )):
+        return text
+
+    parts = []
+    # Splitting first protects all separators, including blank lines, without a sentinel
+    # that could collide with model text. The splitter also strips each original bubble.
+    for bubble in split_bubbles(text):
+        if output_cfg.collapse_inner_newlines:
+            bubble = re.sub(r"\r?\n", "", bubble)
+        if output_cfg.drop_lone_pipes:
+            bubble = bubble.replace("|", "")
+        if output_cfg.drop_cjk_inner_spaces:
+            bubble = _CJK_INNER_SPACES.sub("", bubble)
+        # Deletions can expose separators within a part (e.g. pipes across a newline).
+        parts.extend(split_bubbles(bubble))
+
+    # Rejoining stripped parts can extend a separator run at a bubble boundary.
+    bubbles = split_bubbles("|||".join(parts))
+    if output_cfg.drop_trailing_reminder and bubbles:
+        *earlier, last = bubbles
+        if earlier and last.rstrip("。！!？?～~").rstrip().startswith(_REMINDER_PREFIXES):
+            # Never remove the only nonempty bubble.
+            bubbles = earlier
+    return "|||".join(bubbles)
 
 
 class CompanionCore:
@@ -62,6 +98,9 @@ class CompanionCore:
                 history=prompt.history,
                 user_text=prompt.user_text,
             )
+            # Leave invalid return types to RawLog so its existing error path stays intact.
+            if isinstance(reply, str):
+                reply = sanitize_reply(reply, self.config.output)
             self.raw_log.append("assistant", reply)
         except (RawLogError, ContextBuildError, RetrievalError, StoreError) as exc:
             raise CoreError(str(exc)) from exc

@@ -6,6 +6,7 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
@@ -102,14 +103,16 @@ def turn_context_lines(user_text):
 _COUNTER = iter(range(1, 10_000))
 
 
-def make_builder(builder_args, rows, *, now=NOW, tz="Asia/Shanghai"):
+def make_builder(builder_args, rows, *, now=NOW, tz="Asia/Shanghai", turn_diagnostics=False):
     """A builder over a fresh log seeded with ``(role, text, ts)`` rows, whose clock returns ``now``."""
     stamps = iter(ts for _, _, ts in rows)
     # A fresh file per builder: RawLog.append only ever appends, so reusing one path would stack seeds.
     path = builder_args["raw_log"].path.with_name(f"seeded-{next(_COUNTER)}.jsonl")
     raw_log = RawLog(path, clock=lambda: next(stamps))
     messages = [raw_log.append(role, text) for role, text, _ in rows]
-    builder = ContextBuilder(**(builder_args | {"raw_log": raw_log, "timezone_name": tz, "clock": lambda: now}))
+    builder = ContextBuilder(**(builder_args | {
+        "raw_log": raw_log, "timezone_name": tz, "clock": lambda: now, "turn_diagnostics": turn_diagnostics,
+    }))
     return builder, messages
 
 
@@ -397,6 +400,7 @@ def test_build_last_msg_id_equals_physically_truncated_log_with_staggered_timest
     ]
     assert turn_context_lines(ctx.user_text) == [
         f"当前时间：{format_local_time(NOW, 'Asia/Shanghai')}",
+        f"上一条消息：{user_stamp(rows[3].ts)[1:-2]}（今天）",
         f"距上一条消息：{format_gap(NOW - rows[3].ts)}",
         PACE_REMINDER,
     ]
@@ -553,7 +557,8 @@ def test_silence_gap_threshold_boundary_in_history_and_turn_context(builder_args
     assert ctx.user_text.endswith("</turn_context>\nsecond")
     context_line = f"距上一条消息：{marker}" if marker else None
     assert turn_context_lines(ctx.user_text) == [
-        f"当前时间：{format_local_time(NOW, 'Asia/Shanghai')}", *([context_line] if context_line else []), PACE_REMINDER,
+        f"当前时间：{format_local_time(NOW, 'Asia/Shanghai')}",
+        f"上一条消息：{user_stamp(rows[1][2])[1:-2]}（今天）", *([context_line] if context_line else []), PACE_REMINDER,
     ]
     assert ("距上一条消息：" in ctx.user_text) == (offset >= GAP)
     # Make "second" a history row (append a later assistant reply): same gap, now spelled in the history.
@@ -565,7 +570,9 @@ def test_silence_gap_threshold_boundary_in_history_and_turn_context(builder_args
         ("user", f"{user_stamp(NOW)[:-2]}{history_marker}] second"),
         ("assistant", "ack"),
     ]
-    assert turn_context_lines(ctx.user_text) == [f"当前时间：{format_local_time(NOW, 'Asia/Shanghai')}", PACE_REMINDER]
+    assert turn_context_lines(ctx.user_text) == [
+        f"当前时间：{format_local_time(NOW, 'Asia/Shanghai')}", "上一条消息：12-07 12:39（今天）", PACE_REMINDER,
+    ]
 
 
 def test_turn_context_gap_line_uses_previous_row_and_threshold(builder_args):
@@ -576,11 +583,14 @@ def test_turn_context_gap_line_uses_previous_row_and_threshold(builder_args):
         ("assistant", "late reply", NOW - GAP),
     )
     builder, _ = make_builder(builder_args, ends_on_assistant, now=NOW)
-    assert turn_context_lines(builder.build("current").user_text)[1] == "距上一条消息：20 分钟"
+    assert turn_context_lines(builder.build("current").user_text)[1:3] == [
+        "上一条消息：12-07 12:19（今天）", "距上一条消息：20 分钟",
+    ]
 
     builder, _ = make_builder(builder_args, ends_on_assistant, now=NOW - 1)
     assert turn_context_lines(builder.build("current").user_text) == [
-        f"当前时间：{format_local_time(NOW - 1, 'Asia/Shanghai')}", PACE_REMINDER,
+        f"当前时间：{format_local_time(NOW - 1, 'Asia/Shanghai')}",
+        "上一条消息：12-07 12:19（今天）", PACE_REMINDER,
     ]
 
     # Window of a single user row (that row *is* the input) and empty window: no previous row → no line.
@@ -589,6 +599,77 @@ def test_turn_context_gap_line_uses_previous_row_and_threshold(builder_args):
         ctx = builder.build("current")
         assert ctx.history == []
         assert turn_context_lines(ctx.user_text) == [f"当前时间：{format_local_time(NOW, 'Asia/Shanghai')}", PACE_REMINDER]
+
+
+@pytest.mark.parametrize(("now", "prev", "expected_anchor", "gap_line"), [
+    ("2025-12-07T00:10:00+08:00", "2025-12-07T00:09:00+08:00", "12-07 00:09（今天）", None),
+    ("2025-12-07T00:10:00+08:00", "2025-12-06T23:55:00+08:00", "12-06 23:55（昨天）", None),
+    ("2025-12-07T00:10:00+08:00", "2025-12-04T23:55:00+08:00", "12-04 23:55（3 天前）", "48 小时 15 分钟"),
+    ("2025-12-07T00:10:00+08:00", "2025-12-07T00:11:00+08:00", "12-07 00:11", None),
+    ("2026-01-01T00:10:00+08:00", "2025-12-31T23:50:00+08:00", "12-31 23:50", "20 分钟"),
+    ("2025-12-07T00:10:00+08:00", None, None, None),
+], ids=["today", "yesterday", "three-local-days", "clock-rollback", "year-boundary", "first-turn"])
+def test_turn_context_previous_message_local_day(builder_args, now, prev, expected_anchor, gap_line):
+    now_ts = int(datetime.fromisoformat(now).timestamp())
+    rows = [("user", "current", now_ts)]
+    if prev is not None:
+        rows.insert(0, ("assistant", "previous", int(datetime.fromisoformat(prev).timestamp())))
+    builder, _ = make_builder(builder_args, rows, now=now_ts)
+    ctx = builder.build("current")
+
+    expected_lines = [f"当前时间：{format_local_time(now_ts, 'Asia/Shanghai')}"]
+    if expected_anchor is not None:
+        expected_lines.append(f"上一条消息：{expected_anchor}")
+    if gap_line is not None:
+        expected_lines.append(f"距上一条消息：{gap_line}")
+    assert turn_context_lines(ctx.user_text) == [*expected_lines, PACE_REMINDER]
+    assert ctx.system_instruction.encode("utf-8") == f"<soul>\n{SOUL}\n</soul>\n<user_profile>\n{USER}\n</user_profile>".encode("utf-8")
+
+
+@pytest.mark.parametrize(("cursor", "expected_window", "gap_seconds"), [
+    (1, (2, 3), 901), (4, (), None),
+])
+def test_turn_diagnostics_logs_one_json_record_without_changing_prompt(
+    builder_args, store, embedder, monkeypatch, caplog, cursor, expected_window, gap_seconds,
+):
+    memory_id = add_matching_memory(store, embedder)
+    store.set_active_cursor(cursor)
+    raw_log = builder_args["raw_log"]
+    stamps = iter((NOW - 1200, NOW - 901, NOW - 150, NOW - 140))
+    raw_log = RawLog(raw_log.path, clock=lambda: next(stamps))
+    for role, text in (("user", "past"), ("assistant", "answer"), ("user", QUERY), ("assistant", "after cut")):
+        raw_log.append(role, text)
+    args = builder_args | {"raw_log": raw_log}
+    old_log = raw_log.path.read_bytes()
+    log_spy = Mock(wraps=context_builder.logger)
+    monkeypatch.setattr(context_builder, "logger", log_spy)
+    caplog.set_level(logging.INFO, logger="app.context_builder")
+
+    disabled = ContextBuilder(**args).build(QUERY, mark_accessed=False, last_msg_id=3)
+    assert log_spy.mock_calls == []
+    assert not caplog.records
+    builder = ContextBuilder(**args, turn_diagnostics=True)
+    for turn in (1, 2):
+        enabled = builder.build(QUERY, mark_accessed=False, last_msg_id=3)
+        assert enabled == disabled  # The full prompt and metadata are unchanged.
+        assert enabled.window_msg_ids == expected_window and enabled.recalled_ids == (memory_id,)
+        assert len(log_spy.mock_calls) == len(caplog.records) == turn
+        record = caplog.records[-1]
+        assert record.name == "app.context_builder" and record.levelno == logging.INFO
+        message = record.getMessage()
+        assert len(message.splitlines()) == 1
+        assert json.loads(message) == {
+            "window_first": expected_window[0] if expected_window else None,
+            "window_last": expected_window[-1] if expected_window else None,
+            "window_count": len(expected_window),
+            "cursor": cursor,
+            "recalled_ids": list(enabled.recalled_ids),
+            "gap_seconds": gap_seconds,
+        }
+        for ctx in (enabled, disabled):
+            assert '"window_count"' not in ctx.user_text + ctx.system_instruction
+    assert raw_log.path.read_bytes() == old_log
+    assert store.get(memory_id).access_count == 0
 
 
 def test_history_prefix_is_invariant_to_now_but_turn_context_is_not(builder_args):
@@ -625,10 +706,12 @@ def test_pace_reminder_placement_and_static_documents_are_not_escaped(builder_ar
     ctx = builder.build(text)
 
     lines = turn_context_lines(ctx.user_text)
-    assert len(lines) == 3
-    assert lines[0] == f"当前时间：{format_local_time(NOW, 'Asia/Shanghai')}"
-    assert lines[1] == "距上一条消息：2 小时 30 分钟"  # prev = window[-1] (assistant), gap 150 min
-    assert lines[-1] == PACE_REMINDER
+    assert lines == [
+        f"当前时间：{format_local_time(NOW, 'Asia/Shanghai')}",
+        "上一条消息：12-07 10:09（今天）",
+        "距上一条消息：2 小时 30 分钟",  # prev = window[-1] (assistant), gap 150 min
+        PACE_REMINDER,
+    ]
     turn_context = ctx.user_text.split("<turn_context>\n", 1)[1].split("\n</turn_context>", 1)[0]
     assert turn_context.endswith("\n" + PACE_REMINDER) and PACE_REMINDER in turn_context
     assert ctx.user_text.index("当前时间：") < ctx.user_text.index(PACE_REMINDER) < ctx.user_text.index("</turn_context>")
