@@ -305,6 +305,25 @@ class Store:
             conn.rollback()
             raise StoreError(f"cannot delete memory: {exc}") from exc
 
+    def get_state(self, key: str) -> str | None:
+        if not isinstance(key, str) or not key:
+            raise StoreError("state key must be a non-empty string")
+        row = self._require_open().execute("SELECT value FROM system_state WHERE key = ?", (key,)).fetchone()
+        return None if row is None else row[0]
+
+    def set_state(self, key: str, value: str) -> None:
+        if not isinstance(key, str) or not key:
+            raise StoreError("state key must be a non-empty string")
+        if not isinstance(value, str):
+            raise StoreError("state value must be a string")
+        conn = self._require_open()
+        try:
+            conn.execute("INSERT OR REPLACE INTO system_state (key, value) VALUES (?, ?)", (key, value))
+            conn.commit()
+        except sqlite3.Error as exc:
+            conn.rollback()
+            raise StoreError(f"cannot set state: {exc}") from exc
+
     def set_active_cursor(self, k: int) -> None:
         if isinstance(k, bool) or not isinstance(k, int) or k < 0:
             raise StoreError("active cursor must be a non-negative integer")

@@ -9,6 +9,7 @@ import importlib
 import importlib.util
 import keyword
 import logging
+import math
 import os
 import re
 import stat
@@ -45,6 +46,31 @@ class ModDeclaration:
     name: str
     module: str
     snapshot_exclude: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TurnInfo:
+    msg_ids: tuple[int, ...]
+    text: str
+    now: int
+
+
+@dataclass(frozen=True, slots=True)
+class GateSignal:
+    state: str
+    wake_at: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OutboundMessage:
+    text: str
+    media: tuple[str, ...] = ()
+
+
+GATE_SLEEPING = "sleeping"          # 唯一会触发拦截的 state
+MAX_DYNAMIC_BLOCKS = 4              # 挂钩 2 块数上限（模块常量，不进 config）
+MAX_DYNAMIC_BLOCK_CHARS = 2000      # 挂钩 2 单块长度上限（模块常量，不进 config）
+PENDING_INBOX_KEY = "pending_inbox" # system_state 键：推理闸门未回复水位
 
 
 class ReadOnlyView(Protocol):
@@ -323,6 +349,84 @@ class ModHost:
             logger.error("mod_host: rejected file for %s: %s", _label(name), _label(relative))
             return False
         return True
+
+    def call_hook(self, name: str, *args: object, default: object | None = None) -> tuple[object, ...]:
+        if not self._config.mod_host.enabled:
+            return ()
+        results = []
+        for mod_name, module in self._modules.items():
+            callback = getattr(module, name, None)
+            if not callable(callback):
+                continue
+            result = call(f"mods.{mod_name}.{name}", callback, *args, default=default)
+            if result is not None:
+                results.append(result)
+        return tuple(results)
+
+    def collect_dynamic_blocks(self, turn: TurnInfo) -> tuple[str, ...]:
+        if not self._config.mod_host.enabled or not self._config.mod_host.inject_enabled:
+            return ()
+        blocks = []
+        for result in self.call_hook("dynamic_blocks", turn):
+            if not isinstance(result, tuple) or any(not isinstance(block, str) for block in result):
+                logger.warning("mod_host: dynamic_blocks must return a tuple of strings")
+                continue
+            for block in result:
+                if len(blocks) >= MAX_DYNAMIC_BLOCKS:
+                    break
+                if block.strip():
+                    blocks.append(block[:MAX_DYNAMIC_BLOCK_CHARS])
+        return tuple(blocks)
+
+    def gate_decision(self, turn: TurnInfo) -> bool:
+        if not self._config.mod_host.enabled or not self._config.mod_host.gate_enabled:
+            return True
+        return not any(
+            isinstance(signal, GateSignal) and signal.state == GATE_SLEEPING
+            for signal in self.call_hook("gate_signal", turn)
+        )
+
+    def collect_outbound(self) -> tuple[OutboundMessage, ...]:
+        if not self._config.mod_host.enabled:
+            return ()
+        messages = []
+        for result in self.call_hook("poll_outbound"):
+            if not isinstance(result, tuple) or any(not isinstance(item, OutboundMessage) for item in result):
+                logger.warning("mod_host: poll_outbound must return a tuple of OutboundMessage")
+                continue
+            if any(item.media for item in result):
+                logger.warning("mod_host: outbound media is reserved")
+                continue
+            messages.extend(result)
+        return tuple(messages)
+
+    def scheduled_jobs(self) -> tuple[tuple[float, Callable[[], None]], ...]:
+        if not self._config.mod_host.enabled:
+            return ()
+        jobs = []
+        for result in self.call_hook("scheduled_jobs"):
+            if not isinstance(result, tuple):
+                logger.warning("mod_host: invalid scheduled job rejected")
+                continue
+            for item in result:
+                if isinstance(item, tuple) and len(item) == 2:
+                    interval, callback = item
+                    if isinstance(interval, (int, float)) and not isinstance(interval, bool) and callable(callback):
+                        try:
+                            seconds = float(interval)
+                        except OverflowError:
+                            seconds = math.inf
+                        if math.isfinite(seconds) and seconds > 0:
+                            jobs.append((seconds, callback))
+                            continue
+                logger.warning("mod_host: invalid scheduled job rejected")
+        return tuple(jobs)
+
+    def capabilities(self) -> frozenset[str]:
+        return frozenset()
+
+    def has(self, name: str) -> bool:
+        return False
 
     def read_mod_file(self, name: str, relative: str) -> bytes | None:
         try:

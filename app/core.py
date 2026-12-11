@@ -5,6 +5,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from typing import Any
 
 from app.config import Config, OutputCfg
 from app.context_builder import BuiltContext, ContextBuildError, ContextBuilder
@@ -79,7 +80,12 @@ class CompanionCore:
         clock: Callable[[], int] | None = None,
         fallback_client: ChatClient | None = None,
         monotonic: Callable[[], float] | None = None,
+        gate: Callable[[Any], bool] | None = None,
+        inject: Callable[[Any], tuple[str, ...]] | None = None,
     ) -> None:
+        self.gate = gate
+        self.inject = inject
+        self.injected_blocks: tuple[str, ...] = ()
         self.config = config
         self.raw_log = raw_log
         self.store = store
@@ -164,11 +170,13 @@ class CompanionCore:
         last_msg_id: int | None = None,
     ) -> BuiltContext | None:
         """为一批消息拼装提示词，取消已置位时返回 None。"""
+        blocks, self.injected_blocks = self.injected_blocks, ()
         if cancel is not None and cancel.is_set():
             return None
         try:
+            extra = {"injected_blocks": blocks} if blocks else {}
             ctx = self.context_builder.build(
-                joined_query, mark_accessed=mark_accessed, last_msg_id=last_msg_id,
+                joined_query, mark_accessed=mark_accessed, last_msg_id=last_msg_id, **extra,
             )
         except (ContextBuildError, RetrievalError, StoreError) as exc:
             raise CoreError(str(exc)) from exc

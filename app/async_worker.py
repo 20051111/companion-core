@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from app import session_digest
+from app.config import AsyncWorkerCfg
 from app.llm import ChatClient, LLMError
 
 if TYPE_CHECKING:
@@ -34,6 +36,7 @@ _REDLINE_RULES = (
 _COMMIT_MESSAGE = "chore: memory auto-commit"
 _GIT_TIMEOUT_SECONDS = 30
 _NS_PER_SECOND = 1_000_000_000
+MOD_JOB_MIN_INTERVAL_SECONDS = 1.0
 
 
 def scan_redline(text: str) -> str | None:
@@ -88,21 +91,46 @@ class RedlineGuardClient:
 class AsyncWorker:
     """Run pending drain, idle digest, and memory auto-commit in one daemon loop."""
 
+    _ignored_jobs_warning_lock = threading.Lock()
+    _ignored_jobs_warned = False
+
     def __init__(
         self, core: CompanionCore, *, is_busy: Callable[[], bool] | None = None,
         clock: Callable[[], int] | None = None, digest_client: ChatClient | None = None,
     ) -> None:
         self._core = core
-        self._cfg = core.config.async_worker
+        self._cfg = getattr(core.config, "async_worker", None) or AsyncWorkerCfg()
         self._busy = is_busy if is_busy is not None else lambda: False
         self._now = clock if clock is not None else lambda: int(time.time())
         self._digest_client = RedlineGuardClient(digest_client) if digest_client is not None else None
         self._stop_event = threading.Event()
         self._start_lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._mod_jobs: list[tuple[int, Callable[[], None]]] = []
+
+    @property
+    def mod_job_count(self) -> int:
+        return len(self._mod_jobs)
+
+    def register_mod_job(self, interval: float, callback: Callable[[], None]) -> bool:
+        """Queue a mod job for worker startup; invalid registrations have no effect."""
+        if (
+            isinstance(interval, bool) or not isinstance(interval, (int, float))
+            or (isinstance(interval, float) and not math.isfinite(interval))
+            or interval < MOD_JOB_MIN_INTERVAL_SECONDS or not callable(callback)
+        ):
+            return False
+        numerator, denominator = interval.as_integer_ratio()
+        self._mod_jobs.append((numerator * _NS_PER_SECOND // denominator, callback))
+        return True
 
     def start(self) -> None:
         if not self._cfg.enabled:
+            if self._mod_jobs:
+                with AsyncWorker._ignored_jobs_warning_lock:
+                    if not AsyncWorker._ignored_jobs_warned:
+                        AsyncWorker._ignored_jobs_warned = True
+                        logger.warning("mod scheduled jobs ignored: async_worker.enabled=false")
             return
         with self._start_lock:
             if self._thread is not None or self._stop_event.is_set():
@@ -170,6 +198,16 @@ class AsyncWorker:
         digest_ns = session_digest.DIGEST_IDLE_POLL_SECONDS * _NS_PER_SECOND
         git_ns = self._cfg.git_commit_interval_seconds * _NS_PER_SECOND
         next_drain, next_digest, next_git = now, now + digest_ns, now + git_ns
+        host = getattr(self._core, "mod_host", None)
+        if host is not None:
+            try:
+                jobs = host.scheduled_jobs()
+            except Exception:
+                logger.warning("mod scheduled jobs unavailable")
+            else:
+                for interval, callback in jobs:
+                    self.register_mod_job(interval, callback)
+        schedule = [(now + interval, interval, callback) for interval, callback in self._mod_jobs]
         while not self._stop_event.is_set():
             if time.monotonic_ns() >= next_drain:
                 try:
@@ -194,6 +232,17 @@ class AsyncWorker:
             deadline = min(next_drain, next_git)
             if next_digest is not None:
                 deadline = min(deadline, next_digest)
+            for index, (next_job, interval, callback) in enumerate(schedule):
+                if self._stop_event.is_set():
+                    return
+                if time.monotonic_ns() >= next_job:
+                    try:
+                        callback()
+                    except Exception:
+                        logger.warning("mod scheduled job failed")
+                    next_job += interval
+                    schedule[index] = (next_job, interval, callback)
+                deadline = min(deadline, next_job)
             remaining = max(0, deadline - time.monotonic_ns())
             wait_ns = min(remaining, int(threading.TIMEOUT_MAX) * _NS_PER_SECOND)
             if self._stop_event.wait(wait_ns / _NS_PER_SECOND):

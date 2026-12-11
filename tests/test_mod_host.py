@@ -421,3 +421,286 @@ def test_mod_host_source_discipline(repo_root):
     for forbidden in ("print(", "threading", "subprocess", "multiprocessing", "basicconfig", "loguru", "structlog",
                       "bge-m3", "baai", "cl100k_base", "35k", "minimax-m4", "hydrogen", "gemini-", "glm-5"):
         assert forbidden not in source
+
+
+@pytest.fixture
+def hook_host(make_host, tmp_path):
+    def build(x, y=None, **flags):
+        _source(tmp_path, text=x)
+        declarations = {"x": _ENABLED}
+        if y is not None:
+            _source(tmp_path, "y/__init__.py", text=y)
+            declarations["y"] = {"enabled": True, "module": "mods.y"}
+        return make_host(declarations=declarations, extra_cfg=flags)
+
+    return build
+
+
+@pytest.fixture
+def turn_info():
+    return mod_host.TurnInfo((1, 2), "hello", 42)
+
+
+def test_b52_S1_disabled_hooks_do_not_look_up_callbacks(make_host, turn_info, monkeypatch, caplog):
+    class UnexpectedLookup:
+        def __getattr__(self, name):
+            pytest.fail(f"disabled host looked up {name}")
+
+    host = make_host(enabled=False, extra_cfg={"gate_enabled": True, "inject_enabled": True})
+    monkeypatch.setitem(host._modules, "x", UnexpectedLookup())
+    assert host.call_hook("on_turn_start", turn_info) == ()
+    assert host.collect_dynamic_blocks(turn_info) == ()
+    assert host.gate_decision(turn_info) is True
+    assert host.collect_outbound() == ()
+    assert host.scheduled_jobs() == ()
+    assert host.capabilities() == frozenset()
+    assert host.has("x") is False
+    assert not caplog.records
+
+
+def test_b52_S2_dispatch_skips_missing_and_noncallable_hooks(hook_host, turn_info, monkeypatch, caplog):
+    host = hook_host(
+        "calls = []\ndef on_turn_start(turn):\n    calls.append(turn)\n    return 0\n",
+        "on_turn_end = 'not callable'\n",
+    )
+    x, y = sys.modules["mods.x"], sys.modules["mods.y"]
+    assert host.call_hook("on_turn_start", turn_info, default="fallback") == (0,)
+    assert not hasattr(y, "on_turn_start")
+    assert x.calls == [turn_info]
+    assert host.call_hook("on_turn_end", turn_info, default="fallback") == ()
+    monkeypatch.setattr(y, "on_turn_start", lambda turn: None, raising=False)
+    assert host.call_hook("on_turn_start", turn_info, default="fallback") == (0,)
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("default", [None, "fallback"])
+def test_b52_S2_callback_failure_does_not_prevent_next_mod(hook_host, turn_info, caplog, default):
+    host = hook_host(
+        "def on_turn_start(turn):\n    raise ValueError('fixture error')\n",
+        "calls = []\ndef on_turn_start(turn):\n    calls.append(turn)\n    return 'next'\n",
+    )
+    assert host.call_hook("on_turn_start", turn_info, default=default) == (
+        ("next",) if default is None else (default, "next")
+    )
+    assert sys.modules["mods.y"].calls == [turn_info]
+    records = _records(caplog, logging.ERROR)
+    assert len(records) == 1 and records[0].exc_info is not None
+    assert "mods.x.on_turn_start" in records[0].getMessage()
+
+
+def test_b52_S3_dynamic_injection_disabled(hook_host, turn_info, caplog):
+    host = hook_host("def dynamic_blocks(turn):\n    raise AssertionError('unexpected call')\n")
+    assert host.collect_dynamic_blocks(turn_info) == ()
+    assert not caplog.records
+
+
+def test_b52_S3_dynamic_blocks_keep_plain_text_and_enforce_global_limits(hook_host, turn_info, caplog):
+    long_block = "长" * (mod_host.MAX_DYNAMIC_BLOCK_CHARS + 1)
+    host = hook_host(
+        f"def dynamic_blocks(turn): return ('  <raw>&  ', '  \\t', {long_block!r})\n",
+        "def dynamic_blocks(turn): return ('three', 'four', 'excess')\n",
+        inject_enabled=True,
+    )
+    blocks = host.collect_dynamic_blocks(turn_info)
+    assert blocks == ("  <raw>&  ", long_block[:mod_host.MAX_DYNAMIC_BLOCK_CHARS], "three", "four")
+    assert len(blocks) == mod_host.MAX_DYNAMIC_BLOCKS
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("expression", ["['list']", "('valid element', 42)"])
+def test_b52_S3_invalid_dynamic_result_discarded_as_a_unit(hook_host, turn_info, caplog, expression):
+    host = hook_host(
+        f"def dynamic_blocks(turn): return {expression}\n",
+        "def dynamic_blocks(turn): return ('other mod',)\n",
+        inject_enabled=True,
+    )
+    assert host.collect_dynamic_blocks(turn_info) == ("other mod",)
+    assert [record.getMessage() for record in _records(caplog, logging.WARNING)] == [
+        "mod_host: dynamic_blocks must return a tuple of strings",
+    ]
+
+
+def test_b52_S4_lifecycle_hooks_and_mod_source_discipline(hook_host, turn_info, repo_root, tmp_path):
+    host = hook_host(
+        "def on_turn_start(turn): return turn.msg_ids\n"
+        "def on_turn_end(turn): return turn.text\n"
+        "def on_session_end(): return 'session ended'\n"
+        "def on_process_start(): return 'process started'\n"
+        "def on_process_stop(): return 'process stopped'\n",
+        "",
+    )
+    assert host.call_hook("on_turn_start", turn_info) == (turn_info.msg_ids,)
+    assert host.call_hook("on_turn_end", turn_info) == (turn_info.text,)
+    assert host.call_hook("on_session_end") == ("session ended",)
+    assert host.call_hook("on_process_start") == ("process started",)
+    assert host.call_hook("unknown_lifecycle_hook") == ()
+    for root in (repo_root, tmp_path):
+        for path in (root / "mods").rglob("*.py"):
+            source = path.read_text(encoding="utf-8").lower()
+            assert all(name not in source for name in ("threading", "subprocess", "multiprocessing")), path
+
+
+def test_b52_S5_collects_valid_outbound_in_mod_order(hook_host, caplog):
+    import_message = "from app.mod_host import OutboundMessage\n"
+    host = hook_host(
+        import_message + "def poll_outbound(): return (OutboundMessage('first'), OutboundMessage('second'))\n",
+        import_message + "def poll_outbound(): return (OutboundMessage('third'),)\n",
+    )
+    assert host.collect_outbound() == tuple(mod_host.OutboundMessage(text) for text in ("first", "second", "third"))
+    assert not caplog.records
+
+
+@pytest.mark.parametrize(("expression", "warning"), [
+    ("(OutboundMessage('first'), OutboundMessage('second', ('image.png',)))", "outbound media is reserved"),
+    ("[OutboundMessage('first')]", "poll_outbound must return a tuple of OutboundMessage"),
+    ("(OutboundMessage('first'), 'bad item')", "poll_outbound must return a tuple of OutboundMessage"),
+])
+def test_b52_S5_rejects_entire_invalid_outbound_result(hook_host, caplog, expression, warning):
+    host = hook_host(
+        f"from app.mod_host import OutboundMessage\ndef poll_outbound(): return {expression}\n",
+    )
+    assert host.collect_outbound() == ()
+    assert [record.getMessage() for record in _records(caplog, logging.WARNING)] == [f"mod_host: {warning}"]
+
+
+@pytest.mark.parametrize("expression", [
+    "(0, fn)", "(-1, fn)", "(True, fn)", "('2', fn)", "(float('nan'), fn)",
+    "(float('inf'), fn)", "(10**400, fn)", "(2, None)", "[2, fn]", "(2, fn, fn)",
+])
+def test_b52_S6_invalid_job_does_not_discard_valid_jobs(hook_host, caplog, expression):
+    host = hook_host(f"def fn(): pass\ndef scheduled_jobs(): return ((1.5, fn), {expression}, (2, fn))\n")
+    fn = sys.modules["mods.x"].fn
+    jobs = host.scheduled_jobs()
+    assert jobs == ((1.5, fn), (2.0, fn))
+    assert all(type(interval) is float for interval, _ in jobs)
+    assert [record.getMessage() for record in _records(caplog, logging.WARNING)] == [
+        "mod_host: invalid scheduled job rejected",
+    ]
+
+
+def test_b52_S6_rejects_non_tuple_job_result(hook_host, caplog):
+    host = hook_host("def fn(): pass\ndef scheduled_jobs(): return [(1.5, fn)]\n")
+    assert host.scheduled_jobs() == ()
+    assert [record.getMessage() for record in _records(caplog, logging.WARNING)] == [
+        "mod_host: invalid scheduled job rejected",
+    ]
+
+
+@pytest.mark.parametrize(("expression", "allowed"), [
+    ("GateSignal('sleeping', wake_at=99)", False),
+    ("GateSignal('awake')", True),
+    ("None", True),
+    ("'sleeping'", True),
+])
+def test_b52_S7_only_a_sleeping_signal_blocks(hook_host, turn_info, caplog, expression, allowed):
+    host = hook_host(
+        f"from app.mod_host import GateSignal\ndef gate_signal(turn): return {expression}\n",
+        "from app.mod_host import GateSignal\ndef gate_signal(turn): return GateSignal('awake')\n",
+        gate_enabled=True,
+    )
+    assert host.gate_decision(turn_info) is allowed
+    assert not caplog.records
+
+
+def test_b52_S7_gate_failure_is_fail_open(hook_host, turn_info, caplog):
+    host = hook_host("def gate_signal(turn):\n    raise ValueError('fixture error')\n", gate_enabled=True)
+    assert host.gate_decision(turn_info) is True
+    records = _records(caplog, logging.ERROR)
+    assert len(records) == 1 and records[0].exc_info is not None
+
+
+def test_b52_S7_gate_disabled_does_not_call_mod(hook_host, turn_info, caplog):
+    host = hook_host("def gate_signal(turn):\n    raise AssertionError('unexpected call')\n", gate_enabled=False)
+    assert host.gate_decision(turn_info) is True
+    assert not caplog.records
+
+
+def test_b52_S9_capabilities_are_only_reserved(hook_host, repo_root, caplog):
+    host = hook_host("def capabilities(): return frozenset({'x'})\n")
+    assert host.capabilities() == frozenset()
+    assert host.has("x") is False
+    assert not (repo_root / "app/capabilities.py").exists()
+    public = {name for name, _ in inspect.getmembers(mod_host.ModHost, inspect.isfunction) if not name.startswith("_")}
+    assert {name for name in public if re.match(r"(write|save|update|delete|set_|remove|put_|append)", name)} == {"write_mod_file"}
+    assert not caplog.records
+
+
+def test_b52_store_generic_state_round_trip_and_cursor_independence(tmp_path):
+    from app.store import Store, StoreError
+
+    path = tmp_path / "state.db"
+    key = mod_host.PENDING_INBOX_KEY
+    with Store(path, categories=("fact",)) as store:
+        assert store.get_state(key) is None
+        assert store.get_active_cursor() == 0
+        store.set_active_cursor(7)
+        store.set_state(key, "first")
+        assert store.get_state(key) == "first"
+        store.set_state(key, "")
+        assert store.get_state(key) == ""
+        assert store.get_active_cursor() == 7
+        store.set_active_cursor(8)
+        assert store.get_state(key) == ""
+        for invalid_key in ("", 42):
+            with pytest.raises(StoreError, match="^state key must be a non-empty string$"):
+                store.get_state(invalid_key)
+            with pytest.raises(StoreError, match="^state key must be a non-empty string$"):
+                store.set_state(invalid_key, "first")
+        with pytest.raises(StoreError, match="^state value must be a string$"):
+            store.set_state(key, 42)
+    with Store(path, categories=("fact",)) as store:
+        assert store.get_state(key) == ""
+        assert store.get_active_cursor() == 8
+
+
+def _enabled_guard_names(tree):
+    import ast
+
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "ModHost":
+            for method in node.body:
+                if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                if any(
+                    isinstance(item, ast.Attribute)
+                    and item.attr == "enabled"
+                    and isinstance(item.value, ast.Attribute)
+                    and item.value.attr == "mod_host"
+                    for item in ast.walk(method)
+                ):
+                    names.add(method.name)
+    return names
+
+
+def test_b52_S1_every_hook_entry_guards_on_enabled(repo_root):
+    import ast
+
+    tree = ast.parse((repo_root / "app/mod_host.py").read_text(encoding="utf-8"))
+    expected = {
+        "call_hook", "collect_dynamic_blocks", "gate_decision", "collect_outbound", "scheduled_jobs",
+        "active_window", "last_recalled", "system_state",
+    }
+    assert expected <= _enabled_guard_names(tree)
+    mod_host_class = next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == "ModHost")
+    method_names = {node.name for node in mod_host_class.body if isinstance(node, ast.FunctionDef)}
+    assert {"call_hook", "collect_dynamic_blocks", "gate_decision", "collect_outbound", "scheduled_jobs"} <= method_names
+
+
+def test_b52_S1_removing_any_enabled_guard_is_detected():
+    import ast
+
+    guarded = ast.parse("""
+class ModHost:
+    def gate_decision(self):
+        if not self._config.mod_host.enabled:
+            return True
+""")
+    unguarded = ast.parse("""
+class ModHost:
+    def gate_decision(self):
+        if not self._config.mod_host.gate_enabled:
+            return True
+""")
+    assert "gate_decision" in _enabled_guard_names(guarded)
+    assert "gate_decision" not in _enabled_guard_names(unguarded)

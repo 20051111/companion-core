@@ -1,14 +1,25 @@
 """Offline tests of the Windows REPL line editor; no real console or key reads."""
 
+import inspect
 import io
+import logging
 import os
 import threading
+from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+import yaml
 
 from app import cli_chat
+from app.config import AsyncWorkerCfg
 from app.core import CoreError
+from app.embedder import FakeEmbedder
+from app.llm import ChatClient, FakeClient, GeminiClient, OpenAICompatClient
+from app.mod_host import BackendRegistry
+from app.rawlog import RawLogError
+from app.store import StoreError
 from tests.test_core import _BlockingFirstChat, make_core  # noqa: F401
 
 CLEAR = "\r\033[2K"
@@ -852,3 +863,229 @@ def test_digest_now_reports_generated_summary(make_core, default_terminal, monke
 
 def test_digest_with_invalid_argument_reports_usage(make_core, default_terminal):
     assert _run_digest_command(make_core(), default_terminal, "/digest bad") == "用法：/digest [now]"
+
+
+@pytest.fixture
+def mod_config_path(tmp_path, example_yaml_path, monkeypatch):
+    cfg = yaml.safe_load(example_yaml_path.read_text(encoding="utf-8"))
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "SOUL.md").write_text("静态角色", encoding="utf-8")
+    (profiles / "USER.md").write_text("静态档案", encoding="utf-8")
+    cfg["paths"] = {"memory_dir": str(profiles), "db_path": str(tmp_path / "episodic.db")}
+    cfg["purify_backend"]["kind"] = "openai"
+    cfg["api_keys"].update(gemini="unused-test-key", glm="unused-test-key")
+    path = tmp_path / "config.yaml"
+
+    def blocked(*args, **kwargs):
+        pytest.fail("Core assembly must not initialize an SDK, call a model or load FastEmbed")
+
+    monkeypatch.setattr("google.genai.Client", blocked)
+    monkeypatch.setattr("openai.OpenAI", blocked)
+    monkeypatch.setattr(GeminiClient, "chat", blocked)
+    monkeypatch.setattr(OpenAICompatClient, "chat", blocked)
+    monkeypatch.setattr(cli_chat, "FastEmbedEmbedder", blocked)
+
+    def write(**mod_host):
+        cfg.pop("mod_host", None)
+        if mod_host:
+            cfg["mod_host"] = mod_host
+        path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        return path
+
+    return write
+
+
+def test_build_core_disabled_mod_host_passes_no_hooks(mod_config_path, monkeypatch, caplog):
+    core = cli_chat.build_core(mod_config_path(), embedder=FakeEmbedder(8))
+    with core.store:
+        assert core.config.mod_host.enabled is False
+        assert core.gate is core.inject is core.mod_host is core.lifecycle is None
+        assert isinstance(core.client, GeminiClient)
+        assert core.raw_log.read_all() == []
+        reads = Mock(side_effect=AssertionError("disabled host touched the inbox or log"))
+        monkeypatch.setattr(core.store, "get_state", reads)
+        monkeypatch.setattr(core.store, "set_state", reads)
+        monkeypatch.setattr(core.raw_log, "read_all", reads)
+        cli_chat.run_repl(core, input_fn=lambda _: "/exit")
+        reads.assert_not_called()
+        assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize(("gate_enabled", "inject_enabled"), [(True, False), (False, False), (False, True)])
+def test_build_core_enabled_host_passes_only_enabled_hooks(
+    mod_config_path, gate_enabled, inject_enabled,
+):
+    path = mod_config_path(enabled=True, gate_enabled=gate_enabled, inject_enabled=inject_enabled)
+    core = cli_chat.build_core(path, embedder=FakeEmbedder(8))
+    with core.store:
+        host = core.mod_host
+        assert host is not None and core.lifecycle is not None
+        assert core.gate == (host.gate_decision if gate_enabled else None)
+        assert core.inject == (host.collect_dynamic_blocks if inject_enabled else None)
+        assert host.view is not None and host.view.active_window() == ()
+
+
+@pytest.mark.parametrize(("backend", "fail", "level"), [
+    ("", False, None), ("ghost", False, logging.WARNING),
+    ("custom", False, None), ("custom", True, logging.ERROR),
+])
+def test_build_core_backend_leaf(mod_config_path, monkeypatch, caplog, backend, fail, level):
+    path = mod_config_path(enabled=True, backend=backend)
+    custom_client = FakeClient(["x"])
+    factory = Mock(return_value=custom_client, side_effect=RuntimeError("factory failure") if fail else None)
+    if backend == "custom":
+        class FakeHost(cli_chat.ModHost):
+            def __init__(self, repo_root, config, *, view=None):
+                assert repo_root == path.parent
+                super().__init__(repo_root, config, view=view)
+                assert self.backend_registry.register("custom", factory)
+
+        monkeypatch.setattr(cli_chat, "ModHost", FakeHost)
+
+    core = cli_chat.build_core(path, embedder=FakeEmbedder(8))
+    with core.store:
+        assert isinstance(core.mod_host.backend_registry, BackendRegistry)
+        if backend == "custom":
+            factory.assert_called_once_with(config=core.config)
+            assert factory.call_args.kwargs["config"] is core.config
+        else:
+            factory.assert_not_called()
+        if backend == "custom" and not fail:
+            assert core.client is custom_client
+        else:
+            assert isinstance(core.client, GeminiClient)
+        records = [record for record in caplog.records if record.levelno >= logging.WARNING]
+        if level is None:
+            assert records == []
+        else:
+            record, = records
+            assert record.levelno == level
+            assert ("not registered" if level == logging.WARNING else "failed to construct client") in record.getMessage()
+            if fail:
+                assert record.exc_info[1] is factory.side_effect
+
+
+def test_run_repl_passes_hooks_to_coordinator(mod_config_path, monkeypatch):
+    path = mod_config_path(enabled=True, gate_enabled=True, inject_enabled=True)
+    core = cli_chat.build_core(path, embedder=FakeEmbedder(8))
+    coordinator = SimpleNamespace(is_busy=lambda: False, submit=Mock(), barrier=Mock(), close=Mock(), flush=Mock())
+    build_coordinator = Mock(return_value=coordinator)
+    monkeypatch.setattr(cli_chat, "TurnCoordinator", build_coordinator)
+    with core.store:
+        cli_chat.run_repl(core, input_fn=lambda _: "/exit")
+    build_coordinator.assert_called_once()
+    assert build_coordinator.call_args.args == (core,)
+    kwargs = build_coordinator.call_args.kwargs
+    assert kwargs["gate"] is core.gate
+    assert kwargs["inject"] is core.inject
+    assert kwargs["host"] is core.mod_host
+    assert kwargs["lifecycle"] is core.lifecycle
+    coordinator.close.assert_called_once_with()
+    coordinator.submit.assert_not_called()
+
+
+def test_core_view_binding_and_read_failures(mod_config_path, monkeypatch, caplog):
+    view = cli_chat._CoreView()
+    assert (view.active_window(), view.last_recalled(), view.system_state("key")) == ((), (), None)
+    core = cli_chat.build_core(mod_config_path(), embedder=FakeEmbedder(8))
+    with core.store:
+        view.bind(core)
+        core.raw_log.append("user", "first")
+        core.raw_log.append("user", "second")
+        core.store.set_active_cursor(1)
+        core.store.set_state("key", "value")
+        core._last_prompt = SimpleNamespace(recalled_ids=("memory-id",))
+        assert view.active_window() == (core.raw_log.read_all()[1],)
+        assert view.last_recalled() == ("memory-id",)
+        assert view.system_state("key") == "value"
+
+        monkeypatch.setattr(core.raw_log, "active_window", Mock(side_effect=RawLogError("private log")))
+        monkeypatch.setattr(core.store, "get_state", Mock(side_effect=StoreError("private state")))
+        assert (view.active_window(), view.system_state("key")) == ((), None)
+        assert [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING] == [
+            "mod_host: active window unavailable", "mod_host: system state unavailable",
+        ]
+
+
+@pytest.fixture
+def cli_main_core(tmp_path, monkeypatch):
+    core = SimpleNamespace(
+        store=nullcontext(), pager=object(), mod_host=None, lifecycle=Mock(),
+        config=SimpleNamespace(logging=None, paths=SimpleNamespace(memory_dir=tmp_path), async_worker=AsyncWorkerCfg()),
+    )
+    monkeypatch.setattr(cli_chat, "build_core", lambda: core)
+    monkeypatch.setattr(cli_chat, "_configure_logging", lambda _: None)
+    monkeypatch.setattr(cli_chat, "set_interactive", lambda _: None)
+    monkeypatch.setattr(cli_chat, "_start_purify_drain_timer", lambda _: SimpleNamespace(set=Mock()))
+    monkeypatch.setattr(cli_chat, "start_idle_digest", lambda _: SimpleNamespace(set=Mock()))
+    monkeypatch.setattr(cli_chat, "find_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli_chat, "build_snapshot_service", lambda *_: None)
+    return core
+
+
+@pytest.mark.parametrize("repl_fails", [False, True])
+def test_main_dispatchs_process_lifecycle_and_worker(cli_main_core, monkeypatch, repl_fails):
+    core = cli_main_core
+    calls = []
+    core.mod_host = SimpleNamespace(call_hook=calls.append)
+    core.lifecycle = cli_chat._CoreLifecycle(core.mod_host)
+
+    def worker(actual_core, *, is_busy):
+        assert actual_core is core and is_busy() is False
+        return SimpleNamespace(start=lambda: calls.append("start"), stop=lambda: calls.append("stop"))
+
+    def repl(actual_core, **kwargs):
+        assert actual_core is core and calls == ["on_process_start", "start"]
+        if repl_fails:
+            raise CoreError("test REPL failure")
+
+    monkeypatch.setattr(cli_chat, "AsyncWorker", worker)
+    monkeypatch.setattr(cli_chat, "run_repl", repl)
+    assert cli_chat.main() == int(repl_fails)
+    assert calls == ["on_process_start", "start", "stop", "on_session_end", "on_process_stop"]
+
+
+def test_main_without_mod_host_skips_lifecycle_and_disabled_worker_thread(cli_main_core, monkeypatch, caplog):
+    repl = Mock()
+    thread = Mock(side_effect=AssertionError("disabled worker attempted to create a thread"))
+    monkeypatch.setattr(cli_chat, "run_repl", repl)
+    monkeypatch.setattr(cli_chat.threading, "Thread", thread)
+    assert cli_chat.main() == 0
+    repl.assert_called_once()
+    cli_main_core.lifecycle.assert_not_called()
+    thread.assert_not_called()
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def test_chat_client_chat_signature_unchanged():
+    params = inspect.signature(ChatClient.chat).parameters
+    assert list(params) == ["self", "system_instruction", "history", "user_text"]
+    assert all(params[name].kind is inspect.Parameter.KEYWORD_ONLY for name in list(params)[1:])
+
+
+def test_build_core_disabled_host_ignores_enabled_switches(mod_config_path, caplog):
+    path = mod_config_path(enabled=False, gate_enabled=True, inject_enabled=True)
+    core = cli_chat.build_core(path, embedder=FakeEmbedder(8))
+    with core.store:
+        assert core.config.mod_host.enabled is False
+        assert core.gate is None and core.inject is None
+        assert core.mod_host is None and core.lifecycle is None
+        assert isinstance(core.client, GeminiClient)
+        assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("gate_enabled", [False, True])
+@pytest.mark.parametrize("inject_enabled", [False, True])
+def test_build_core_enabled_switches_with_disabled_subswitches(
+    mod_config_path, enabled, gate_enabled, inject_enabled,
+):
+    path = mod_config_path(enabled=enabled, gate_enabled=gate_enabled, inject_enabled=inject_enabled)
+    core = cli_chat.build_core(path, embedder=FakeEmbedder(8))
+    expected_gate = enabled and gate_enabled
+    expected_inject = enabled and inject_enabled
+    with core.store:
+        assert (core.gate is None) == (not expected_gate)
+        assert (core.inject is None) == (not expected_inject)
+        assert (core.mod_host is None) == (not enabled)

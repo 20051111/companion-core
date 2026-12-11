@@ -1699,3 +1699,72 @@ def test_prepare_last_msg_id_is_keyword_only():
     assert parameter.default is None
     assert list(signature.parameters) == ["self", "joined_query", "mark_accessed", "cancel", "last_msg_id"]
     assert str(inspect.signature(handle_turn)) == "(text: str, media: list | None = None) -> list[str]"
+
+
+def test_prepare_only_forwards_nonempty_injected_blocks(make_core, monkeypatch):
+    core = make_core()
+    message = core.ingest_user("latest <user> & input")
+    build = core.context_builder.build
+    forwarded = []
+
+    def record_build(text, **kwargs):
+        forwarded.append(kwargs)
+        return build(text, **kwargs)
+
+    monkeypatch.setattr(core.context_builder, "build", record_build)
+    assert core.injected_blocks == ()
+    baseline = core.prepare("retrieval query", last_msg_id=message.msg_id)
+    blocks = core.injected_blocks = ("a & <mod>",)
+    injected = core.prepare("retrieval query", last_msg_id=message.msg_id)
+    assert core.injected_blocks == ()
+    empty = core.prepare("retrieval query", last_msg_id=message.msg_id)
+    kwargs = {"mark_accessed": False, "last_msg_id": message.msg_id}
+    assert forwarded == [kwargs, kwargs | {"injected_blocks": blocks}, kwargs]
+    assert baseline is not None and injected is not None and empty == baseline
+    assert injected.user_text.endswith(
+        "</turn_context>\n<injected_blocks>\na &amp; &lt;mod&gt;\n</injected_blocks>\n"
+        "latest &lt;user&gt; &amp; input"
+    )
+    assert injected.system_instruction.encode("utf-8") == baseline.system_instruction.encode("utf-8")
+    assert core.raw_log.read_all() == [message]
+    assert core.client.calls == 0
+
+
+def test_prepare_drops_injected_blocks_when_cancelled(make_core):
+    core = make_core()
+    cancel = threading.Event()
+    cancel.set()
+    core.injected_blocks = ("cancelled block",)
+    assert core.prepare("q", cancel=cancel) is None
+    assert core.injected_blocks == ()
+    assert "<injected_blocks>" not in core.prepare("next").user_text
+
+
+def test_pending_injected_blocks_do_not_affect_preview_or_handle_turn(make_core):
+    core = make_core()
+    core.injected_blocks = ("reserved for prepare",)
+    assert "<injected_blocks>" not in core.prompt_preview()["user_text"]
+    assert core.handle_turn("direct") == ["ok", "fine"]
+    assert "<injected_blocks>" not in core.client.call_log[0][2]
+    assert "<injected_blocks>" not in core.prompt_preview()["user_text"]
+    assert core.injected_blocks == ("reserved for prepare",)
+
+
+def test_prepare_default_matches_synchronous_turn_with_hooks_uninvoked(make_core):
+    def forbidden(_turn):
+        pytest.fail("Only a TurnCoordinator may invoke turn hooks")
+
+    direct = make_core("direct-default", gate=forbidden, inject=forbidden, clock=_clock)
+    phased = make_core("phased-default", clock=_clock)
+    assert direct.gate is direct.inject is forbidden
+    assert phased.gate is phased.inject is None
+
+    text = "default & <input>"
+    assert direct.handle_turn(text, ["fixture.png"]) == ["ok", "fine"]
+    message = phased.ingest_user(text, ["fixture.png"])
+    ctx = phased.prepare(text, last_msg_id=message.msg_id)
+    assert ctx is not None
+    phased.commit(ctx, phased.generate(ctx))
+    assert phased.raw_log.path.read_bytes() == direct.raw_log.path.read_bytes()
+    assert phased.client.call_log == direct.client.call_log
+    assert phased.stats() == direct.stats()
