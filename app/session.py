@@ -5,8 +5,11 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from typing import Any
 
 from app.core import CompanionCore, CoreError
+from app.mod_host import PENDING_INBOX_KEY, OutboundMessage, TurnInfo
+from app.rawlog import RawLogError
 
 logger = logging.getLogger(__name__)
 
@@ -46,12 +49,24 @@ class TurnCoordinator:
         on_user_message: Callable[[str], None] | None = None,
         on_reply: Callable[[str], None] | None = None,
         on_error: Callable[[str], None] | None = None,
+        gate: Callable[[Any], bool] | None = None,
+        inject: Callable[[Any], tuple[str, ...]] | None = None,
+        host: Any | None = None,
+        lifecycle: Callable[[str, tuple[object, ...]], None] | None = None,
+        now: Callable[[], int] | None = None,
     ) -> None:
         self._core = core
         self._base_window = base_window
         self._on_user_message = on_user_message
         self._on_reply = on_reply
         self._on_error = on_error
+        self._gate = gate
+        self._inject = inject
+        self._host = host
+        self._lifecycle = lifecycle
+        self._now = now if now is not None else (lambda: int(time.time()))
+        self._pending: dict[int, tuple[str, list[str] | None]] = {}
+        self._pending_max = 0  # Watermark is the FIRST unreplied user ID, not the latest ID.
         self._buffer: list[tuple[str, list[str] | None, int]] = []
         self._lock = threading.Lock()
         # RawLog allocates IDs by reading then appending; never nest these locks.
@@ -64,6 +79,8 @@ class TurnCoordinator:
         self._legacy = base_window <= 0
         self._idle = threading.Event()
         self._idle.set()
+        if gate is not None:
+            self._restore_pending()
         self._worker = threading.Thread(target=self._run, name="companion-turn-worker", daemon=True)
         self._worker.start()
 
@@ -120,6 +137,70 @@ class TurnCoordinator:
         with self._lock:
             return self._state != "IDLE" or bool(self._buffer)
 
+    def _notify_lifecycle(self, name: str, *args: object) -> None:
+        if self._lifecycle is not None:
+            try:
+                self._lifecycle(name, args)
+            except Exception:
+                logger.exception("Turn coordinator lifecycle callback failed")
+
+    def _restore_pending(self) -> None:
+        try:
+            get_state = getattr(getattr(self._core, "store", None), "get_state", None)
+            if get_state is None or (level := int(get_state(PENDING_INBOX_KEY) or 0)) <= 0:
+                return
+            messages = self._core.raw_log.read_all()
+            if messages and messages[-1].role == "user":
+                self._pending = {
+                    msg.msg_id: (msg.text, list(msg.media_refs))
+                    for msg in messages if msg.role == "user" and msg.msg_id >= level
+                }
+                self._pending_max = min(self._pending, default=0)
+        except Exception:
+            logger.warning("pending inbox watermark not restored", exc_info=True)
+
+    def _save_pending(self) -> None:
+        try:
+            set_state = getattr(getattr(self._core, "store", None), "set_state", None)
+            if set_state is not None:
+                set_state(PENDING_INBOX_KEY, str(self._pending_max))
+        except Exception:
+            logger.warning("pending inbox watermark not saved", exc_info=True)
+
+    def _clear_pending(self) -> None:
+        self._pending.clear()
+        self._pending_max = 0
+        self._save_pending()
+
+    def _poll_outbound(self, cancel: threading.Event) -> None:
+        try:
+            collect = getattr(self._host, "collect_outbound", None)
+            messages = collect() if collect is not None else ()
+        except Exception:
+            logger.exception("Outbound poll failed")
+            return
+        for message in messages:
+            if cancel.is_set():
+                return
+            if (
+                not isinstance(message, OutboundMessage)
+                or not isinstance(message.text, str) or not message.text or message.media
+            ):
+                logger.warning("Outbound message rejected")
+                continue
+            try:
+                self.submit(message.text, None)
+            except RawLogError:
+                logger.warning("Outbound message rejected")
+
+    def _take_batch(self) -> list[tuple[str, list[str] | None, int]]:
+        # Caller owns _lock. A legacy turn keeps the one-message boundary.
+        count = 1 if self._legacy else len(self._buffer)
+        batch = self._buffer[:count]
+        del self._buffer[:count]
+        self._state = "IN_FLIGHT"
+        return batch
+
     def _run(self) -> None:
         while True:
             with self._lock:
@@ -141,15 +222,21 @@ class TurnCoordinator:
                     or time.monotonic() < self._deadline
                 ):
                     continue
-                if self._legacy:
-                    batch = self._buffer[:1]
-                    del self._buffer[:1]
-                else:
-                    batch = self._buffer[:]
-                    self._buffer.clear()
                 cancel = self._cancel = threading.Event()
-                self._state = "IN_FLIGHT"
+                # Closing must drain the queue, not keep replenishing it with new work.
+                poll = self._host is not None and not self._stop
+                if poll:
+                    self._state = "POLLING"
+                else:
+                    batch = self._take_batch()
             try:
+                if poll:
+                    # The polling hook calls submit(), so neither coordinator lock may be held.
+                    self._poll_outbound(cancel)
+                    with self._lock:
+                        if cancel.is_set():
+                            continue  # An abort may have cleared the buffer during the poll.
+                        batch = self._take_batch()
                 self._process_batch(batch, cancel)
             except Exception as exc:
                 self._notify(self._on_error, "on_error", str(exc))
@@ -161,6 +248,39 @@ class TurnCoordinator:
     ) -> None:
         joined = "\n".join(text for text, _, _ in batch)
         last_msg_id = batch[-1][2]
+        turn = None
+        blocks: tuple[str, ...] = ()
+        if self._gate is not None or self._inject is not None or self._lifecycle is not None:
+            turn = TurnInfo(msg_ids=tuple(msg_id for _, _, msg_id in batch), text=joined, now=self._now())
+            self._notify_lifecycle("on_turn_start", turn)
+            if self._gate is not None:
+                try:
+                    allowed = bool(self._gate(turn))
+                except Exception:
+                    logger.error("Turn gate failed; allowing turn", exc_info=True)
+                    allowed = True
+                if not allowed:
+                    self._pending.update((msg_id, (text, media)) for text, media, msg_id in batch)
+                    self._pending_max = min(self._pending)
+                    self._save_pending()
+                    return
+
+            prompt_turn = turn
+            if self._pending:
+                # Rows are already in the active window; only the retrieval query and
+                # injection hook need the combined batch. Never append these rows again.
+                pending_ids = tuple(sorted(self._pending))
+                joined = "\n".join([*(self._pending[msg_id][0] for msg_id in pending_ids), joined])
+                prompt_turn = TurnInfo(msg_ids=(*pending_ids, *turn.msg_ids), text=joined, now=turn.now)
+                self._clear_pending()
+            if self._inject is not None:
+                try:
+                    blocks = self._inject(prompt_turn)
+                except Exception:
+                    logger.exception("Turn coordinator inject callback failed")
+
+        if blocks:
+            self._core.injected_blocks = blocks
         ctx = self._core.prepare(
             joined, mark_accessed=False, cancel=cancel, last_msg_id=last_msg_id,
         )
@@ -180,6 +300,8 @@ class TurnCoordinator:
                 return
         with self._log_lock:
             reply = self._core.commit(ctx, reply)
+        if turn is not None:
+            self._notify_lifecycle("on_turn_end", turn, reply)
         self._notify(self._on_reply, "on_reply", reply)
         try:
             self._core.pager.evict()

@@ -993,3 +993,25 @@ def test_format_gap_round_half_up_boundaries():
     ]:
         assert format_gap(seconds) == expected
     assert "round(" not in inspect.getsource(format_gap)
+
+
+def test_empty_injected_blocks_preserve_entire_context(builder_args):
+    builder, _ = make_builder(builder_args, STAGGERED_ROWS)
+    assert builder.build(QUERY, injected_blocks=()) == builder.build(QUERY)
+
+
+@pytest.mark.parametrize(("blocks", "expected"), [
+    (("a & <b>",), "<injected_blocks>\na &amp; &lt;b&gt;\n</injected_blocks>\n"),
+    (("a & <b>", "<soul>mod content</soul>"),
+     "<injected_blocks>\na &amp; &lt;b&gt;\n</injected_blocks>\n"
+     "<injected_blocks>\n&lt;soul&gt;mod content&lt;/soul&gt;\n</injected_blocks>\n"),
+])
+def test_injected_blocks_are_separate_escaped_and_before_the_latest_user(builder_args, blocks, expected):
+    text = "latest & <question>"
+    builder, _ = make_builder(builder_args, STAGGERED_ROWS + (("user", text, NOW),))
+    baseline = builder.build(QUERY)
+    injected = builder.build(QUERY, injected_blocks=blocks)
+    assert baseline.user_text.endswith("</turn_context>\n" + escape(text))
+    assert injected.user_text == baseline.user_text.removesuffix(escape(text)) + expected + escape(text)
+    assert injected.system_instruction.encode("utf-8") == baseline.system_instruction.encode("utf-8")
+    assert injected.history == baseline.history

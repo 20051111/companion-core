@@ -162,6 +162,9 @@ class ModHostCfg:
     enabled: bool = False
     config_dir: str = "config/mods"
     data_dir: str = "modsdata"
+    gate_enabled: bool = False
+    inject_enabled: bool = False
+    backend: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,7 +273,7 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
             if value not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
                 raise ConfigError(f"{path}: expected DEBUG, INFO, WARNING, ERROR, or CRITICAL")
         if (
-            path.startswith("paths.") or path.startswith("mod_host.")
+            path.startswith("paths.") or path in {"mod_host.config_dir", "mod_host.data_dir"}
             or path == "purify_backend.workdir" or (path == "logging.file" and value)
         ):
             try:

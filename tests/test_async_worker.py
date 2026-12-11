@@ -492,3 +492,143 @@ def test_s4_digest_scheduler_rejects_escaped_output_without_summary_or_duplicate
     summary, = session_digest.load_summaries(path)
     assert summary["text"] == "用户记得检查系统模型。"
     assert summary["model"] == "fake-digest" and summary["last_msg_id"] == 6
+
+
+@pytest.fixture
+def virtual_mod_schedule(tmp_path, monkeypatch):
+    core = _stub_core(tmp_path, drain_interval_seconds=40, git_commit_interval_seconds=90)
+    nanoseconds = 0
+    drains, digests, commits = [], [], []
+    ns_per_second = 1_000_000_000
+
+    def elapsed():
+        return nanoseconds // ns_per_second
+
+    class VirtualStop:
+        def is_set(self):
+            return elapsed() >= 281
+
+        def wait(self, seconds):
+            nonlocal nanoseconds
+            assert seconds > 0
+            nanoseconds += round(seconds * ns_per_second)
+            return self.is_set()
+
+    def busy():
+        digests.append(elapsed())
+        return True
+
+    core.pager = SimpleNamespace(periodic_drain=lambda: drains.append(elapsed()))
+    worker = AsyncWorker(core, is_busy=busy)
+    worker._stop_event = VirtualStop()
+    monkeypatch.setattr(async_worker, "time", SimpleNamespace(monotonic_ns=lambda: nanoseconds))
+    monkeypatch.setattr(session_digest, "DIGEST_IDLE_POLL_SECONDS", 60)
+    monkeypatch.setattr(session_digest, "_digest_disabled", lambda: elapsed() == 180)
+    monkeypatch.setattr(worker, "_commit_memory", lambda: commits.append(elapsed()))
+
+    def run():
+        worker._run()
+        assert drains == [0, 40, 80, 120, 160, 200, 240, 280]
+        assert commits == [90, 180, 270]
+        assert digests == [60, 120]
+
+    return SimpleNamespace(core=core, worker=worker, elapsed=elapsed, run=run)
+
+
+def test_s6_register_mod_job_rejects_invalid(virtual_mod_schedule, caplog):
+    job = Mock()
+    worker = virtual_mod_schedule.worker
+    for interval in (0, -1, True, "2", float("nan"), float("inf"), 0.5):
+        assert worker.register_mod_job(interval, job) is False
+    assert worker.register_mod_job(2.0, None) is False
+    virtual_mod_schedule.run()
+    job.assert_not_called()
+    assert _warnings(caplog) == []
+
+
+def test_s6_disabled_worker_registers_job_but_starts_no_thread(tmp_path, monkeypatch, caplog):
+    thread = Mock(side_effect=AssertionError("disabled worker attempted to create a thread"))
+    monkeypatch.setattr(async_worker.threading, "Thread", thread)
+    monkeypatch.setattr(AsyncWorker, "_ignored_jobs_warned", False)
+    core = _stub_core(tmp_path, enabled=False)
+    collect = Mock(side_effect=AssertionError("disabled worker queried the mod host"))
+    core.mod_host = SimpleNamespace(scheduled_jobs=collect)
+    worker = AsyncWorker(core)
+    worker.start()  # No registered jobs yet: no warning.
+    assert _warnings(caplog) == []
+    assert worker.mod_job_count == 0
+    with pytest.raises(AttributeError):
+        worker.mod_job_count = 42
+
+    job = Mock()
+    assert worker.register_mod_job(1.0, job) is True
+    assert worker.mod_job_count == 1
+    worker.start()
+    worker.start()
+    worker.stop()
+    another_worker = AsyncWorker(core)
+    assert another_worker.register_mod_job(2.0, job) is True
+    another_worker.start()
+    another_worker.stop()
+    thread.assert_not_called()
+    collect.assert_not_called()
+    job.assert_not_called()
+    record, = _warnings(caplog)
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == "mod scheduled jobs ignored: async_worker.enabled=false"
+
+
+def test_s6_mod_job_runs_on_single_daemon_thread(tmp_path, monkeypatch, caplog):
+    core = _stub_core(tmp_path)
+    core.pager = SimpleNamespace(periodic_drain=Mock(), set_redline=Mock())
+    called = threading.Event()
+    created, ran_on = [], []
+    original_thread = threading.Thread
+
+    def thread_factory(*args, **kwargs):
+        thread = original_thread(*args, **kwargs)
+        created.append(thread)
+        return thread
+
+    def job():
+        ran_on.append(threading.current_thread())
+        called.set()
+        raise RuntimeError("private job details")
+
+    monkeypatch.setattr(async_worker.threading, "Thread", thread_factory)
+    worker = AsyncWorker(core)
+    assert worker.register_mod_job(2.0, job) is True
+    try:
+        worker.start()
+        assert called.wait(5)
+        assert len(created) == 1 and created[0].daemon
+    finally:
+        worker.stop()
+        for thread in created:
+            thread.join(5)
+    assert ran_on == created and not created[0].is_alive()
+    assert [record.getMessage() for record in _warnings(caplog)] == ["mod scheduled job failed"]
+    assert "private job details" not in caplog.text
+
+
+def test_s6_scheduled_jobs_from_host_are_registered(virtual_mod_schedule):
+    schedule = virtual_mod_schedule
+    calls = []
+    collect = Mock(return_value=((5.0, lambda: calls.append(schedule.elapsed())),))
+    schedule.core.mod_host = SimpleNamespace(scheduled_jobs=collect)
+    schedule.run()
+    collect.assert_called_once_with()
+    assert calls == list(range(5, 281, 5))
+
+
+@pytest.mark.parametrize("host_fails", [False, True])
+def test_s6_host_without_mod_host_attr_is_ignored(virtual_mod_schedule, caplog, host_fails):
+    if host_fails:
+        collect = Mock(side_effect=RuntimeError("private collection details"))
+        virtual_mod_schedule.core.mod_host = SimpleNamespace(scheduled_jobs=collect)
+    virtual_mod_schedule.run()
+    if host_fails:
+        collect.assert_called_once_with()
+    assert [record.getMessage() for record in _warnings(caplog)] == (
+        ["mod scheduled jobs unavailable"] if host_fails else []
+    )

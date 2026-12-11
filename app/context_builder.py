@@ -249,6 +249,7 @@ class ContextBuilder:
 
     def build(
         self, user_text: str, *, mark_accessed: bool = True, last_msg_id: int | None = None,
+        injected_blocks: tuple[str, ...] = (),
     ) -> BuiltContext:
         if not isinstance(user_text, str):
             raise ContextBuildError("user_text must be a string")
@@ -282,8 +283,14 @@ class ContextBuilder:
 
         history, window_user_text = self._history(window)
         final_user_text = user_text if window_user_text is None else window_user_text
+        injected = ""
+        if injected_blocks:
+            injected = "".join(
+                f"<injected_blocks>\n{xml_escape(block)}\n</injected_blocks>\n"
+                for block in injected_blocks
+            )
         assembled_user_text = (
-            f"{recalled}\n{glossary_block}{recent_sessions}{turn_context}\n{xml_escape(final_user_text)}"
+            f"{recalled}\n{glossary_block}{recent_sessions}{turn_context}\n{injected}{xml_escape(final_user_text)}"
         )
         context = BuiltContext(
             system_instruction=self._system_instruction,

@@ -23,12 +23,14 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.config import ConfigError, LoggingCfg, find_repo_root, load_config
+from app.async_worker import AsyncWorker
+from app.config import Config, ConfigError, LoggingCfg, find_repo_root, load_config
 from app.context_builder import ContextBuildError, ContextBuilder, format_local_time
 from app.core import CompanionCore, CoreError, split_bubbles
 from app.embedder import Embedder, FastEmbedEmbedder
-from app.llm import AgyCliClient, GeminiClient, LLMError, OpenAICompatClient, build_fallback_client
+from app.llm import AgyCliClient, ChatClient, GeminiClient, LLMError, OpenAICompatClient, build_fallback_client
 from app.memory_pager import EvictResult, MemoryPager, PURIFY_DRAIN_INTERVAL_SECONDS
+from app.mod_host import ModHost
 from app.rawlog import RawLog, RawLogError, RawMessage
 from app.retrieval import Hit, Retriever
 from app.session import TurnCoordinator
@@ -58,10 +60,49 @@ def _alert(message: str) -> None:
     logger.warning("提纯积压告警：%s", message)
 
 
-def build_core(
-    config_path: str | Path | None = None, *, embedder: Embedder | None = None,
-) -> CompanionCore:
-    cfg = load_config("config.yaml" if config_path is None else config_path)
+class _CoreView:
+    """Read-only mod view, bound after the core is assembled."""
+
+    def __init__(self) -> None:
+        self._core: CompanionCore | None = None
+
+    def bind(self, core: CompanionCore) -> None:
+        self._core = core
+
+    def active_window(self) -> tuple[RawMessage, ...]:
+        if self._core is None:
+            return ()
+        try:
+            return tuple(self._core.raw_log.active_window(self._core.store.get_active_cursor()))
+        except (RawLogError, StoreError):
+            logger.warning("mod_host: active window unavailable")
+            return ()
+
+    def last_recalled(self) -> tuple[str, ...]:
+        prompt = getattr(self._core, "_last_prompt", None)
+        return prompt.recalled_ids if prompt is not None else ()
+
+    def system_state(self, key: str) -> object:
+        if self._core is None:
+            return None
+        try:
+            return self._core.store.get_state(key)
+        except StoreError:
+            logger.warning("mod_host: system state unavailable")
+            return None
+
+
+class _CoreLifecycle:
+    """Dispatch lifecycle hooks on behalf of the turn coordinator."""
+
+    def __init__(self, host: ModHost) -> None:
+        self._host = host
+
+    def __call__(self, name: str, args: tuple) -> None:
+        self._host.call_hook(name, *args)
+
+
+def _default_client_factory(cfg: Config) -> ChatClient:
     if cfg.models.main_chat_protocol == "google":
         client = GeminiClient(
             api_key=cfg.api_keys.gemini, model=cfg.models.main_chat, endpoint=cfg.endpoints.gemini,
@@ -72,6 +113,27 @@ def build_core(
             base_url=cfg.endpoints.gemini, provider="gemini",
             disable_thinking_kwargs=cfg.models.disable_thinking_kwargs,
         )
+    return client
+
+
+def build_core(
+    config_path: str | Path | None = None, *, embedder: Embedder | None = None,
+) -> CompanionCore:
+    cfg = load_config("config.yaml" if config_path is None else config_path)
+    repo_root = find_repo_root() if config_path is None else Path(config_path).resolve().parent
+    view = _CoreView()
+    mod_host = ModHost(repo_root, cfg, view=view)
+    backend = cfg.mod_host.backend
+    if backend and (factory := mod_host.backend_registry.get(backend)) is not None:
+        try:
+            client = factory(config=cfg)
+        except Exception:
+            logger.error("mod_host: backend %s failed to construct client", backend, exc_info=True)
+            client = _default_client_factory(cfg)
+    else:
+        if backend:
+            logger.warning("mod_host: backend %s is not registered; using default client", backend)
+        client = _default_client_factory(cfg)
     if cfg.purify_backend.kind == "agy_cli":
         purify_client = AgyCliClient(
             command=cfg.purify_backend.command, model=cfg.models.fast_worker_a,
@@ -104,11 +166,18 @@ def build_core(
             config=cfg, clock=_now, purify_instruction=PURIFY_INSTRUCTION,
             alert_callback=_alert, probe=None,
         )
-        return CompanionCore(
+        hooks_on = cfg.mod_host.enabled
+        gate = mod_host.gate_decision if hooks_on and cfg.mod_host.gate_enabled else None
+        inject = mod_host.collect_dynamic_blocks if hooks_on and cfg.mod_host.inject_enabled else None
+        core = CompanionCore(
             config=cfg, raw_log=raw_log, store=store, retriever=retriever,
             context_builder=context_builder, client=client, pager=pager, purify_client=purify_client,
-            fallback_client=fallback_client,
+            fallback_client=fallback_client, gate=gate, inject=inject,
         )
+        view.bind(core)
+        core.mod_host = mod_host if hooks_on else None
+        core.lifecycle = _CoreLifecycle(mod_host) if hooks_on else None
+        return core
     except BaseException:
         store.close()
         raise
@@ -597,6 +666,8 @@ def run_repl(
 
     coordinator = TurnCoordinator(
         core, base_window=base_window, on_user_message=on_user_message, on_reply=on_reply, on_error=on_error,
+        gate=getattr(core, "gate", None), inject=getattr(core, "inject", None),
+        host=getattr(core, "mod_host", None), lifecycle=getattr(core, "lifecycle", None),
     )
     just_empty = False
     original_mode = None
@@ -736,9 +807,15 @@ def main() -> int:
         with core.store:
             _configure_logging(core.config.logging)
             set_interactive(sys.stdout.isatty())
+            host = getattr(core, "mod_host", None)
+            if host is not None:
+                host.call_hook("on_process_start")
             timer_stop = _start_purify_drain_timer(core.pager)
-            digest_stop = start_idle_digest(core)
+            worker = AsyncWorker(core, is_busy=lambda: False)
+            digest_stop = None
             try:
+                worker.start()
+                digest_stop = start_idle_digest(core)
                 run_repl(
                     core,
                     replay=20,
@@ -749,7 +826,12 @@ def main() -> int:
                 )
             finally:
                 timer_stop.set()
-                digest_stop.set()
+                if digest_stop is not None:
+                    digest_stop.set()
+                worker.stop()
+                if host is not None:
+                    core.lifecycle("on_session_end", ())
+                    core.lifecycle("on_process_stop", ())
     except (ConfigError, ContextBuildError, CoreError, StoreError, OSError) as exc:
         print(f"启动失败：{exc}", file=sys.stderr)
         return 1

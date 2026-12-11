@@ -18,6 +18,7 @@ from app.core import CompanionCore
 from app.embedder import FakeEmbedder
 from app.llm import FakeClient, LLMError
 from app.memory_pager import MemoryPager
+from app.mod_host import OutboundMessage, TurnInfo
 from app.rawlog import RawLog
 from app.retrieval import Retriever
 from app.session import TurnCoordinator, compute_window
@@ -579,3 +580,323 @@ def test_prompt_preview_after_turn_coordinator_commit(session):
     stripped_history = [_strip_history_item(item) for item in preview["history"]]
     assert stripped_history == [{"role": "user", "text": "第一条"}, {"role": "assistant", "text": "r1"}]
     assert core.client.calls == 2
+
+
+def test_sleeping_gate_saves_only_user_row_and_leaves_paging_available(session, monkeypatch):
+    replies, errors = [], []
+    core, coordinator = session(gate=lambda _: False, host=object(), on_reply=replies.append, on_error=errors.append)
+    with monkeypatch.context() as patch:
+        for obj, method in ((core, "prepare"), (core.retriever, "search"), (core.pager, "evict")):
+            patch.setattr(obj, method, lambda *a, **kw: pytest.fail("gated turn must stop before prepare and paging"))
+        coordinator.submit("m1")
+        _wait_for(coordinator.barrier)
+
+    assert _transcript(core) == [("user", "m1")]
+    assert core.client.calls == 0 and replies == errors == []
+    assert core.store.get_state("pending_inbox") == "1"
+    assert core.pager.evict(force=True).reason in {"ok", "no_boundary"}
+    assert core.stats().keys() == {
+        "window_tokens", "active_cursor_id", "memory_count", "memories_event", "memories_glossary", "fallback_active",
+    }
+
+
+@pytest.mark.parametrize("base_window", [10.0, 0.0], ids=["debounced", "legacy"])
+def test_awake_gate_merges_pending_without_reappending_user_rows(session, monkeypatch, base_window):
+    sleeping = [True]
+    turns, prompts, queries = [], [], []
+
+    def gate(turn):
+        turns.append(turn)
+        return not sleeping[0]
+
+    def inject(turn):
+        prompts.append(turn)
+        return ("mod & <hint>",)
+
+    def search(query, *, mark_accessed):
+        queries.append(query)
+        return []
+
+    core, coordinator = session(base_window=base_window, gate=gate, inject=inject, host=object(), now=_clock)
+    monkeypatch.setattr(core.retriever, "search", search)
+    coordinator.submit("m1")
+    _wait_for(coordinator.barrier)
+    assert not prompts and not queries and core.client.calls == 0
+    sleeping[0] = False
+    coordinator.submit("m2")
+    _wait_for(coordinator.barrier)
+
+    assert turns == [TurnInfo((1,), "m1", _clock()), TurnInfo((2,), "m2", _clock())]
+    assert prompts == [TurnInfo((1, 2), "m1\nm2", _clock())]
+    assert queries == ["m1\nm2"]
+    assert _transcript(core) == [("user", "m1"), ("user", "m2"), ("assistant", "ok")]
+    assert core.client.calls == 1
+    call, = core.client.call_log
+    assert [_strip_history_pair(pair) for pair in _call_history(call)] == [("user", "m1")]
+    assert call[2].endswith("<injected_blocks>\nmod &amp; &lt;hint&gt;\n</injected_blocks>\nm2")
+    assert call[0] == core.context_builder.system_instruction
+    assert core.store.get_state("pending_inbox") == "0"
+    assert [message.msg_id for message in core.history()] == [1, 2, 3]
+
+
+def test_awake_and_failed_gate_keep_baseline_bytes(tmp_path, caplog):
+    def broken_gate(_turn):
+        raise RuntimeError("test gate error")
+
+    results = []
+    for index, gate in enumerate((None, lambda _: True, broken_gate)):
+        root = tmp_path / str(index)
+        root.mkdir()
+        with _build_core(root, ("  ok\n|||fine  ",)) as core:
+            # Seed a history with both roles so that the comparison covers all prompt parts.
+            core.raw_log.append("user", "previous <question>")
+            core.raw_log.append("assistant", "previous answer")
+            replies = []
+            coordinator = TurnCoordinator(core, gate=gate, on_reply=replies.append)
+            try:
+                coordinator.submit("new & <question>")
+                _wait_for(coordinator.barrier)
+                results.append((core.raw_log.path.read_bytes(), core.client.call_log, replies, core.stats()))
+            finally:
+                _wait_for(coordinator.close)
+    assert results[0] == results[1] == results[2]
+    record, = [record for record in caplog.records if record.name == "app.session"]
+    assert record.levelname == "ERROR" and record.exc_info
+    assert record.getMessage() == "Turn gate failed; allowing turn"
+
+
+def test_pending_watermark_keeps_first_id_across_batches_and_abort(session):
+    awake = threading.Event()
+    core, coordinator = session(gate=lambda _: awake.is_set(), host=object(), base_window=10.0)
+    for index in range(1, 4):
+        coordinator.submit(f"m{index}")
+        coordinator.flush()
+        _wait_for(coordinator.barrier)
+        assert core.store.get_state("pending_inbox") == "1"
+    assert _transcript(core) == [("user", f"m{index}") for index in range(1, 4)]
+    assert [message.msg_id for message in core.history()] == [1, 2, 3]
+    assert core.client.calls == 0 and not coordinator.is_busy()
+
+    _wait_for(lambda: coordinator.barrier(abort=True))
+    assert tuple(coordinator._pending) == (1, 2, 3)
+    assert core.store.get_state("pending_inbox") == "1"
+    awake.set()
+    coordinator.submit("m4")
+    _wait_for(coordinator.barrier)
+    assert core.client.calls == 1
+    # Four user rows + one reply, with no duplicate appends or ID gaps.
+    assert _transcript(core) == [("user", f"m{index}") for index in range(1, 5)] + [("assistant", "ok")]
+    assert [message.msg_id for message in core.history()] == [1, 2, 3, 4, 5]
+    assert [_strip_history_pair(pair) for pair in _call_history(core.client.call_log[0])] == [
+        ("user", "m1"), ("user", "m2"), ("user", "m3"),
+    ]
+    assert core.store.get_state("pending_inbox") == "0"
+
+
+def test_pending_inbox_is_rebuilt_on_restart(session, monkeypatch):
+    core, before = session(gate=lambda _: False, host=object())
+    before.submit("m1", ["fixture.png"])
+    before.submit("m2")
+    _wait_for(before.barrier)
+    _wait_for(before.close)
+    assert core.store.get_state("pending_inbox") == "1"
+    assert core.client.calls == 0
+
+    queries = []
+    monkeypatch.setattr(core.retriever, "search", lambda query, **_: queries.append(query) or [])
+    after = TurnCoordinator(core, gate=lambda _: True, host=object())
+    try:
+        assert after._pending == {1: ("m1", ["fixture.png"]), 2: ("m2", [])}
+        after.submit("m3")
+        _wait_for(after.barrier)
+        assert queries == ["m1\nm2\nm3"]
+        assert core.client.calls == 1
+        assert _transcript(core) == [("user", "m1"), ("user", "m2"), ("user", "m3"), ("assistant", "ok")]
+        assert [message.msg_id for message in core.history()] == [1, 2, 3, 4]
+        assert core.store.get_state("pending_inbox") == "0"
+    finally:
+        _wait_for(after.close)
+
+
+def test_gate_without_host_persists_pending_inbox_across_restart(session, monkeypatch):
+    core, before = session(gate=lambda _: False, host=None)
+    before.submit("pending")
+    _wait_for(before.barrier)
+    assert core.store.get_state("pending_inbox") == "1"
+    assert core.client.calls == 0
+    _wait_for(before.close)
+
+    queries = []
+    monkeypatch.setattr(core.retriever, "search", lambda query, **_: queries.append(query) or [])
+    after = TurnCoordinator(core, gate=lambda _: True, host=None)
+    try:
+        after.submit("awake")
+        _wait_for(after.barrier)
+        assert queries == ["pending\nawake"]
+        assert core.client.calls == 1
+        assert _transcript(core) == [("user", "pending"), ("user", "awake"), ("assistant", "ok")]
+        assert core.store.get_state("pending_inbox") == "0"
+    finally:
+        _wait_for(after.close)
+
+
+def test_stale_pending_watermark_is_not_merged_if_log_ends_in_assistant(tmp_path, monkeypatch):
+    with _build_core(tmp_path, ("ok",)) as core:
+        core.raw_log.append("user", "m1")
+        core.raw_log.append("assistant", "already answered")
+        core.store.set_state("pending_inbox", "1")
+        queries = []
+        monkeypatch.setattr(core.retriever, "search", lambda query, **_: queries.append(query) or [])
+        coordinator = TurnCoordinator(core, gate=lambda _: True, host=object())
+        try:
+            assert coordinator._pending == {}
+            coordinator.submit("m3")
+            _wait_for(coordinator.barrier)
+            assert queries == ["m3"]  # m1 is ordinary history, not pending retrieval input.
+            assert [_strip_history_pair(pair) for pair in _call_history(core.client.call_log[0])] == [
+                ("user", "m1"), ("assistant", "already answered"),
+            ]
+            assert core.client.call_log[0][2].endswith("\nm3")
+        finally:
+            _wait_for(coordinator.close)
+
+
+def test_bad_pending_watermark_warns_and_does_not_prevent_replies(tmp_path, caplog):
+    with _build_core(tmp_path, ("ok",)) as core:
+        core.store.set_state("pending_inbox", "not an integer")
+        coordinator = TurnCoordinator(core, gate=lambda _: True, host=object())
+        try:
+            assert coordinator._pending == {}
+            coordinator.submit("hello")
+            _wait_for(coordinator.barrier)
+        finally:
+            _wait_for(coordinator.close)
+        assert _transcript(core) == [("user", "hello"), ("assistant", "ok")]
+    record, = [record for record in caplog.records if record.name == "app.session"]
+    assert record.levelname == "WARNING" and record.getMessage() == "pending inbox watermark not restored"
+
+
+def test_outbound_text_is_submitted_on_worker_before_taking_batch(session, monkeypatch):
+    polls, users, replies, turns, synchronous_calls = [], [], [], [], []
+
+    class Host:
+        def collect_outbound(self):
+            polls.append(threading.current_thread())
+            return (OutboundMessage("hello"),) if len(polls) == 1 else ()
+
+    def unexpected(*args):
+        synchronous_calls.append(args)
+        pytest.fail("Outbound messages must not bypass the coordinator")
+
+    core, coordinator = session(
+        host=Host(), base_window=10.0, on_user_message=users.append, on_reply=replies.append,
+        gate=lambda turn: turns.append(turn) or True, now=_clock,
+    )
+    monkeypatch.setattr(core, "handle_turn", unexpected)
+    coordinator.submit("trigger")
+    _wait_for(coordinator.barrier)
+    assert polls == [coordinator._worker] and synchronous_calls == []
+    assert turns == [TurnInfo((1, 2), "trigger\nhello", _clock())]
+    assert users == ["trigger", "hello"] and replies == ["ok"]
+    assert _transcript(core) == [("user", "trigger"), ("user", "hello"), ("assistant", "ok")]
+    assert core.client.calls == 1 and core.client.call_log[0][2].endswith("\nhello")
+
+
+@pytest.mark.parametrize(("outbound", "error", "level", "notice"), [
+    ((OutboundMessage("unexpected", media=("fixture.png",)),), None, "WARNING", "Outbound message rejected"),
+    ((), RuntimeError("test poll error"), "ERROR", "Outbound poll failed"),
+])
+def test_bad_outbound_does_not_affect_current_or_next_turn(session, caplog, outbound, error, level, notice):
+    polls = []
+
+    class Host:
+        def collect_outbound(self):
+            polls.append(None)
+            if len(polls) == 1:
+                if error is not None:
+                    raise error
+                return outbound
+            return ()
+
+    core, coordinator = session(("a1", "a2"), host=Host())
+    for text in ("m1", "m2"):
+        coordinator.submit(text)
+        _wait_for(coordinator.barrier)
+    assert len(polls) == core.client.calls == 2
+    assert _transcript(core) == [("user", "m1"), ("assistant", "a1"), ("user", "m2"), ("assistant", "a2")]
+    record, = [record for record in caplog.records if record.name == "app.session"]
+    assert record.levelname == level and record.getMessage() == notice
+    assert bool(record.exc_info) == (error is not None)
+
+
+def test_abort_during_outbound_poll_does_not_create_a_turn(session):
+    poll_started, release_poll = threading.Event(), threading.Event()
+    replies = []
+
+    class Host:
+        def collect_outbound(self):
+            poll_started.set()
+            assert release_poll.wait(timeout=5), "outbound poll was not released"
+            return (OutboundMessage("must not run after abort"),)
+
+    core, coordinator = session(base_window=10.0, host=Host(), on_reply=replies.append)
+    coordinator.submit("m1")
+    coordinator.flush()
+    try:
+        assert poll_started.wait(timeout=5)
+        assert coordinator.is_busy()
+        aborted = _background(lambda: coordinator.barrier(abort=True))
+        assert coordinator._cancel.wait(timeout=5)
+        assert not aborted.done()
+    finally:
+        release_poll.set()
+    aborted.result(timeout=5)
+    assert not coordinator.is_busy()
+    assert _transcript(core) == [("user", "m1")]
+    assert core.client.calls == 0 and not replies
+
+
+@pytest.mark.parametrize("outcome", ["committed", "blocked", "cancelled", "failed", "callback-raises"])
+def test_turn_lifecycle_ends_only_after_commit(session, caplog, outcome):
+    observed, replies, errors = [], [], []
+
+    class FailingClient(RecordingClient):
+        def chat(self, **kwargs):
+            super().chat(**kwargs)
+            raise LLMError("test generation error")
+
+    def lifecycle(name, args):
+        observed.append((name, args, _transcript(core)))
+        if outcome == "callback-raises":
+            raise RuntimeError("test lifecycle error")
+
+    client_type = {"cancelled": BlockingClient, "failed": FailingClient}.get(outcome, RecordingClient)
+    core, coordinator = session(
+        lifecycle=lifecycle, now=_clock, client_type=client_type,
+        gate=(lambda _: False) if outcome == "blocked" else None,
+        on_reply=replies.append, on_error=errors.append,
+    )
+    coordinator.submit("m1")
+    if outcome == "cancelled":
+        coordinator.flush()
+        assert core.client.started.wait(timeout=5)
+        aborted = _background(lambda: coordinator.barrier(abort=True))
+        try:
+            assert coordinator._cancel.wait(timeout=5), "in-flight turn not cancelled"
+        finally:
+            core.client.release.set()
+        aborted.result(timeout=5)
+    _wait_for(coordinator.barrier)
+
+    turn = TurnInfo((1,), "m1", _clock())
+    assert observed[0] == ("on_turn_start", (turn,), [("user", "m1")])
+    if outcome in {"committed", "callback-raises"}:
+        assert observed[1:] == [("on_turn_end", (turn, "ok"), [("user", "m1"), ("assistant", "ok")])]
+        assert replies == ["ok"] and not errors
+    else:
+        assert len(observed) == 1 and replies == []
+        assert bool(errors) == (outcome == "failed")
+    records = [record for record in caplog.records if record.name == "app.session"]
+    assert [record.getMessage() for record in records] == (
+        ["Turn coordinator lifecycle callback failed"] * 2 if outcome == "callback-raises" else []
+    )

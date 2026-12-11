@@ -161,3 +161,6 @@ mod_host:
   enabled: false                # 宿主总开关；false → 不加载任何 mod
   config_dir: config/mods       # mod 声明目录（config/mods/<name>.yaml），相对路径按仓库根解析
   data_dir: modsdata            # mod 数据根目录（modsdata/<name>/），相对路径按仓库根解析
+  gate_enabled: false           # 推理闸门总开关（与 enabled 共同生效）
+  inject_enabled: false         # 动态区注入槽位总开关
+  backend: ""                  # 第 9 挂钩选用的后端名；留空使用默认构造
