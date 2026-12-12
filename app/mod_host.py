@@ -1,4 +1,4 @@
-"""Local mod declarations, callback isolation, and mod-owned storage.
+"""Local mod declarations, callback isolation, mod-owned storage, and the inter-mod channel.
 
 Enabled mods are trusted in-process Python code; the host APIs do not sandbox it.
 """
@@ -18,6 +18,7 @@ import tempfile
 import time
 import traceback
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from importlib.machinery import ModuleSpec
 from pathlib import Path, PureWindowsPath
@@ -77,6 +78,9 @@ GATE_SLEEPING = "sleeping"          # 唯一会触发拦截的 state
 MAX_DYNAMIC_BLOCKS = 4              # 挂钩 2 块数上限（模块常量，不进 config）
 MAX_DYNAMIC_BLOCK_CHARS = 2000      # 挂钩 2 单块长度上限（模块常量，不进 config）
 PENDING_INBOX_KEY = "pending_inbox" # system_state 键：推理闸门未回复水位
+_STATE_REFRESH_HOOKS = frozenset({"on_turn_end", "on_process_start"})  # 这些钩子正常返回后刷新 peer_state 缓存
+_MAX_EVENT_DEPTH = 8               # 事件嵌套投递深度上限（防订阅方重入环路）
+_STATE_FAILED = object()           # exposed_state() 经 call() 失败时的哨兵，区别于非法返回值
 
 
 class ReadOnlyView(Protocol):
@@ -87,6 +91,22 @@ class ReadOnlyView(Protocol):
     def system_state(self, key: str) -> object: ...
 
 
+class Peer:
+    """Collaboration handle bound to one host and one fixed publisher; it forwards nothing else."""
+
+    __slots__ = ("_host", "_publisher")
+
+    def __init__(self, host: ModHost, publisher: str) -> None:
+        self._host = host
+        self._publisher = publisher
+
+    def publish(self, name: str, payload: dict) -> None:
+        self._host.publish(self._publisher, name, payload)
+
+    def peer_state(self, mod_name: str) -> dict:
+        return self._host.peer_state(mod_name)
+
+
 def _label(value: str) -> str:
     return "***" if _SECRET.search(value) or any(ord(c) < 32 for c in value) else value
 
@@ -95,6 +115,10 @@ def _relative_label(value: object) -> str:
     if not isinstance(value, str) or PureWindowsPath(value).anchor or value.startswith("/"):
         return "***"
     return _label(value)
+
+
+def _publisher_label(value: object) -> str:
+    return _label(value) if isinstance(value, str) else "***"
 
 
 def call(name: str, fn: Callable[..., T], *args: object, default: T | None = None) -> T | None:
@@ -241,6 +265,9 @@ class ModHost:
         self._backends = BackendRegistry()
         self._modules: dict[str, ModuleType] = {}
         self._capabilities: frozenset[str] = frozenset()
+        self._states: dict[str, dict] = {}   # peer_state 缓存：须在 _load() 之前就绪（bind_peer 可能立即读取）
+        self._delivering: set[str] = set()
+        self._depth = 0
         self._mods = self._load()
 
     def mods(self) -> Mapping[str, ModDeclaration]:
@@ -341,6 +368,9 @@ class ModHost:
                             name, json_schema=schema, result_key=result_key, tail=tail,
                         )
                         call(f"mods.{name}.bind_background_client", bind, client)
+                    bind_peer = getattr(module, "bind_peer", None)
+                    if callable(bind_peer):
+                        call(f"mods.{name}.bind_peer", bind_peer, Peer(self, name))
                     result[name] = declaration
             except Exception as exc:
                 reason = type(exc).__name__
@@ -417,7 +447,73 @@ class ModHost:
             result = call(f"mods.{mod_name}.{name}", callback, *args, default=default)
             if result is not None:
                 results.append(result)
+        if name in _STATE_REFRESH_HOOKS:
+            self._refresh_states()
         return tuple(results)
+
+    def peer_state(self, name: str) -> dict:
+        """Deep copy of a loaded mod's latest exposed_state() snapshot; {} when there is none."""
+        if not self._config.mod_host.enabled or not isinstance(name, str):
+            return {}
+        state = self._states.get(name)
+        return {} if state is None else deepcopy(state)
+
+    def publish(self, publisher: str, name: str, payload: dict) -> None:
+        """Deliver an event, in declaration order, to every other loaded mod defining on_event.
+
+        The peer_state cache is refreshed before delivery. Publishing from inside on_event nests
+        synchronously; a name already being delivered and nesting beyond _MAX_EVENT_DEPTH are each
+        dropped with one WARNING, so subscriber chains cannot loop.
+        """
+        if not self._config.mod_host.enabled:
+            return
+        if not (isinstance(name, str) and name.isidentifier() and not keyword.iskeyword(name)):
+            logger.warning("mod_host: event from %s dropped (invalid name)", _publisher_label(publisher))
+            return
+        if not isinstance(payload, dict):
+            logger.warning("mod_host: event from %s dropped (invalid payload)", _publisher_label(publisher))
+            return
+        if name in self._delivering:
+            logger.warning("mod_host: event %s from %s dropped (already being delivered)", _label(name), _publisher_label(publisher))
+            return
+        if self._depth >= _MAX_EVENT_DEPTH:
+            logger.warning("mod_host: event %s from %s dropped (nested too deeply)", _label(name), _publisher_label(publisher))
+            return
+        self._delivering.add(name)
+        self._depth += 1
+        try:
+            self._refresh_states()
+            for mod_name, module in list(self._modules.items()):
+                if mod_name == publisher:
+                    continue
+                handler = getattr(module, "on_event", None)
+                if callable(handler):
+                    call(f"mods.{mod_name}.on_event", handler, name, payload)
+        finally:
+            self._depth -= 1
+            self._delivering.discard(name)
+
+    def _refresh_states(self) -> None:
+        """Re-read exposed_state() of every loaded mod; a failing mod keeps its previous snapshot."""
+        for stale in self._states.keys() - self._modules.keys():
+            del self._states[stale]
+        for name, module in list(self._modules.items()):
+            expose = getattr(module, "exposed_state", None)
+            if not callable(expose):
+                continue
+            state = call(f"mods.{name}.exposed_state", expose, default=_STATE_FAILED)
+            if state is _STATE_FAILED:
+                continue
+            snapshot = None
+            if isinstance(state, dict):
+                try:
+                    snapshot = deepcopy(state)
+                except Exception:
+                    snapshot = None
+            if snapshot is None:
+                logger.warning("mod_host: exposed_state of %s must return a dict of plain values", _label(name))
+                snapshot = {}
+            self._states[name] = snapshot
 
     def collect_dynamic_blocks(self, turn: TurnInfo) -> tuple[str, ...]:
         if not self._config.mod_host.enabled or not self._config.mod_host.inject_enabled:
@@ -485,6 +581,7 @@ class ModHost:
     def _reload_if_loaded(self) -> None:
         if self._config.mod_host.enabled:
             self._modules.clear()
+            self._states.clear()
             self._mods = self._load()
 
     def capabilities(self) -> frozenset[str]:
