@@ -1,6 +1,6 @@
 # Mod 标准（mods/MOD_SPEC.md）
 
-> 草案 v0.1。标注「**待接口层**」的小节需主项目接口层 Stage 落地后由 L1 补全。
+> v0.2（2026-12-12 L1 回填）。§3 接口契约已按 **B5.2 验收实现**回填签名（主仓库 `4727856`）；仍标注「**待 v0.3**」的条目在对应批次完工后由 L1 补全。
 
 ---
 
@@ -21,9 +21,9 @@
 | **生成型** | 产出文本/媒体内容 | 不得进静态头部；出站内容经统一清洗出口；**媒体产出必须经第 10 挂钩「媒体服务口」**（mod 不碰 SDK、不写 `memory/`）；**emoji 输出属生成型**（v0.3 起内核只输出文字） |
 | **记忆型** | 写入长期数据 | 写权限须 L1 授权；数据必须声明快照级别 |
 
-## 3. 接口契约（**分两步落地：B5.1 / B5.2**）
+## 3. 接口契约（**B5.1 / B5.2 已落地；签名以本节 §3.2～§3.5 为准**）
 
-接口层必须提供以下挂钩，mod 只能通过它们与主项目交互。**权威规格在 `PLAN.md` §10.4（挂钩表）+ §10.2.12（B5.1 详细规格）+ §10.2.13（B5.2 口径，待定稿）**；本节为索引，签名以 PLAN 为准。
+接口层必须提供以下挂钩，mod 只能通过它们与主项目交互。**规格出处**：`PLAN.md` §10.4（挂钩表）+ §10.2.12（B5.1 详细规格）+ §10.2.13（B5.2 详细规格，**已定稿并验收**）；**实现出处**：`app/mod_host.py`（宿主）、`app/cli_chat.py`（`build_core()` / `main()` 接线）、`app/session.py`（协调层闸门 / 注入 / 生命周期 / 出站）。
 
 | # | 挂钩 | 用途 | 约束 | 落地批次 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -37,6 +37,94 @@
 | 8 | **推理闸门（gate）** | mod 只产出**客观状态**（如 `human-state` 判定「已入睡」），**宿主据此决定是否放行主模型推理**；未放行时记入宿主侧 `pending_inbox`（**只记未回复水位**，消息已落 `raw_logs.jsonl`） | 拦截动作属内核职责；**fail-open**（无 mod / 关闭 / 异常 → 一律放行）；关闭态零行为变更 | **B5.2** |
 | 9 | **模型后端注册口**（2026-12-12 用户拍板增设） | mod 注册自定义后端工厂 | **不改 `ChatClient.chat()` 签名（D14）**；未注册 → 零行为变更；**v0.3 追加：多模态一律走并列方法 `chat_rich()`** | **B5.1 注册表（已落地 `473f5f6`）/ B5.2 接线** |
 | 10 | **媒体服务口（media service）**（2026-12-12 用户拍板增设） | mod 调用宿主媒体能力：识别（`describe`）/ 输出（`speak` / `render`） | **宿主无任何默认输出实现**（无 mod 注册后端 = 无输出能力）；mod **不得**直接 import `google.genai` / 不得碰 `app/llm.py`；**原件由宿主落 `memory/media/`**（mod 不得写 `memory/`、`data/`）；能力缺失时 `host.has()` 返 `False`、硬调服务口**抛异常不静默**（守挂钩 7，必须留 ERROR 日志）；**媒体原件永不进快照** | **v0.3（C0 服务口 + C4' 出站管道）** |
+
+### 3.1 落地状态（2026-12-12，B5.2 验收）
+
+| 项 | 状态 |
+| :--- | :--- |
+| 宿主 `app/mod_host.py`（挂钩 3 / 4 / 7 + 第 9 挂钩注册表 + 5 个挂钩的宿主侧实现） | ✅ 已落地 |
+| 入口接线（`app/cli_chat.py`：`build_core()` 接 gate / inject / lifecycle；`main()` 接 `on_process_start` / `AsyncWorker` / `on_session_end` / `on_process_stop`） | ✅ **仅 CLI 入口** |
+| **QQ 入口接线**（`app/qq_bot.py` 零 diff、`app/adapters/qq_gateway.py` 冻结） | ❌ **未接** → 挂钩 1（turn 级）/ 2 / 5 / 6 / 8 在 QQ 侧**暂不触发**（见 §3.6） |
+| capability 口 / 媒体 / 工具 | ⏳ 待 v0.3（见 §7） |
+
+### 3.2 mod 侧可选顶层函数（**权威签名**）
+
+宿主对每个已加载 mod 做 `getattr(module, name, None)` 探测：**不存在即跳过**（不报错）；存在则经模块级 `call()` 调用（**挂钩 7 隔离**：任何异常 → **恰 1 条 ERROR（带 `exc_info`）+ 主链路不受影响 + 其它 mod 照常**）；宿主**只收集非 `None` 返回**。
+
+| 挂钩 | mod 侧函数（全部可选） | 返回 | 备注 |
+| :--- | :--- | :--- | :--- |
+| 1 生命周期 | `on_process_start()` / `on_turn_start(turn: TurnInfo)` / `on_turn_end(turn: TurnInfo, reply: str)` / `on_session_end()` / `on_process_stop()` | `None` | `on_turn_end` 的 `reply` = **已落盘的清洗后助手原文**（`\|\|\|` 分隔符仍在、未拆条）；**被闸门拦截 / 取消 / 出错的轮次不调 `on_turn_end`**；`on_process_*` 仅入口进程触发一次 |
+| 2 动态区注入 | `dynamic_blocks(turn: TurnInfo)` | `tuple[str, ...]`（**纯文本块**） | 宿主负责命名空间包裹 + `xml_escape`；必须返回 `tuple[str, ...]`，否则该 mod 本轮结果整块丢弃 + 1 条 WARNING |
+| 5 主动出站 | `poll_outbound()` | `tuple[OutboundMessage, ...]` | 元素必须是 `OutboundMessage`，否则整组丢弃 + WARNING；**B5.2 阶段 `media` 必须为空**（非空 → 整条丢弃 + 1 条 WARNING） |
+| 6 调度宿主 | `scheduled_jobs()` | `tuple[tuple[float, Callable[[], None]], ...]` | `(间隔秒, 回调)`；间隔必须**有限且 > 0**（宿主下限 `MOD_JOB_MIN_INTERVAL_SECONDS = 1.0`），非法项丢弃 + 1 条 WARNING |
+| 8 推理闸门 | `gate_signal(turn: TurnInfo)` | `GateSignal \| None` | **mod 只产出客观状态**；**拦截决策属宿主**；非 `GateSignal` 返回 → 放行 |
+
+**共同纪律**：生命周期 / 闸门 / 注入只在**协调层路径**（`TurnCoordinator`）触发；模块级 `handle_turn()`（`app/core.py`）**不触发任何挂钩**。mod **不得**自起线程 / 调度器 / 守护进程 / 子进程（宿主有源码纪律测试）。
+
+### 3.3 数据类型（`app/mod_host.py`，全部 frozen dataclass）
+
+| 类型 | 字段 | 口径 |
+| :--- | :--- | :--- |
+| `TurnInfo` | `msg_ids: tuple[int, ...]` / `text: str` / `now: int` | **只读、绝不含 `system_instruction`**；`text` = 本批 user 文本 `\n` 拼接；`now` = 秒级 Unix UTC；闸门放行搭便车时 `msg_ids` / `text` **含 pending 消息** |
+| `GateSignal` | `state: str` / `wake_at: int \| None = None` | **只有 `state == "sleeping"`（常量 `GATE_SLEEPING`）会拦截**；其它值 → 放行（**fail-open**） |
+| `OutboundMessage` | `text: str` / `media: tuple[str, ...] = ()` | `media` 为**预留口**，v0.3 C4' 开放 |
+| `ModDeclaration` | `name` / `module` / `snapshot_exclude` | 宿主只读；mod 不得改 |
+
+### 3.4 宿主侧 API（mod 可调用）
+
+**只读数据口（挂钩 3）**——实现必须返回**不可变副本**；`mod_host.enabled=false` 时一律返回空 / `None`：
+
+| API | 返回 | 说明 |
+| :--- | :--- | :--- |
+| `host.active_window()` | `tuple` | 当前活跃窗口（`raw_logs` 行） |
+| `host.last_recalled()` | `tuple` | 上一轮召回结果 |
+| `host.system_state(key)` | `object` | `system_state` 键值 |
+
+**自有存储（挂钩 4）**：
+
+| API | 返回 | 约束 |
+| :--- | :--- | :--- |
+| `host.mod_config_path(name)` | `Path` | `<repo_root>/config/mods/<name>.yaml` |
+| `host.mod_data_dir(name)` | `Path` | `<repo_root>/modsdata/<name>/` |
+| `host.write_mod_file(name, relative, data)` | `bool` | 扩展名白名单 `.md .txt .json .jsonl .yaml .yml .sqlite`；单文件 **≤ 20 MB**；**原子写**；密钥扫描命中即拒；失败 → `False` + 1 条 ERROR |
+| `host.read_mod_file(name, relative)` | `bytes \| None` | 不存在 → `None`；越界 / 超限 → `None` + 1 条 WARNING |
+
+**禁写区**（宿主硬拦）：`memory/`、`data/`、`mods/`、`app/`、`tests/`、`config/`、`.git/`、`config/mods/`；路径含符号链接 / 目录联接 / `..` / 盘符 / 保留名 → **拒绝**。
+
+**挂钩查询 / 能力口**：
+
+| API | 返回 | 状态 |
+| :--- | :--- | :--- |
+| `host.mods()` | `Mapping[str, ModDeclaration]` | ✅ |
+| `host.call_hook(name, *args, default=None)` | `tuple[object, ...]` | ✅ |
+| `host.collect_dynamic_blocks(turn)` / `gate_decision(turn)` / `collect_outbound()` / `scheduled_jobs()` | 见 §3.2 | ✅（宿主内部亦用） |
+| `host.capabilities()` | `frozenset[str]`（**恒空**） | ⏳ **待 v0.3 C0** |
+| `host.has(name)` | `bool`（**恒 `False`**） | ⏳ **待 v0.3 C0** |
+
+**第 9 挂钩（模型后端注册口）**：`host.backend_registry.register(name, factory) -> bool` / `.get(name)` / `.names()`。
+- `name` 必须是**合法标识符路径**（`[A-Za-z0-9_.]`，各段 `isidentifier()`）；重复注册 → 1 条 WARNING + `False`。
+- **宿主唯一调用形态 = `factory(config=cfg)`**（L1 裁决 ④，2026-12-12）——工厂自行从 `config` 取模型名 / 端点 / key，**不得改 `ChatClient.chat()` 签名（D14）**。
+- 宿主行为：`mod_host.backend` 非空且已注册 → 用工厂构造主对话 client；**未注册 → 1 条 WARNING + 回退默认构造**；**工厂抛异常 → 1 条 ERROR + 回退默认构造**（主链路绝不炸）。
+
+### 3.5 宿主侧限制与开关（mod 必须知道的硬约束）
+
+| 项 | 口径 |
+| :--- | :--- |
+| **配置叶** | `mod_host.enabled`（总开关，默认 `false`）/ `config_dir` / `data_dir` / `gate_enabled`（默认 `false`，与 `enabled` **与门**）/ `inject_enabled`（默认 `false`）/ `backend`（默认 `""`） |
+| **注入上限** | 模块常量（**不进 config**）：`MAX_DYNAMIC_BLOCKS = 4`、`MAX_DYNAMIC_BLOCK_CHARS = 2000`（超长截断；空块丢弃） |
+| **注入位置** | `<injected_blocks>` 包裹 + `xml_escape`，在 `<turn_context>` **之后、最新用户消息之前**；**绝不进 `system_instruction`**（Prompt Cache 静态头锁死） |
+| **出站投递** | 宿主经协调层 `submit()` 由 worker 线程投递；**mod 不得直接调 `handle_turn`**；守 **No-Anchor, No-Speak** |
+| **调度** | 挂宿主 `AsyncWorker` **现有单 daemon 线程**（不起第二个线程）；`async_worker.enabled=false` → **零线程零 job**（每进程 1 条 WARNING） |
+| **闸门语义** | 判定点在协调层 `prepare()` **之前**（user 行已落盘）；拦截 = **不检索 / 不拼 prompt / 不调主模型 / 不 fallback / 不写 assistant 行 / 不推气泡**（用户侧 = 已读不回）；`pending_inbox` **只记未回复水位**（`system_state` 键 `pending_inbox`，**不存正文、不写 `memory/`**）；放行后由**下一条新消息搭便车**并进同一轮（**绝不重复 append user 行**）。管理员斜杠命令 / B4 fallback / 后台代谢**不受闸门影响** |
+| **fail-open** | 无 mod / `enabled=false` / `gate_enabled=false` / mod 异常 / 返回非法 → **一律放行** |
+| **关闭态零行为变更** | `enabled=false` → 不 import 任何 mod、不接任何钩子、`raw_logs` / 气泡 / `system_instruction` / `stats()` 与基线**逐字节一致** |
+
+### 3.6 已知缺口（v0.2 收尾时点，mod 立项前必读）
+
+1. **QQ 入口未接线**：`app/qq_bot.py` / `app/adapters/qq_gateway.py` 在 B5.2 白名单内被冻结 → **挂钩 1（turn 级）/ 2 / 5 / 6 / 8 在 QQ 侧不触发**。**池 A mod 在 QQ 上暂不生效**，须 L1 另立项补接线。
+2. `host.capabilities()` / `host.has()` **恒空 / 恒 `False`**（v0.3 C0 实现）；声明文件 `requires` / `optional` 字段 **v0.3 C0 才加**（**当前未知字段仍报错**）。
+3. `OutboundMessage.media` **恒空**（v0.3 C4' 开放）；**第 10 挂钩媒体服务口** v0.3 落地（见 §7.2）。
+4. `tests/test_mod_host.py` 中 3 处**符号链接越权用例**在本机无 symlink 权限（`WinError 1314`）条件 skip —— 路径越权防护在本机**未被这几条用例实测覆盖**（与 mod 日常功能无关）。
 
 **声明文件**（mod 身份、开关、快照声明、能力声明）位置与格式**已定**：`<repo_root>/config/mods/<name>.yaml`，字段 `enabled`（默认 `false`）/ `module`（解析后必须落在 `<repo_root>/mods/<name>/` 内）/ `snapshot_exclude`（路径**相对仓库根**）；模板 `*.example.yaml` 入库、本地 `*.yaml` 忽略。详见 `config/mods/README.md`。**v0.3 C0 追加两个能力字段**（见 §7）：`requires` / `optional`（capability 列表；**未知字段仍报错** → 解析器与字段同批改）。
 
