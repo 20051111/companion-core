@@ -17,6 +17,40 @@ logger = logging.getLogger(__name__)
 NON_RETRYABLE_KINDS = frozenset({"auth", "quota", "region", "not_found"})
 
 
+def _validate_media(media: Sequence[dict]) -> tuple[dict, ...]:
+    if not isinstance(media, Sequence) or isinstance(media, (str, bytes, bytearray, memoryview)):
+        raise LLMError("media must be a sequence of dictionaries")
+    items = tuple(media)
+    normalized: list[dict] | None = None
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise LLMError("media items must be dictionaries")
+        kind = item.get("kind")
+        if not isinstance(kind, str):
+            raise LLMError("media kind must be a string")
+        if kind != "image":
+            raise LLMError(f"unsupported media kind: {kind}")
+        if "data" not in item or "mime" not in item:
+            raise LLMError("media item must contain kind, data, and mime")
+        data = item["data"]
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise LLMError("media data must be bytes")
+        mime = item["mime"]
+        if not isinstance(mime, str) or not mime or not mime.startswith("image/"):
+            raise LLMError("media mime must be a non-empty image MIME type")
+        if not isinstance(data, bytes):
+            if normalized is None:
+                normalized = list(items)
+            normalized[index] = {**item, "data": bytes(data)}
+    return items if normalized is None else tuple(normalized)
+
+
+def _data_uri(item: dict) -> str:
+    import base64
+
+    return "data:" + item["mime"] + ";base64," + base64.b64encode(item["data"]).decode("ascii")
+
+
 class LLMError(Exception):
     """聊天客户端层错误。"""
 
@@ -47,6 +81,7 @@ class GeminiClient:
         client_factory: Callable[..., Any] | None = None,
         sleep: Callable[[float], None] | None = None,
         random_uniform: Callable[[float, float], float] | None = None,
+        capabilities: frozenset[str] | set[str] | tuple[str, ...] = (),
     ) -> None:
         import random
         import time
@@ -60,6 +95,11 @@ class GeminiClient:
         self.endpoint = endpoint
         self._client_factory = client_factory
         self._client: Any | None = None
+        self._capabilities = frozenset(capabilities)
+
+    @property
+    def capabilities(self) -> frozenset[str]:
+        return self._capabilities
 
     def chat(self, *, system_instruction: str, history: list[dict], user_text: str) -> str:
         try:
@@ -110,6 +150,64 @@ class GeminiClient:
             raise LLMError("empty response")
         return text
 
+    def chat_rich(
+        self, *, system_instruction: str, history: list[dict], user_text: str,
+        media: tuple[dict, ...],
+    ) -> str:
+        normalized_media = _validate_media(media)
+        try:
+            from google.genai import types as gt
+
+            contents = [
+                gt.Content(
+                    role="model" if message["role"] == "assistant" else "user",
+                    parts=[gt.Part(text=message["text"])],
+                )
+                for message in history
+            ]
+            parts = [gt.Part(text=user_text)]
+            parts.extend(
+                gt.Part.from_bytes(data=item["data"], mime_type=item["mime"])
+                for item in normalized_media
+            )
+            contents.append(gt.Content(role="user", parts=parts))
+
+            if self._client is None:
+                factory = self._client_factory
+                if factory is None:
+                    from google.genai import Client
+
+                    factory = Client
+                kwargs: dict[str, Any] = {"api_key": self.api_key}
+                if self.endpoint:
+                    kwargs["http_options"] = {"base_url": self.endpoint}
+                self._client = factory(**kwargs)
+
+            request = dict(
+                model=self.model,
+                contents=contents,
+                config=gt.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    thinking_config=gt.ThinkingConfig(thinking_budget=0, include_thoughts=False),
+                ),
+            )
+            for attempt in range(3):
+                try:
+                    response = self._client.models.generate_content(**request)
+                except Exception as exc:
+                    message = str(exc)
+                    if attempt == 2 or ("503" not in message and "UNAVAILABLE" not in message):
+                        raise
+                    self._sleep(2.0 ** attempt + self._random_uniform(0, 0.5))
+                else:
+                    break
+        except Exception as exc:
+            raise LLMError(f"gemini call failed: {exc}") from exc
+        text = response.text
+        if text is None:
+            raise LLMError("empty response")
+        return text
+
 
 class OpenAICompatClient:
     def __init__(
@@ -122,6 +220,7 @@ class OpenAICompatClient:
         disable_thinking_kwargs: bool = True,
         thinking_effort: str | None = None,
         client_factory: Callable[..., Any] | None = None,
+        capabilities: frozenset[str] | set[str] | tuple[str, ...] = (),
     ) -> None:
         if api_key.strip() == "":
             label = provider or "openai-compat"
@@ -134,6 +233,11 @@ class OpenAICompatClient:
         self.thinking_effort = thinking_effort if thinking_effort is not None and thinking_effort.strip() else None
         self._client_factory = client_factory
         self._client: Any | None = None
+        self._capabilities = frozenset(capabilities)
+
+    @property
+    def capabilities(self) -> frozenset[str]:
+        return self._capabilities
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -152,6 +256,37 @@ class OpenAICompatClient:
         messages = [{"role": "system", "content": system_instruction}]
         messages.extend({"role": message["role"], "content": message["text"]} for message in history)
         messages.append({"role": "user", "content": user_text})
+        kwargs: dict[str, Any] = {"model": self.model, "messages": messages}
+        if self.thinking_effort is not None:
+            kwargs["reasoning_effort"] = self.thinking_effort
+        elif self.disable_thinking_kwargs:
+            kwargs["reasoning_effort"] = "none"
+            kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+        try:
+            response = self._get_client().chat.completions.create(**kwargs)
+        except Exception as exc:
+            raise LLMError(f"openai-compat call failed: {exc}") from exc
+        text = response.choices[0].message.content
+        if text is None:
+            raise LLMError("empty response")
+        return text
+
+    def chat_rich(
+        self, *, system_instruction: str, history: list[dict], user_text: str,
+        media: tuple[dict, ...],
+    ) -> str:
+        normalized_media = _validate_media(media)
+        messages = [{"role": "system", "content": system_instruction}]
+        messages.extend({"role": message["role"], "content": message["text"]} for message in history)
+        if normalized_media:
+            content: str | list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+            content.extend(
+                {"type": "image_url", "image_url": {"url": _data_uri(item)}}
+                for item in normalized_media
+            )
+        else:
+            content = user_text
+        messages.append({"role": "user", "content": content})
         kwargs: dict[str, Any] = {"model": self.model, "messages": messages}
         if self.thinking_effort is not None:
             kwargs["reasoning_effort"] = self.thinking_effort
@@ -446,13 +581,22 @@ class AgyCliClient:
 
 
 class FakeClient:
-    def __init__(self, responses: Sequence[str], *, name: str = "fake") -> None:
+    def __init__(
+        self, responses: Sequence[str], *, name: str = "fake",
+        capabilities: frozenset[str] | set[str] | tuple[str, ...] = (),
+    ) -> None:
         if not responses or not all(isinstance(response, str) for response in responses):
             raise ValueError("responses must be a non-empty sequence of strings")
         self._responses = tuple(responses)
         self.name = name
         self.calls = 0
         self.call_log: list[tuple[str, tuple[dict, ...], str]] = []
+        self.rich_calls: list[tuple[str, tuple[dict, ...], tuple[dict, ...], str]] = []
+        self._capabilities = frozenset(capabilities)
+
+    @property
+    def capabilities(self) -> frozenset[str]:
+        return self._capabilities
 
     def chat(self, *, system_instruction: str, history: list[dict], user_text: str) -> str:
         response_index = self.calls
@@ -460,4 +604,16 @@ class FakeClient:
         if response_index >= len(self._responses):
             raise LLMError("fake responses exhausted")
         self.call_log.append((system_instruction, tuple(history), user_text))
+        return self._responses[response_index]
+
+    def chat_rich(
+        self, *, system_instruction: str, history: list[dict], user_text: str,
+        media: tuple[dict, ...],
+    ) -> str:
+        normalized_media = _validate_media(media)
+        response_index = self.calls
+        self.calls += 1
+        if response_index >= len(self._responses):
+            raise LLMError("fake responses exhausted")
+        self.rich_calls.append((system_instruction, tuple(history), normalized_media, user_text))
         return self._responses[response_index]

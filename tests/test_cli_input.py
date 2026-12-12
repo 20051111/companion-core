@@ -1089,3 +1089,209 @@ def test_build_core_enabled_switches_with_disabled_subswitches(
         assert (core.gate is None) == (not expected_gate)
         assert (core.inject is None) == (not expected_inject)
         assert (core.mod_host is None) == (not enabled)
+
+
+@pytest.fixture
+def _media_config_path(mod_config_path):
+    def write(*, media=None, models=None, fallback=None, **mod_host):
+        path = mod_config_path(**mod_host)
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+        cfg.pop("media", None)
+        if media is not None:
+            cfg["media"] = media
+        if models is not None:
+            cfg["models"].update(models)
+            if models.get("main_chat_protocol") == "openai":
+                cfg["endpoints"]["gemini"] = "https://main.invalid/v1"
+        if fallback is not None:
+            cfg["fallback"].update(fallback)
+        if mod_host:
+            # The config loader resolves relative mod paths against the project root.
+            cfg["mod_host"]["config_dir"] = str(path.parent / "config" / "mods")
+        path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        return path
+
+    return write
+
+
+@pytest.fixture
+def _write_cli_test_mod(tmp_path, monkeypatch):
+    import sys
+
+    def is_mod(name):
+        return name == "mods" or name.startswith("mods.")
+
+    for name in tuple(sys.modules):
+        if is_mod(name):
+            monkeypatch.delitem(sys.modules, name)
+
+    def write(*, source="", **extra):
+        declaration = tmp_path / "config" / "mods" / "x.yaml"
+        declaration.parent.mkdir(parents=True)
+        declaration.write_text(yaml.safe_dump({"enabled": True, "module": "mods.x", **extra}), encoding="utf-8")
+        module = tmp_path / "mods" / "x" / "__init__.py"
+        module.parent.mkdir(parents=True)
+        module.write_text(source, encoding="utf-8")
+
+    yield write
+
+    for name in tuple(sys.modules):
+        if is_mod(name):
+            del sys.modules[name]
+
+
+@pytest.mark.parametrize(("protocol", "client_type"), [("google", GeminiClient), ("openai", OpenAICompatClient)])
+@pytest.mark.parametrize("host_enabled", [False, True])
+def test_build_core_c0_defaults_to_no_capabilities(_media_config_path, caplog, protocol, client_type, host_enabled):
+    switches = {"enabled": True} if host_enabled else {}
+    path = _media_config_path(models={"main_chat_protocol": protocol}, **switches)
+    core = cli_chat.build_core(path, embedder=FakeEmbedder(8))
+    with core.store:
+        assert not core.config.media.enabled
+        assert isinstance(core.client, client_type)
+        assert core.client.capabilities == core.capabilities() == frozenset()
+        host = core.mod_host
+        if host_enabled:
+            assert host is not None and host.capabilities() == frozenset()
+            assert host.has("media.in.image") is False
+        else:
+            assert host is None
+        assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize(("protocol", "client_type"), [("google", GeminiClient), ("openai", OpenAICompatClient)])
+def test_build_core_c0_injects_image_capability(_media_config_path, protocol, client_type):
+    path = _media_config_path(
+        enabled=True, media={"enabled": True, "input": ["image"]},
+        models={"main_chat_protocol": protocol, "main_chat_input": ["image", "audio"]},
+    )
+    core = cli_chat.build_core(path, embedder=FakeEmbedder(8))
+    with core.store:
+        expected = frozenset({"media.in.image"})
+        assert isinstance(core.client, client_type)
+        assert core.client.capabilities == core.capabilities() == core.mod_host.capabilities() == expected
+        assert core.mod_host.has("media.in.image") is True
+        assert core.mod_host.has("media.in.audio") is False
+
+
+def test_build_core_c0_intersects_media_and_model_inputs(_media_config_path):
+    path = _media_config_path(
+        media={"enabled": True, "input": ["audio"]}, models={"main_chat_input": ["image"]},
+    )
+    core = cli_chat.build_core(path, embedder=FakeEmbedder(8))
+    with core.store:
+        assert core.client.capabilities == core.capabilities() == frozenset()
+
+
+def test_build_core_c0_intersects_capabilities_with_fallback(_media_config_path):
+    path = _media_config_path(
+        enabled=True, media={"enabled": True, "input": ["image"]}, models={"main_chat_input": ["image"]},
+        fallback={
+            "enabled": True, "model": "unused-fallback-model", "api_key": "unused-test-key",
+            "endpoint": "https://fallback.invalid/v1",
+        },
+    )
+    core = cli_chat.build_core(path, embedder=FakeEmbedder(8))
+    with core.store:
+        assert isinstance(core.fallback_client, OpenAICompatClient)
+        assert core.fallback_client.capabilities == frozenset()
+        assert core.client.capabilities == frozenset({"media.in.image"})
+        assert core.capabilities() == core.mod_host.capabilities() == frozenset()
+
+
+@pytest.mark.parametrize("factory_fails", [False, True])
+def test_build_core_c0_preserves_legacy_backend_factory(_media_config_path, monkeypatch, factory_fails):
+    class LegacyClient:
+        def chat(self, *, system_instruction, history, user_text):
+            return "x"
+
+    legacy = LegacyClient()
+    factory = Mock(return_value=legacy, side_effect=RuntimeError("factory failure") if factory_fails else None)
+
+    class HostWithBackend(cli_chat.ModHost):
+        def __init__(self, repo_root, config, *, view=None):
+            super().__init__(repo_root, config, view=view)
+            assert self.backend_registry.register("custom", factory)
+
+    monkeypatch.setattr(cli_chat, "ModHost", HostWithBackend)
+    path = _media_config_path(
+        enabled=True, backend="custom", media={"enabled": True, "input": ["image"]},
+        models={"main_chat_input": ["image"]},
+    )
+    core = cli_chat.build_core(path, embedder=FakeEmbedder(8))
+    with core.store:
+        factory.assert_called_once_with(config=core.config)
+        if factory_fails:
+            assert isinstance(core.client, GeminiClient)
+            expected = frozenset({"media.in.image"})
+            assert core.client.capabilities == expected
+        else:
+            assert core.client is legacy
+            expected = frozenset()
+        assert core.capabilities() == core.mod_host.capabilities() == expected
+
+
+@pytest.mark.parametrize("media_enabled", [False, True])
+def test_build_core_c0_mod_requires_negotiated_capability(_media_config_path, _write_cli_test_mod, caplog, media_enabled):
+    _write_cli_test_mod(requires=["media.in.image"])
+    path = _media_config_path(
+        enabled=True, media={"enabled": media_enabled, "input": ["image"]}, models={"main_chat_input": ["image"]},
+    )
+    core = cli_chat.build_core(path, embedder=FakeEmbedder(8))
+    with core.store:
+        host = core.mod_host
+        assert host is not None and ("x" in host.mods()) is media_enabled
+        warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+        assert warnings and all("media.in.image" in msg and "for x rejected" in msg for msg in warnings)
+        assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+
+
+def test_build_core_c0_reload_leaves_mod_without_requires_unchanged(
+    _media_config_path, _write_cli_test_mod, monkeypatch, caplog,
+):
+    import sys
+
+    _write_cli_test_mod(source="IMPORT_TOKEN = object()\n")
+    initial = []
+
+    class ObservedHost(cli_chat.ModHost):
+        def __init__(self, repo_root, config, *, view=None):
+            super().__init__(repo_root, config, view=view)
+            module = sys.modules["mods.x"]
+            initial.append((dict(self.mods()), module, module.IMPORT_TOKEN))
+
+    monkeypatch.setattr(cli_chat, "ModHost", ObservedHost)
+    core = cli_chat.build_core(_media_config_path(enabled=True), embedder=FakeEmbedder(8))
+    with core.store:
+        (before, module, token), = initial
+        assert set(before) == {"x"} and core.mod_host.mods() == before
+        assert sys.modules["mods.x"] is module and module.IMPORT_TOKEN is token
+        assert core.mod_host.capabilities() == frozenset()
+        assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def test_build_core_c0_capability_wiring_structure():
+    import ast
+
+    params = inspect.signature(cli_chat._default_client_factory).parameters
+    assert params["capabilities"].kind is inspect.Parameter.KEYWORD_ONLY
+    calls = [node for node in ast.walk(ast.parse(inspect.getsource(cli_chat.build_core))) if isinstance(node, ast.Call)]
+    constructor, = (call for call in calls if isinstance(call.func, ast.Name) and call.func.id == "CompanionCore")
+    injection, = (
+        call for call in calls if isinstance(call.func, ast.Attribute) and call.func.attr == "set_capabilities"
+    )
+    assert constructor.lineno < injection.lineno
+
+
+@pytest.mark.parametrize(("name", "baseline_sha256"), [
+    ("run_repl", "1713a551e09fcd5fddeaa3a43244fd57a55c3dd3b69b34d0f723104f287cb082"),
+    ("main", "86853dc0aa1d8f06fc77e43964d89ed771f832ac9a12c48b9208a452ec5b4e4f"),
+])
+def test_cli_c0_repl_and_main_source_matches_baseline(name, baseline_sha256):
+    import ast
+    import hashlib
+
+    # SHA-256 of the AST-extracted function source from 7324135:app/cli_chat.py.
+    source = inspect.getsource(cli_chat)
+    node, = (node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef) and node.name == name)
+    assert hashlib.sha256(ast.get_source_segment(source, node).encode("utf-8")).hexdigest() == baseline_sha256

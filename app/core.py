@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from app.capabilities import MEDIA_STRIPPED_NOTICE, declared_capabilities, negotiate
 from app.config import Config, OutputCfg
 from app.context_builder import BuiltContext, ContextBuildError, ContextBuilder
 from app.llm import ChatClient, LLMError
@@ -101,6 +102,13 @@ class CompanionCore:
         self.on_fallback: Callable[[], None] | None = None
         self._consecutive_main_failures = 0
         self._monotonic = monotonic if monotonic is not None else time.monotonic
+        self._rich_request: tuple[dict, ...] = ()
+
+    def capabilities(self) -> frozenset[str]:
+        sources = [getattr(self.client, "capabilities", frozenset())]
+        if self.fallback_client is not None:
+            sources.append(getattr(self.fallback_client, "capabilities", frozenset()))
+        return negotiate(declared_capabilities(self.config), *sources)
 
     def _fallback_threshold_reached(self, started: float | None = None) -> bool:
         cfg = self.config.fallback
@@ -140,6 +148,52 @@ class CompanionCore:
                 # A terminal output failure must not change the model error contract.
                 logger.error("Fallback switch notice could not be displayed")
         return fallback.chat(**request)
+
+    def _chat_rich_fallback(self, ctx: BuiltContext, fallback: ChatClient) -> str:
+        return fallback.chat(
+            system_instruction=ctx.system_instruction,
+            history=ctx.history,
+            user_text=MEDIA_STRIPPED_NOTICE + "\n" + ctx.user_text,
+        )
+
+    def _chat_rich(self, ctx: BuiltContext) -> str:
+        fallback = self.fallback_client
+        if self.config.fallback.enabled and fallback is not None and self.fallback_active:
+            return self._chat_rich_fallback(ctx, fallback)
+
+        rich = getattr(self.client, "chat_rich", None)
+        if not callable(rich):
+            raise CoreError("client does not support rich requests")
+        request = dict(
+            system_instruction=ctx.system_instruction,
+            history=ctx.history,
+            user_text=ctx.user_text,
+            media=self._rich_request,
+        )
+        if not self.config.fallback.enabled or fallback is None:
+            return rich(**request)
+
+        if not self._fallback_threshold_reached():
+            started = self._monotonic()
+            try:
+                reply = rich(**request)
+            except LLMError:
+                self._consecutive_main_failures += 1
+                if not self._fallback_threshold_reached(started):
+                    raise
+            else:
+                self._consecutive_main_failures = 0
+                if not self._fallback_threshold_reached(started):
+                    return reply
+
+        self.fallback_active = 1
+        logger.warning("Main chat switched to fallback model")
+        if (notify := self.on_fallback) is not None:
+            try:
+                notify()
+            except Exception:
+                logger.error("Fallback switch notice could not be displayed")
+        return self._chat_rich_fallback(ctx, fallback)
 
     def handle_turn(self, text: str, media: list | None = None) -> list[str]:
         try:
@@ -189,6 +243,8 @@ class CompanionCore:
         if cancel is not None and cancel.is_set():
             raise CoreError("turn cancelled")
         try:
+            if self._rich_request:
+                return self._chat_rich(ctx)
             return self._chat(ctx)
         except LLMError as exc:
             raise CoreError(str(exc)) from exc

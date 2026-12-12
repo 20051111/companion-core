@@ -66,13 +66,14 @@ def test_template_has_exactly_90_leaves(example_yaml_path):
     template = _load_template_yaml(example_yaml_path)
     assert set(template) == {
         "paths", "api_keys", "endpoints", "models", "window", "retrieval", "pager", "purify_backend",
-        "logging", "timezone", "qq", "output", "fallback", "async_worker", "mod_host",
+        "logging", "timezone", "qq", "output", "fallback", "async_worker", "mod_host", "media",
     }
     leaves = dict(_leaves(template))
-    assert len(leaves) == 90
+    assert len(leaves) == 96
     assert {path for path, value in leaves.items() if isinstance(value, list)} == {
         "retrieval.anchor_phrases.recall", "retrieval.anchor_phrases.decision", "pager.categories",
         "purify_backend.backoff_seconds", "qq.admin_user_ids", "qq.allow_group_ids",
+        "media.input", "models.main_chat_input",
     }
 
 
@@ -80,7 +81,7 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
     template_leaves = dict(_leaves(_load_template_yaml(example_yaml_path)))
     declared = list(iter_leaf_fields())
     dataclass_leaves = dict(declared)
-    assert len(declared) == 90
+    assert len(declared) == 96
     assert template_leaves.keys() == dataclass_leaves.keys()
     assert list(dataclass_leaves) == list(template_leaves)
     for path, value in template_leaves.items():
@@ -129,6 +130,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "models.main_chat_protocol": "google",
         "models.disable_thinking_kwargs": True,
         "models.embedding": "Qwen/Qwen3-Embedding-0.6B",
+        "models.main_chat_input": ("image", "audio"),
         "window.hard_limit_tokens": 35000,
         "window.evict_target_tokens": 15000,
         "window.token_estimator": "tiktoken",
@@ -195,8 +197,13 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "mod_host.gate_enabled": False,
         "mod_host.inject_enabled": False,
         "mod_host.backend": "",
+        "media.enabled": False,
+        "media.input": ("image", "audio"),
+        "media.max_image_bytes": 10485760,
+        "media.max_audio_seconds": 60,
+        "media.history_turns": 0,
     }
-    assert len(expected) == 90
+    assert len(expected) == 96
     assert list(expected) == [path for path, _ in iter_leaf_fields()]
     for path, value in expected.items():
         assert _get(cfg, path) == value, path
@@ -787,3 +794,67 @@ def test_repo_cleanliness(repo_root, monkeypatch):
     for line in status.stdout.splitlines():
         for path in line[3:].split(" -> "):
             assert not path.strip('"').startswith(forbidden), line
+
+
+def test_c0_defaults_when_media_and_main_chat_input_are_omitted(_mutate):
+    from app.config import MediaCfg
+
+    cfg = _mutate("media", _DELETE, ("models.main_chat_input", _DELETE))
+    assert cfg.media == MediaCfg()
+    assert cfg.media.enabled is False
+    assert cfg.media.input == cfg.models.main_chat_input == ("image", "audio")
+    assert cfg.media.max_image_bytes == 10485760
+    assert cfg.media.max_audio_seconds == 60
+    assert cfg.media.history_turns == 0
+    assert _mutate("media", {"enabled": True}).media == MediaCfg(enabled=True)
+
+
+@pytest.mark.parametrize(("path", "value", "message"), [
+    ("media.enabled", "false", "expected a boolean"),
+    ("media.max_image_bytes", True, "expected an integer"),
+    ("media.max_audio_seconds", True, "expected an integer"),
+    ("media.history_turns", False, "expected an integer"),
+    ("media.max_image_bytes", 1023, "must be at least 1024"),
+    ("media.max_audio_seconds", 0, "must be at least 1"),
+    ("media.max_audio_seconds", 601, "must be at most 600"),
+    ("media.history_turns", -1, "must be at least 0"),
+    ("media.history_turns", 11, "must be at most 10"),
+])
+def test_c0_media_scalar_validation(_mutate, path, value, message):
+    with pytest.raises(ConfigError, match=rf"^{re.escape(f'{path}: {message}')}$"):
+        _mutate(path, value)
+
+
+@pytest.mark.parametrize("path", ["media.input", "models.main_chat_input"])
+@pytest.mark.parametrize(("value", "suffix"), [
+    ("image", ": expected a list"),
+    (["audio", "video"], "[1]: must be 'image' or 'audio'"),
+    ([""], "[0]: expected a non-empty string"),
+    ([True], "[0]: expected a non-empty string"),
+])
+def test_c0_input_modality_validation(_mutate, path, value, suffix):
+    with pytest.raises(ConfigError, match=rf"^{re.escape(path + suffix)}$"):
+        _mutate(path, value)
+
+
+@pytest.mark.parametrize("path", ["media.input", "models.main_chat_input"])
+def test_c0_empty_input_modality_list_is_allowed(_mutate, path):
+    assert _get(_mutate(path, []), path) == ()
+
+
+def test_c0_media_accepts_inclusive_integer_bounds(_mutate):
+    cfg = _mutate("media.max_image_bytes", 1024, ("media.max_audio_seconds", 1), ("media.history_turns", 0))
+    assert (cfg.media.max_image_bytes, cfg.media.max_audio_seconds, cfg.media.history_turns) == (1024, 1, 0)
+    cfg = _mutate("media.max_audio_seconds", 600, ("media.history_turns", 10))
+    assert (cfg.media.max_audio_seconds, cfg.media.history_turns) == (600, 10)
+
+
+def test_c0_template_and_schema_media_leaf_order(example_yaml_path):
+    template_paths = [path for path, _ in _leaves(_load_template_yaml(example_yaml_path))]
+    declared_paths = [path for path, _ in iter_leaf_fields()]
+    assert len(template_paths) == len(declared_paths) == 96
+    assert template_paths == declared_paths
+    assert declared_paths.index("models.main_chat_input") == declared_paths.index("models.embedding") + 1
+    assert declared_paths[-5:] == [
+        "media.enabled", "media.input", "media.max_image_bytes", "media.max_audio_seconds", "media.history_turns",
+    ]

@@ -24,6 +24,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.async_worker import AsyncWorker
+from app.capabilities import declared_capabilities
 from app.config import Config, ConfigError, LoggingCfg, find_repo_root, load_config
 from app.context_builder import ContextBuildError, ContextBuilder, format_local_time
 from app.core import CompanionCore, CoreError, split_bubbles
@@ -102,16 +103,18 @@ class _CoreLifecycle:
         self._host.call_hook(name, *args)
 
 
-def _default_client_factory(cfg: Config) -> ChatClient:
+def _default_client_factory(cfg: Config, *, capabilities: frozenset[str] = frozenset()) -> ChatClient:
     if cfg.models.main_chat_protocol == "google":
         client = GeminiClient(
             api_key=cfg.api_keys.gemini, model=cfg.models.main_chat, endpoint=cfg.endpoints.gemini,
+            capabilities=capabilities,
         )
     else:
         client = OpenAICompatClient(
             api_key=cfg.api_keys.gemini, model=cfg.models.main_chat,
             base_url=cfg.endpoints.gemini, provider="gemini",
             disable_thinking_kwargs=cfg.models.disable_thinking_kwargs,
+            capabilities=capabilities,
         )
     return client
 
@@ -123,17 +126,18 @@ def build_core(
     repo_root = find_repo_root() if config_path is None else Path(config_path).resolve().parent
     view = _CoreView()
     mod_host = ModHost(repo_root, cfg, view=view)
+    caps = declared_capabilities(cfg) if cfg.media.enabled else frozenset()
     backend = cfg.mod_host.backend
     if backend and (factory := mod_host.backend_registry.get(backend)) is not None:
         try:
             client = factory(config=cfg)
         except Exception:
             logger.error("mod_host: backend %s failed to construct client", backend, exc_info=True)
-            client = _default_client_factory(cfg)
+            client = _default_client_factory(cfg, capabilities=caps)
     else:
         if backend:
             logger.warning("mod_host: backend %s is not registered; using default client", backend)
-        client = _default_client_factory(cfg)
+        client = _default_client_factory(cfg, capabilities=caps)
     if cfg.purify_backend.kind == "agy_cli":
         purify_client = AgyCliClient(
             command=cfg.purify_backend.command, model=cfg.models.fast_worker_a,
@@ -175,6 +179,7 @@ def build_core(
             fallback_client=fallback_client, gate=gate, inject=inject,
         )
         view.bind(core)
+        mod_host.set_capabilities(core.capabilities())
         core.mod_host = mod_host if hooks_on else None
         core.lifecycle = _CoreLifecycle(mod_host) if hooks_on else None
         return core
