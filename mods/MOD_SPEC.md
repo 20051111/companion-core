@@ -37,6 +37,7 @@
 | 8 | **推理闸门（gate）** | mod 只产出**客观状态**（如 `human-state` 判定「已入睡」），**宿主据此决定是否放行主模型推理**；未放行时记入宿主侧 `pending_inbox`（**只记未回复水位**，消息已落 `raw_logs.jsonl`） | 拦截动作属内核职责；**fail-open**（无 mod / 关闭 / 异常 → 一律放行）；关闭态零行为变更 | **B5.2** |
 | 9 | **模型后端注册口**（2026-12-12 用户拍板增设） | mod 注册自定义后端工厂 | **不改 `ChatClient.chat()` 签名（D14）**；未注册 → 零行为变更；**v0.3 追加：多模态一律走并列方法 `chat_rich()`** | **B5.1 注册表（已落地 `473f5f6`）/ B5.2 接线** |
 | 10 | **媒体服务口（media service）**（2026-12-12 用户拍板增设） | mod 调用宿主媒体能力：识别（`describe`）/ 输出（`speak` / `render`） | **宿主无任何默认输出实现**（无 mod 注册后端 = 无输出能力）；mod **不得**直接 import `google.genai` / 不得碰 `app/llm.py`；**原件由宿主落 `memory/media/`**（mod 不得写 `memory/`、`data/`）；能力缺失时 `host.has()` 返 `False`、硬调服务口**抛异常不静默**（守挂钩 7，必须留 ERROR 日志）；**媒体原件永不进快照** | **v0.3（C0 服务口 + C4' 出站管道）** |
+| 11 | **mod 间协作口（inter-mod channel）**（2026-12-13 用户拍板增设） | mod 之间**只读状态暴露 + 轻量事件广播**，替代互相直接调用 | mod **不得** import 其它 mod；状态只读（`peer_state` 返副本）；事件**只投递给除发布者外的订阅方**；任一 mod 卸载 → 其余自动退回默认（`peer_state` 返 `{}`、事件无订阅者）；关闭态零行为变更 | **已落地 `99dfacd`** |
 
 ### 3.1 落地状态（2026-12-12，B5.2 验收）
 
@@ -59,6 +60,9 @@
 | 5 主动出站 | `poll_outbound()` | `tuple[OutboundMessage, ...]` | 元素必须是 `OutboundMessage`，否则整组丢弃 + WARNING；**B5.2 阶段 `media` 必须为空**（非空 → 整条丢弃 + 1 条 WARNING） |
 | 6 调度宿主 | `scheduled_jobs()` | `tuple[tuple[float, Callable[[], None]], ...]` | `(间隔秒, 回调)`；间隔必须**有限且 > 0**（宿主下限 `MOD_JOB_MIN_INTERVAL_SECONDS = 1.0`），非法项丢弃 + 1 条 WARNING |
 | 8 推理闸门 | `gate_signal(turn: TurnInfo)` | `GateSignal \| None` | **mod 只产出客观状态**；**拦截决策属宿主**；非 `GateSignal` 返回 → 放行 |
+| 11 协作·状态暴露 | `exposed_state()` | `dict`（**纯 JSON 值**） | 返回非 `dict` / `deepcopy` 失败 → 1 条 WARNING + 置空；抛异常 → 1 条 ERROR + **保留旧快照**；宿主缓存快照，`peer_state()` 返副本 |
+| 11 协作·事件接收 | `on_event(name: str, payload: dict)` | `None` | 每次投递经 `call()` 隔离（异常 → 恰 1 条 ERROR，不阻断后续 mod）；**同名事件重入 / 嵌套 > 8 层 → 1 条 WARNING 丢弃**（防环路） |
+| 11 协作·句柄注入 | `bind_peer(peer)` | `None` | 宿主在 `_load()` 成功后注入 `Peer`（仅 `publish` / `peer_state` 两方法，绑定固定 publisher，**不转发其它宿主 API**）；**`mod_host.enabled=false` → 不注入**；mod 必须容忍 `None`（= 无协作通道，退回默认行为） |
 
 **共同纪律**：生命周期 / 闸门 / 注入只在**协调层路径**（`TurnCoordinator`）触发；模块级 `handle_turn()`（`app/core.py`）**不触发任何挂钩**。mod **不得**自起线程 / 调度器 / 守护进程 / 子进程（宿主有源码纪律测试）。
 
@@ -101,6 +105,14 @@
 | `host.collect_dynamic_blocks(turn)` / `gate_decision(turn)` / `collect_outbound()` / `scheduled_jobs()` | 见 §3.2 | ✅（宿主内部亦用） |
 | `host.capabilities()` | `frozenset[str]`（**恒空**） | ⏳ **待 v0.3 C0** |
 | `host.has(name)` | `bool`（**恒 `False`**） | ⏳ **待 v0.3 C0** |
+
+**第 11 挂钩（mod 间协作口）**：`host.publish(publisher, name, payload)` / `host.peer_state(name)`；mod 侧只经注入的 `Peer` 调用。
+- **状态只读**：`peer_state(name)` 返回目标 mod 最近一次 `exposed_state()` 的 **deepcopy 副本**；目标未加载 / 未声明 / `enabled=false` / `name` 非 `str` → **恒 `{}`**（调用方必须容忍空 dict，不得假定键存在）。
+- **缓存刷新点**：`call_hook("on_turn_end")` 与 `call_hook("on_process_start")` 正常返回后、以及 `publish` 投递前；`set_capabilities()` 重载时清空缓存。**mod 不得假定 `exposed_state()` 会被实时调用**——只暴露可容忍秒级陈旧的状态。
+- **事件校验**：`name` 必须是合法标识符且非 Python 关键字；`payload` 必须是 `dict`；非法 → 1 条 WARNING 丢弃、**不抛**。
+- **投递口径**：按 `_modules` 声明顺序、**排除 publisher 自身**、逐个经 `call()` 隔离。
+- **payload 约定（L1 补注）**：`payload` **按引用投递**（宿主不复制）、**无深度上限**；mod 侧只放标量或浅层 dict/list，**不得传大对象、不得在 payload 里放密钥 / 凭据 / 对话原文**，且订阅方不得就地修改 payload。
+- **零耦合铁律**：mod **不得** `import` 其它 mod 模块（宿主 import 链钉死在本 mod 目录内）；跨 mod 协作一律走 `Peer`。
 
 **第 9 挂钩（模型后端注册口）**：`host.backend_registry.register(name, factory) -> bool` / `.get(name)` / `.names()`。
 - `name` 必须是**合法标识符路径**（`[A-Za-z0-9_.]`，各段 `isidentifier()`）；重复注册 → 1 条 WARNING + `False`。
