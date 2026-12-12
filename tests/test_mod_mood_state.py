@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Iterator
 
 import pytest
+import yaml
 from app.config import load_config
 from app.context_builder import ContextBuilder
 from app.core import CompanionCore
@@ -24,7 +25,7 @@ from app.rawlog import RawLog
 from app.retrieval import Retriever
 from app.session import TurnCoordinator
 from app.store import Store
-from mods.mood_state import inject, store
+from mods.mood_state import inject, params as mood_params, store
 from mods.mood_state.state import Params, Signals, State, decay, update
 
 P = Params()
@@ -248,3 +249,101 @@ def test_disabled_declaration_preserves_prompt_bytes(sandbox_mod: Path) -> None:
         disabled = builder.build(TURN.text, mark_accessed=False, injected_blocks=blocks)
         assert disabled.system_instruction.encode() == plain.system_instruction.encode()
         assert disabled.user_text.encode() == plain.user_text.encode()
+
+
+def test_params_template(tmp_path: Path) -> None:
+    data_dir = tmp_path / "modsdata/mood_state"
+    assert mood_params.load_params(data_dir) == P
+    text = (data_dir / "params.yaml").read_text(encoding="utf-8")
+    values = asdict(P)
+    assert len(values) == 16 and yaml.safe_load(text) == values
+    assert len(text.encode("utf-8")) < 2048
+    for comment, setting, (key, value) in zip(text.splitlines()[::2], text.splitlines()[1::2],
+                                                values.items(), strict=True):
+        assert comment.startswith("# ") and comment.endswith(f"（默认 {value}）")
+        assert setting.startswith(f"{key}: ")
+
+
+def test_params_unknown_key(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    (tmp_path / "params.yaml").write_text("initial_energy: 63\nunknown_setting: secret-value\n", encoding="utf-8")
+    assert mood_params.load_params(tmp_path) == replace(P, initial_energy=63)
+    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and "unknown_setting" in warnings[0] and "secret-value" not in warnings[0]
+
+
+def test_params_template_round_trips_without_warnings(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    data_dir = tmp_path / "modsdata/mood_state"
+    assert mood_params.load_params(data_dir, P) == P
+    caplog.clear()
+    assert mood_params.load_params(data_dir, P) == P
+    assert caplog.records == []
+    (data_dir / "params.yaml").write_text("min_value: 0\nmax_value: 80\n", encoding="utf-8")
+    caplog.clear()
+    assert mood_params.load_params(data_dir, P) == replace(P, max_value=80)
+    assert caplog.records == []
+    (data_dir / "params.yaml").write_text("min_value: -1\n", encoding="utf-8")
+    caplog.clear()
+    assert mood_params.load_params(data_dir, P) == P
+    assert len(caplog.records) == 1 and caplog.records[0].levelno == logging.WARNING
+
+
+def test_params_invalid_values(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    (tmp_path / "params.yaml").write_text("initial_energy: true\nburst_threshold: -3\nshort_reply_chars: 21\n",
+                                          encoding="utf-8")
+    assert mood_params.load_params(tmp_path) == replace(P, short_reply_chars=21)
+    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 2
+    for key in ("initial_energy", "burst_threshold"):
+        assert any(key in warning and "int" in warning for warning in warnings)
+
+
+@pytest.mark.parametrize("raw", [b"\xff", b"[malformed-secret", b"[foo]", b"", b"bad: !!bool malformed-secret"])
+def test_params_invalid_document_is_preserved(tmp_path: Path, caplog: pytest.LogCaptureFixture, raw: bytes) -> None:
+    path = tmp_path / "params.yaml"
+    path.write_bytes(raw)
+    assert mood_params.load_params(tmp_path) == P
+    assert path.read_bytes() == raw
+    assert len(caplog.records) == 1 and caplog.records[0].levelno == logging.WARNING
+    assert "malformed-secret" not in caplog.text and caplog.records[0].exc_info is None
+
+
+@pytest.mark.parametrize("bounds", ["min_value: 80\nmax_value: 50\n", "max_value: 101\n"])
+def test_invalid_params_bounds_reset_entire_file(tmp_path: Path, caplog: pytest.LogCaptureFixture, bounds: str) -> None:
+    (tmp_path / "params.yaml").write_text("initial_energy: 68\n" + bounds, encoding="utf-8")
+    assert mood_params.load_params(tmp_path) == P
+    assert len(caplog.records) == 1 and "bounds" in caplog.records[0].message
+
+
+def test_params_import_does_not_create_data_dir(sandbox_mod: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(sandbox_mod)
+    monkeypatch.syspath_prepend(str(sandbox_mod))
+    importlib.import_module("mods.mood_state")
+    assert not Path("modsdata").exists()
+
+
+def test_params_used_on_start_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data_dir = tmp_path / "modsdata/mood_state"
+    data_dir.mkdir(parents=True)
+    path = data_dir / "params.yaml"
+    path.write_text("initial_energy: 70\nmax_value: 80\n", encoding="utf-8")
+    monkeypatch.setattr(inject, "_find_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(inject, "_mood", None)
+    inject.on_process_start()
+    assert inject._mood.params == replace(P, initial_energy=70, max_value=80)
+    assert inject.current_state()["energy"] == 70
+    path.write_text("initial_energy: 30\n", encoding="utf-8")
+    inject.on_turn_end(TURN, "reply")
+    assert inject.current_state()["energy"] == 78
+
+
+def test_params_template_write_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                       caplog: pytest.LogCaptureFixture) -> None:
+    def fail(*_args: object) -> None:
+        raise OSError("sensitive filesystem details")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mood_params.os, "replace", fail)
+        assert mood_params.load_params(tmp_path) == P
+    assert not list(tmp_path.iterdir())
+    assert len(caplog.records) == 1 and caplog.records[0].levelno == logging.WARNING
+    assert "sensitive filesystem details" not in caplog.text

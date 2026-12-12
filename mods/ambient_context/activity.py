@@ -20,7 +20,9 @@ def read_active_cursor(path: Path, clock: Clock) -> int:
         return 0
 
 
-def has_late_night_activity(path: Path, local_now: datetime, cursor: int, clock: Clock) -> bool:
+def has_late_night_activity(
+    path: Path, local_now: datetime, cursor: int, clock: Clock, start: int = 0, end: int = 5,
+) -> bool:
     today = local_now.date()
     try:
         with path.open("rb") as stream:
@@ -35,7 +37,9 @@ def has_late_night_activity(path: Path, local_now: datetime, cursor: int, clock:
                     local = datetime.fromtimestamp(ts, tz=local_now.tzinfo)
                 except (ValueError, OverflowError, OSError, RecursionError):
                     continue
-                if local.date() == today and local.hour < 5:
+                hour = local.hour
+                in_window = (hour >= start or hour < end) if start > end else start <= hour < end
+                if local.date() == today and in_window:
                     return True
     except OSError:
         warn_unavailable("raw log unreadable", clock())

@@ -898,3 +898,146 @@ def test_c0_repeated_injection_does_not_reexecute_module(make_host, tmp_path, ca
         assert "x" in host.mods() and host.capabilities() == caps
         assert sys.modules["mods.x"] is module and module.IMPORT_TOKEN is token
     assert not caplog.records
+
+
+@pytest.fixture
+def make_bg_host(make_host, tmp_path, monkeypatch):
+    original_load = load_config
+    monkeypatch.setattr(mod_host, "_last_bg_warning", {})
+
+    def build(*, backend_kind="agy_cli", **kwargs):
+        def load_with_background(path, *, repo_root):
+            file = repo_root / path
+            raw = yaml.safe_load(file.read_text(encoding="utf-8"))
+            raw["purify_backend"].update(kind=backend_kind, command="agy", workdir=str(tmp_path / "agy"))
+            raw["models"].update(fast_worker_a="fake-model", fast_worker_a_effort="medium")
+            file.write_text(yaml.safe_dump(raw), encoding="utf-8")
+            return original_load(path, repo_root=repo_root)
+
+        monkeypatch.setattr(sys.modules[__name__], "load_config", load_with_background)
+        return make_host(**kwargs)
+
+    return build
+
+
+def test_hb_background_client_disabled_is_silent_and_does_not_construct(make_host, caplog, monkeypatch):
+    class DisabledConfig:
+        def __getattr__(self, name):
+            pytest.fail(f"disabled host read config: {name}")
+
+    host = make_host(enabled=False)
+    config = DisabledConfig()
+    config.mod_host = host._config.mod_host
+    monkeypatch.setattr(host, "_config", config)
+    monkeypatch.setattr(mod_host, "AgyCliClient", lambda **_: pytest.fail("unexpected construction"))
+    assert host.background_client("x", json_schema={"type": "object"}, result_key="k") is None
+    assert not caplog.records
+
+
+def test_hb_background_client_builds_fresh_configured_agy_client(make_bg_host, tmp_path):
+    host = make_bg_host()
+    schema = {"type": "object", "properties": {"ideas": {"type": "array"}}}
+    first = host.background_client("x", json_schema=schema, result_key="k", tail="...")
+    second = host.background_client("x", json_schema=schema, result_key="k", tail="...")
+    assert isinstance(first, mod_host.AgyCliClient) and isinstance(second, mod_host.AgyCliClient)
+    assert first is not second
+    assert first._json_schema is second._json_schema is schema
+    assert first._result_key == "k" and first._tail == "..."
+    assert first._command == ("agy",) and first._workdir == tmp_path / "agy"
+    assert first.model == "fake-model" and first._effort == "medium"
+    assert not first._workdir.exists()
+
+
+def test_hb_background_client_injects_only_declared_mod_hooks(make_bg_host, tmp_path, monkeypatch):
+    hosts_called_for = []
+    original = mod_host.ModHost.background_client
+
+    def track_client(host, name, **kwargs):
+        hosts_called_for.append(name)
+        return original(host, name, **kwargs)
+
+    monkeypatch.setattr(mod_host.ModHost, "background_client", track_client)
+    _source(
+        tmp_path, "a/__init__.py",
+        "BACKGROUND_JSON_SCHEMA = {'type': 'object'}\n"
+        "BACKGROUND_RESULT_KEY = 'notes'\nBACKGROUND_TAIL = 'tail'\n"
+        "received = []\ndef bind_background_client(client): received.append(client)\n",
+    )
+    _source(tmp_path, "b/__init__.py", "VALUE = 1\n")
+    _source(tmp_path, "c/__init__.py", "received = []\ndef bind_background_client(client): received.append(client)\n")
+    host = make_bg_host(declarations={name: {"enabled": True, "module": f"mods.{name}"} for name in "abc"})
+    assert set(host.mods()) == {"a", "b", "c"} and hosts_called_for == ["a"]
+    (client,) = sys.modules["mods.a"].received
+    assert client is not None and client._result_key == "notes" and client._tail == "tail"
+    assert not hasattr(sys.modules["mods.b"], "bind_background_client")
+    assert sys.modules["mods.c"].received == []
+
+
+def test_hb_background_client_bind_failure_isolated(make_bg_host, tmp_path, caplog):
+    _source(
+        tmp_path, "d/__init__.py",
+        "BACKGROUND_JSON_SCHEMA = {'type': 'object'}\n"
+        "def bind_background_client(client): raise RuntimeError('sk-fixture')\n",
+    )
+    _source(tmp_path, "e/__init__.py", "VALUE = 'loaded'\n")
+    host = make_bg_host(declarations={name: {"enabled": True, "module": f"mods.{name}"} for name in "de"})
+    errors = _records(caplog, logging.ERROR)
+    assert set(host.mods()) == {"d", "e"} and len(errors) == len(caplog.records) == 1
+    assert errors[0].exc_info is not None and "mods.d.bind_background_client" in errors[0].getMessage()
+    assert "sk-fixture" not in caplog.text and sys.modules["mods.e"].VALUE == "loaded"
+
+
+def test_hb_background_client_warns_once_per_reason_in_600_seconds(make_bg_host, caplog, monkeypatch):
+    from types import SimpleNamespace
+
+    now = 0
+    monkeypatch.setattr(mod_host, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(mod_host, "AgyCliClient", lambda **_: pytest.fail("unexpected construction"))
+    host = make_bg_host(backend_kind="openai")
+    assert host.background_client("x", json_schema={}, result_key="k") is None
+    now = 599
+    assert host.background_client("y", json_schema={}, result_key="k") is None
+    assert len(_records(caplog, logging.WARNING)) == 1
+    now = 600
+    assert host.background_client("y", json_schema={}, result_key="k") is None
+    assert [record.getMessage() for record in _records(caplog, logging.WARNING)] == [
+        "mod_host: background client unavailable for x (backend)",
+        "mod_host: background client unavailable for y (backend)",
+    ]
+
+
+def test_hb_background_client_injects_none_when_unavailable(make_bg_host, tmp_path, caplog):
+    _source(
+        tmp_path, "f/__init__.py",
+        "BACKGROUND_JSON_SCHEMA = {'type': 'object'}\nreceived = []\n"
+        "def bind_background_client(client): received.append(client)\n",
+    )
+    host = make_bg_host(backend_kind="openai", declarations={"f": {"enabled": True, "module": "mods.f"}})
+    assert "f" in host.mods() and sys.modules["mods.f"].received == [None]
+    assert len(_records(caplog, logging.WARNING)) == 1
+
+
+@pytest.mark.parametrize("metadata", ["", "BACKGROUND_RESULT_KEY = ' '\nBACKGROUND_TAIL = 42\n"])
+def test_hb_background_client_uses_defaults_for_missing_or_invalid_metadata(make_bg_host, tmp_path, metadata):
+    _source(
+        tmp_path, text=metadata + "BACKGROUND_JSON_SCHEMA = {}\nreceived = []\n"
+        "def bind_background_client(client): received.append(client)\n",
+    )
+    assert "x" in make_bg_host(declarations={"x": _ENABLED}).mods()
+    (client,) = sys.modules["mods.x"].received
+    assert client._result_key == "ideas" and client._tail == ""
+
+
+def test_hb_background_client_handles_constructor_error_without_logging_details(make_bg_host, caplog, monkeypatch):
+    from app.config import ConfigError
+
+    def broken_client(**kwargs):
+        raise ConfigError("private failure details")
+
+    monkeypatch.setattr(mod_host, "AgyCliClient", broken_client)
+    host = make_bg_host()
+    assert host.background_client("x", json_schema={}, result_key="k") is None
+    warnings = _records(caplog, logging.WARNING)
+    assert len(warnings) == 1
+    assert warnings[0].getMessage() == "mod_host: background client unavailable for x (construct)"
+    assert warnings[0].exc_info is None

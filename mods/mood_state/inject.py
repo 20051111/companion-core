@@ -6,7 +6,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .state import Params, Signals, State, update
+from .params import DEFAULTS, Params, load_params
+from .state import Signals, State, update
 from .store import load, save
 
 if TYPE_CHECKING:
@@ -18,12 +19,12 @@ logger = logging.getLogger(__name__)
 class MoodState:
     def __init__(self, data_dir: Path, params: Params | None = None) -> None:
         self._data_dir = data_dir
-        self._params = params if params is not None else Params()
-        self.state = load(data_dir, self._params)
+        self.params = DEFAULTS if params is None else params
+        self.state = load(data_dir, self.params)
 
     def advance(self, turn: TurnInfo, reply: str) -> None:
         signals = Signals(turn.now, len(turn.text), len(turn.msg_ids), len(reply.replace("|||", "")))
-        self.state = update(self.state, signals, self._params)
+        self.state = update(self.state, signals, self.params)
         save(self._data_dir, self.state)
 
 
@@ -52,7 +53,9 @@ def on_process_start() -> None:
         if root is None:
             logger.warning("mood-state repo root not found; module remains uninitialized")
             return
-        _mood = MoodState(root / "modsdata" / "mood_state")
+        data_dir = root / "modsdata" / "mood_state"
+        params = load_params(data_dir, DEFAULTS)
+        _mood = MoodState(data_dir, params=params)
     except (OSError, RuntimeError):
         logger.exception("mood-state initialization failed")
 

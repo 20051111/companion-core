@@ -10,7 +10,7 @@ import shutil
 import sqlite3
 import sys
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -21,7 +21,7 @@ import yaml
 from app.config import load_config
 from app.mod_host import GateSignal, ModHost, TurnInfo
 from app.session import TurnCoordinator
-from mods.human_state import state, store
+from mods.human_state import params as human_params, state, store
 from tests.test_session import _build_core, _wait_for
 
 SOURCE = Path(state.__file__).parent
@@ -269,7 +269,9 @@ def test_host_calls_gate_after_current_user_row_lands(make_host, isolated_mod, e
     sleeping = elapsed >= 90 * 60
     assert host.call_hook("gate_signal", turn(now)) == ((GateSignal("sleeping", at(8)),) if sleeping else ())
     assert host.gate_decision(turn(now)) is not sleeping
-    assert not (isolated_mod / "modsdata").exists()
+    params = isolated_mod / "modsdata/human_state/params.yaml"
+    assert params.is_file()  # M4-R: params.yaml template is written on process start
+    assert sorted(p.name for p in params.parent.iterdir()) == ["params.yaml"]  # gate path writes no state.json
 
 
 def test_host_timezone_configuration_changes_gate(make_host, isolated_mod):
@@ -315,3 +317,89 @@ def test_t_close_raw_log_append_bytes_match_absent_mod(make_host, isolated_mod):
 
     assert run("absent", make_host(declare=False)) == run("disabled", make_host(enabled=False))
     assert not (isolated_mod / "modsdata").exists()
+
+
+def test_params_template(tmp_path):
+    data_dir = tmp_path / "modsdata/human_state"
+    assert human_params.load_params(data_dir) == state.DEFAULTS
+    raw = (data_dir / "params.yaml").read_text(encoding="utf-8")
+    values = asdict(state.DEFAULTS)
+    assert yaml.safe_load(raw) == values
+    assert len(raw.encode("utf-8")) < 2048
+    for comment, key, (field, default) in zip(raw.splitlines()[::2], raw.splitlines()[1::2], values.items(), strict=True):
+        assert comment.startswith("# ") and comment.endswith(f"（默认 {default}）")
+        assert key.startswith(f"{field}: ")
+
+
+def test_params_unknown_key(tmp_path, caplog):
+    (tmp_path / "params.yaml").write_text("unused_option: secret-value\nsleep_end_hour: 9\n", encoding="utf-8")
+    assert human_params.load_params(tmp_path) == replace(state.DEFAULTS, sleep_end_hour=9)
+    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and "unused_option" in warnings[0] and "secret-value" not in warnings[0]
+
+
+def test_params_invalid_values(tmp_path, caplog):
+    (tmp_path / "params.yaml").write_text(
+        "sleep_end_hour: true\nsilence_threshold_sec: -1\nlate_night_start_hour: 25\nsleep_start_hour: 23\n",
+        encoding="utf-8",
+    )
+    assert human_params.load_params(tmp_path) == replace(state.DEFAULTS, sleep_start_hour=23)
+    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 3
+    for key in ("sleep_end_hour", "silence_threshold_sec", "late_night_start_hour"):
+        assert any(key in warning and "expected" in warning for warning in warnings)
+
+
+@pytest.mark.parametrize("raw", [b"\xff", b"[malformed-secret", b"[foo]", b"", b"bad: !!bool malformed-secret"])
+def test_params_invalid_document_is_preserved(tmp_path, caplog, raw):
+    path = tmp_path / "params.yaml"
+    path.write_bytes(raw)
+    assert human_params.load_params(tmp_path) == state.DEFAULTS
+    assert path.read_bytes() == raw
+    assert len(caplog.records) == 1 and caplog.records[0].levelno == logging.WARNING
+    assert "malformed-secret" not in caplog.text and caplog.records[0].exc_info is None
+
+
+def test_params_import_does_not_create_data_dir(isolated_mod, monkeypatch):
+    monkeypatch.chdir(isolated_mod)
+    importlib.import_module("mods.human_state")
+    assert not Path("modsdata").exists()
+
+
+def test_params_used_on_start_only(isolated_mod, make_host):
+    path = isolated_mod / "modsdata/human_state/params.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text("sleep_start_hour: 21\nsleep_end_hour: 0\nsilence_threshold_sec: 60\n", encoding="utf-8")
+    host = make_host()
+    host.call_hook("on_process_start")
+    runtime = sys.modules["mods.human_state.state"]._runtime
+    assert (runtime.params.sleep_start_hour, runtime.params.sleep_end_hour, runtime.params.silence_threshold_sec) == (21, 0, 60)
+    now = at(23, 50)
+    append(runtime.raw_log_path, 1, now - 61)
+    assert runtime.gate_signal(turn(now)) == GateSignal("sleeping", at(0, day=13))
+    path.write_text("sleep_start_hour: 0\n", encoding="utf-8")
+    assert runtime.gate_signal(turn(now)) == GateSignal("sleeping", at(0, day=13))
+
+
+@pytest.mark.parametrize(("utc_hour", "minute", "silence_minutes", "expected"), [
+    (16, 30, 100, "sleeping"),  # 00:30 local
+    (15, 50, 100, "awake"),     # 23:50 local, outside the sleep window
+    (19, 0, 1, "tired"),       # 03:00 local
+    (16, 10, 1, "tired"),      # 00:10 local
+    (15, 50, 1, "awake"),      # 23:50 local
+])
+def test_default_sleep_and_late_night_schedule(tmp_path, utc_hour, minute, silence_minutes, expected):
+    now = at(utc_hour, minute)
+    runtime = state.HumanState(tmp_path / "snapshot", tmp_path / "raw.jsonl", tmp_path / "input.db",
+                               ZoneInfo("Asia/Shanghai"))
+    append(runtime.raw_log_path, 1, now - silence_minutes * 60)
+    runtime.on_turn_end(turn(now), "offline reply")
+    assert runtime.current_state()["state"] == expected
+    if expected == "sleeping":
+        assert runtime.current_state()["wake_at"] == at(0, day=13)
+
+
+def test_sleep_end_hour_24_is_next_midnight(tmp_path):
+    (tmp_path / "params.yaml").write_text("sleep_start_hour: 21\nsleep_end_hour: 24\n", encoding="utf-8")
+    params = human_params.load_params(tmp_path)
+    assert state.judge([at(21)], at(23), UTC, params).wake_at == at(0, day=13)
