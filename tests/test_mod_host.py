@@ -1041,3 +1041,222 @@ def test_hb_background_client_handles_constructor_error_without_logging_details(
     assert len(warnings) == 1
     assert warnings[0].getMessage() == "mod_host: background client unavailable for x (construct)"
     assert warnings[0].exc_info is None
+
+
+# --- B11: mod 间协作口（只读状态暴露 + 轻量事件总线） ---
+
+
+def _channel_host(make_host, tmp_path, sources):
+    """Build a host with several mods; sources maps declaration name to module text."""
+    for name, text in sources.items():
+        _source(tmp_path, f"{name}/__init__.py", text)
+    return make_host(declarations={name: {"enabled": True, "module": f"mods.{name}"} for name in sources})
+
+
+_RECORDER = "events = []\ndef on_event(name, payload): events.append((name, payload))\n"
+
+
+def test_b11_publish_delivers_to_peers_and_excludes_publisher(make_host, tmp_path, caplog):
+    host = _channel_host(make_host, tmp_path, {"a": _RECORDER, "b": _RECORDER, "c": _RECORDER})
+    host.publish("b", "mood_changed", {"level": 3})
+    assert sys.modules["mods.b"].events == []
+    assert sys.modules["mods.a"].events == [("mood_changed", {"level": 3})]
+    assert sys.modules["mods.c"].events == [("mood_changed", {"level": 3})]
+    assert not caplog.records
+
+
+def test_b11_subscriber_failure_is_isolated_with_one_error(make_host, tmp_path, caplog):
+    host = _channel_host(make_host, tmp_path, {
+        "a": "",
+        "b": "def on_event(name, payload): raise ValueError('fixture error')\n",
+        "c": _RECORDER,
+    })
+    host.publish("a", "tick", {"n": 1})
+    assert sys.modules["mods.c"].events == [("tick", {"n": 1})]
+    records = _records(caplog, logging.ERROR)
+    assert len(records) == len(caplog.records) == 1
+    assert records[0].exc_info is not None and "mods.b.on_event" in records[0].getMessage()
+
+
+def test_b11_peer_state_returns_isolated_cache_copy(hook_host, caplog):
+    host = hook_host("def exposed_state(): return {'mood': {'level': 1}, 'tags': ['a']}\n")
+    host.call_hook("on_process_start")
+    first = host.peer_state("x")
+    assert first == {"mood": {"level": 1}, "tags": ["a"]}
+    first["mood"]["level"] = 99
+    first["tags"].append("b")
+    first["extra"] = True
+    assert host.peer_state("x") == {"mood": {"level": 1}, "tags": ["a"]}
+    assert host.peer_state("x") is not first
+    assert not caplog.records
+
+
+def test_b11_peer_state_is_empty_for_unloaded_or_undeclared_mods(hook_host, caplog):
+    host = hook_host("VALUE = 1\n", "def exposed_state(): return {'a': 1}\n")
+    host.call_hook("on_turn_end")
+    assert host.peer_state("x") == {}
+    assert host.peer_state("ghost") == {}
+    assert host.peer_state(None) == {}
+    assert host.peer_state("y") == {"a": 1}
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("expression", ["['a']", "'text'", "42", "None", "('a',)"])
+def test_b11_invalid_exposed_state_warns_once_and_yields_empty(hook_host, caplog, expression):
+    host = hook_host(f"def exposed_state(): return {expression}\n")
+    host.call_hook("on_process_start")
+    assert host.peer_state("x") == {}
+    warnings = _records(caplog, logging.WARNING)
+    assert len(warnings) == len(caplog.records) == 1
+    assert "exposed_state" in warnings[0].getMessage()
+
+
+def test_b11_disabled_host_has_no_peer_channel(make_host, tmp_path, turn_info, monkeypatch, caplog):
+    class UnexpectedLookup:
+        def __getattr__(self, name):
+            pytest.fail(f"disabled host looked up {name}")
+
+    _source(tmp_path, text="raise RuntimeError('must not import')\n")
+    host = make_host(enabled=False, declarations={"x": _ENABLED})
+    monkeypatch.setitem(host._modules, "x", UnexpectedLookup())
+    assert host.mods() == {} and "mods.x" not in sys.modules
+    assert host.peer_state("x") == {} and host.peer_state("ghost") == {}
+    host.publish("x", "tick", {"n": 1})
+    host.call_hook("on_turn_end", turn_info)
+    host.call_hook("on_process_start")
+    assert not caplog.records
+
+
+def test_b11_bind_peer_none_is_tolerated(hook_host, caplog):
+    host = hook_host("received = []\ndef bind_peer(peer): received.append(peer)\n")
+    module = sys.modules["mods.x"]
+    assert len(module.received) == 1 and isinstance(module.received[0], mod_host.Peer)
+    assert module.bind_peer(None) is None
+    assert module.received[-1] is None
+    host.call_hook("on_process_start")
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("name", ["", " ", "1abc", "not an identifier", "class", "a.b", "a-b", None, 42])
+def test_b11_invalid_event_name_is_dropped_with_one_warning(hook_host, caplog, name):
+    host = hook_host("", _RECORDER)
+    host.publish("x", name, {})
+    assert sys.modules["mods.y"].events == []
+    warnings = _records(caplog, logging.WARNING)
+    assert len(warnings) == len(caplog.records) == 1
+    assert "invalid name" in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize("payload", [None, "text", ["a"], 42, ("a",)])
+def test_b11_invalid_payload_is_dropped_with_one_warning(hook_host, caplog, payload):
+    host = hook_host("", _RECORDER)
+    host.publish("x", "tick", payload)
+    assert sys.modules["mods.y"].events == []
+    warnings = _records(caplog, logging.WARNING)
+    assert len(warnings) == len(caplog.records) == 1
+    assert "invalid payload" in warnings[0].getMessage()
+
+
+def test_b11_host_source_has_no_static_mods_import(repo_root):
+    import ast
+
+    tree = ast.parse((repo_root / "app/mod_host.py").read_text(encoding="utf-8"))
+    static = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            static.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            static.add(node.module or "")
+            static.update(alias.name for alias in node.names)
+    assert not any(name == "mods" or name.startswith("mods.") for name in static), static
+    assert not any(isinstance(node, ast.Name) and node.id == "mods" for node in ast.walk(tree))
+    calls = {ast.unparse(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+    assert "importlib.import_module" in calls
+    assert "importlib.util.spec_from_file_location" in calls
+
+
+def test_b11_state_cache_refresh_points(hook_host, turn_info, caplog):
+    host = hook_host(
+        "current = {'v': 1}\ndef exposed_state(): return {'v': current['v']}\n",
+        "events = []\nreceived = []\n"
+        "def bind_peer(peer): received.append(peer)\n"
+        "def on_event(name, payload): events.append((name, payload, received[0].peer_state('x')))\n",
+    )
+    x, y = sys.modules["mods.x"], sys.modules["mods.y"]
+    assert host.peer_state("x") == {}
+    host.call_hook("on_turn_end", turn_info)
+    assert host.peer_state("x") == {"v": 1}
+    x.current["v"] = 2
+    assert host.peer_state("x") == {"v": 1}
+    host.call_hook("on_turn_start", turn_info)
+    assert host.peer_state("x") == {"v": 1}
+    host.call_hook("on_process_start")
+    assert host.peer_state("x") == {"v": 2}
+    x.current["v"] = 3
+    host.publish("x", "tick", {"n": 1})
+    assert host.peer_state("x") == {"v": 3}
+    assert y.events == [("tick", {"n": 1}, {"v": 3})]
+    assert not caplog.records
+
+
+def test_b11_exposed_state_failure_keeps_previous_snapshot(hook_host, caplog):
+    host = hook_host(
+        "fail = False\n"
+        "def exposed_state():\n"
+        "    if fail:\n"
+        "        raise ValueError('fixture error')\n"
+        "    return {'v': 1}\n"
+    )
+    host.call_hook("on_process_start")
+    assert host.peer_state("x") == {"v": 1}
+    caplog.clear()
+    sys.modules["mods.x"].fail = True
+    host.call_hook("on_process_start")
+    assert host.peer_state("x") == {"v": 1}
+    records = _records(caplog, logging.ERROR)
+    assert len(records) == len(caplog.records) == 1
+    assert records[0].exc_info is not None and "mods.x.exposed_state" in records[0].getMessage()
+
+
+def test_b11_set_capabilities_invalidates_state_cache(hook_host, caplog):
+    host = hook_host("def exposed_state(): return {'v': 1}\n")
+    host.call_hook("on_process_start")
+    assert host.peer_state("x") == {"v": 1}
+    host.set_capabilities(frozenset({"media.in.image"}))
+    assert "x" in host.mods() and host.peer_state("x") == {}
+    host.call_hook("on_process_start")
+    assert host.peer_state("x") == {"v": 1}
+    assert not caplog.records
+
+
+def test_b11_peer_handle_exposes_only_publish_and_peer_state(hook_host, caplog):
+    host = hook_host(
+        "events = []\nreceived = []\n"
+        "def bind_peer(peer): received.append(peer)\n"
+        "def on_event(name, payload): events.append(name)\n",
+        "events = []\ndef on_event(name, payload): events.append((name, payload))\n"
+        "def exposed_state(): return {'ok': True}\n",
+    )
+    x, y = sys.modules["mods.x"], sys.modules["mods.y"]
+    (peer,) = x.received
+    assert isinstance(peer, mod_host.Peer)
+    assert sorted(name for name in dir(peer) if not name.startswith("_")) == ["peer_state", "publish"]
+    host.call_hook("on_process_start")
+    assert peer.peer_state("y") == {"ok": True} and peer.peer_state("x") == {}
+    peer.publish("ping", {"n": 1})
+    assert x.events == [] and y.events == [("ping", {"n": 1})]
+    assert not caplog.records
+
+
+def test_b11_reentrant_same_event_is_dropped_with_one_warning(make_host, tmp_path, caplog):
+    host = _channel_host(make_host, tmp_path, {
+        "a": "",
+        "b": "received = []\ndef bind_peer(peer): received.append(peer)\n"
+             "def on_event(name, payload): received[0].publish(name, {'nested': True})\n",
+        "c": "events = []\ndef on_event(name, payload): events.append(name)\n",
+    })
+    host.publish("a", "tick", {})
+    assert sys.modules["mods.c"].events == ["tick"]
+    warnings = _records(caplog, logging.WARNING)
+    assert len(warnings) == len(caplog.records) == 1
+    assert "already being delivered" in warnings[0].getMessage()
