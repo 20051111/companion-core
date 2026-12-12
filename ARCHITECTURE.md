@@ -82,7 +82,7 @@ companion-core/
     ├── snapshot.py             # [v0.1.6/S5.28] 快照器：内核白名单只读采集 + sqlite3 backup 一致性导出 + manifest + 密钥扫描 + GIT_ASKPASS 推送私有仓库 + 文本/db 分级滚动 + config/·modsdata/ 整目录同步
     ├── web_server.py           # [v0.3.1] FastAPI 薄适配器：静态托管 `web/` + `/api/*`（经 TurnCoordinator；强制鉴权；只绑 tailnet/127.0.0.1）；**不承载任何设备感知 / 操控能力**
     ├── async_worker.py         # [v0.2] 异步代谢、红线拦截与 Git 自动提交
-    ├── mod_host.py             # [v0.2/B5.1 骨架 + B5.2 接线] mod 宿主：声明加载 + 挂钩 3 只读数据口 / 4 自有存储 / 7 统一失败隔离 + 第 9 挂钩 `BackendRegistry`（B5.1）；挂钩 1/2/5/6/8 分发 + capability 预留口（`capabilities()` / `has()` 恒空，B5.2）；总开关 `mod_host.enabled` 默认 false（不读声明、不 import 任何 mod 代码）
+    ├── mod_host.py             # [v0.2/B5.1 骨架 + B5.2 接线] mod 宿主：声明加载 + 挂钩 3 只读数据口 / 4 自有存储 / 7 统一失败隔离 + 第 9 挂钩 `BackendRegistry`（B5.1）；挂钩 1/2/5/6/8 分发 + capability 预留口（`capabilities()` / `has()` 恒空，B5.2）；总开关 `mod_host.enabled` 默认 false（不读声明、不 import 任何 mod 代码）；**B5.3 起 CLI 与 QQ 两个入口均已接线**
     ├── session_digest.py       # [v0.2/S7] 日结会话摘要与情绪残余（Mood Momentum）结算
     ├── capabilities.py         # [v0.3/C0] 能力协商（capability 常量集 + `ChatClient.capabilities` 只读属性 + `core.capabilities()`；默认全关）
     ├── media.py                # [v0.3/C1] 统一媒体库（落盘去重 sha256 / MIME 嗅探 / 大小类型闸门 / `memory/media/index.jsonl`）
@@ -92,19 +92,20 @@ companion-core/
     ├── signals/                # ~~[v0.4/S10]~~ **已下沉 mod `ambient-context`（本地暗线）/ `web-surfer`（RSS·音乐），内核不实现**
     └── adapters/
         ├── __init__.py         # [v0.1.5] 空包标记
-        └── qq_gateway.py       # [v0.1.5] OneBot v11 正向 WebSocket 薄适配器（协议端 LLBot；OneBot 事件 → TurnCoordinator.submit；on_reply → split_bubbles 逐条按字数延迟发送；管理员只读斜杠命令；**v0.3 允许修改**：接收侧扩 `face` / `record` 段 + 发送侧媒体段；**S9 睡眠阻塞由 B5.2 挂钩 8 承担**）
+        └── qq_gateway.py       # [v0.1.5] OneBot v11 正向 WebSocket 薄适配器（协议端 LLBot；OneBot 事件 → TurnCoordinator.submit；on_reply → split_bubbles 逐条按字数延迟发送；管理员只读斜杠命令；**B5.3 起 `TurnCoordinator` 已接 `gate` / `inject` / `host` / `lifecycle` 四钩子**；**v0.3 允许修改**：接收侧扩 `face` / `record` 段 + 发送侧媒体段；**S9 睡眠阻塞由 B5.2 挂钩 8 承担**）
 ```
 
 ---
 
-### 3.1 mod 宿主接口（v0.2 B5，分两步落地）
+### 3.1 mod 宿主接口（v0.2 B5，B5.1 / B5.2 / B5.3 三步落地）
 
-**权威规格**：`PLAN.md` §10.4（9 挂钩表）+ §10.2.12（B5.1 详细规格）+ §10.2.13（B5.2 详细规格，**已定稿并落地**）；mod 侧规范见 `mods/MOD_SPEC.md` / `mods/AGENTS.md`。
+**权威规格**：`PLAN.md` §10.4（9 挂钩表）+ §10.2.12（B5.1）+ §10.2.13（B5.2）+ **§10.2.14（B5.3）**；**mod 侧签名权威 = `mods/MOD_SPEC.md` §3.2～§3.5**；mod 侧规范另见 `mods/AGENTS.md`。
 
 | 批次 | 落地内容 | 主链路 |
 | :--- | :--- | :--- |
 | **B5.1（已完成）** | `app/mod_host.py` 宿主骨架：声明加载（`config/mods/<name>.yaml`）+ **挂钩 3 只读数据口**（`ReadOnlyView`，宿主注入、返回不可变副本、无任何写方法）+ **挂钩 4 自有存储**（路径强制在 `config/mods/` 与 `modsdata/<name>/` 内；拒绝符号链接 / `..` 越界 / `memory/`·`data/`·仓库根；扩展名白名单 + ≤ 20 MB + 密钥扫描，口径与 `app/snapshot.py` 逐项全等）+ **挂钩 7 统一失败隔离**（`call()` 捕获全部异常 → ERROR 日志 → 返回默认值，**不得吞异常**）+ **第 9 挂钩 `BackendRegistry`**（注册表本身，不改 `ChatClient.chat()` 签名 D14）；新增 `mod_host` 配置节 3 叶（`enabled` / `config_dir` / `data_dir`，全部带默认值、缺节不报错） | **零接线**（`app/core.py` / `app/context_builder.py` 零 diff） |
 | **B5.2（已完成 `4727856`）** | 挂钩 **1 生命周期 / 2 动态区注入槽位 / 5 主动出站 / 6 调度宿主 / 8 推理闸门 + `pending_inbox`** + **第 9 挂钩 client 构造点接线** + **capability 预留口**（`capabilities()` 恒 `frozenset()`、`has()` 恒 `False`、`OutboundMessage.media` 预留、注入槽位可接 `<attached_file>`；**不实现任何 capability 逻辑、无 `app/capabilities.py`**）。`mod_host` 3 → **6 叶**（+`gate_enabled` / `inject_enabled` / `backend`，均默认关/空）；`<verify_cmd>` **1321 passed / 1 skipped** | 接线（`core` / `context_builder` / `session` / `store` / `async_worker` / `cli_chat` / `config`） |
+| **B5.3（已完成 `c6902dd`）** | ① **QQ 入口接线**：`app/adapters/qq_gateway.py` 的 `TurnCoordinator(...)` 追加 `gate` / `inject` / `host` / `lifecycle` 四个 keyword（`getattr(core, ..., None)`，与 `cli_chat.run_repl` 逐字同构）；`app/qq_bot.py` `main()` 补 `on_process_start` / `AsyncWorker(is_busy=gateway.coordinator.is_busy)`（**真实绑定方法，禁 `lambda: False`**）/ `worker.stop()` / `on_session_end` / `on_process_stop`，正常与 `KeyboardInterrupt` 两条退出路径均覆盖。② **`tests/test_mod_host.py` 符号链接用例去依赖化**（`os.symlink` → `mklink /J` → `tmp_path` 占位 + `monkeypatch app.mod_host._linked`；**删除 `pytest.skip`**）+ 新增 S9 AST 源码守卫。**`<verify_cmd>` 1333 passed / 0 skipped**（skip 1 → 0） | 接线（`adapters/qq_gateway` / `qq_bot`；`app/mod_host.py` 等内核文件零 diff） |
 
 **推理闸门（挂钩 8）语义**：**消息落盘、回复挂起** —— 判定点插在「user 行已落盘之后、调主模型之前」；拦截时 user 行照常写入 `raw_logs.jsonl`（只增不改 + 消息不丢），不检索 / 不拼 prompt / 不调主模型 / 不写 assistant 行 / 不推气泡（用户侧 = 已读不回）；`pending_inbox` **只记未回复水位**（内存队列 + `system_state` 键，重启可从 `raw_logs` 重建，不另存正文、不写 `memory/`）；放行后由下一条新消息**搭便车**并进同一轮（走 `prepare / generate / commit`，绝不重复 append user 行）；管理员斜杠命令、B4.2 fallback、B4 后台代谢**均不受闸门影响**；无 mod / `enabled=false` / mod 异常 → **一律放行（fail-open）**。
 
@@ -114,7 +115,15 @@ companion-core/
 2. **`pending_inbox` 水位 = 第一条未回复 user 行的 `msg_id`**（存 `system_state`，不另存正文、不写 `memory/`；重启可从 `raw_logs` 重建）。
 3. **关闭态** `core.mod_host` / `core.lifecycle` 均为 `None` → 零行为变更（S1 字节级探针已验证：`raw_logs` 追加序列 / 返回气泡 / `system_instruction` / `stats()` 与基线逐字节一致）。
 4. **第 9 挂钩工厂调用形态定死** `factory(config=cfg)`；`app/llm.py` 零 diff、`ChatClient.chat()` 签名不变（D14）。
-5. **遗留**：① QQ 入口未接 `on_process_start` / `AsyncWorker`（`app/adapters/**` 冻结，如需 QQ 侧跑 mod 定时任务须另立项）；② `tests/test_mod_host.py` 的符号链接用例在本机无 symlink 权限（`WinError 1314`）仍条件 skip，逻辑已实现但未在本机跑到。
+5. **遗留**：① QQ 入口未接 `on_process_start` / `AsyncWorker` → **已由 B5.3 收口**（另查明 QQ 侧协调器连 `gate` / `inject` / `host` / `lifecycle` 四个 keyword 也未传，挂钩 1 turn 级 / 2 / 5 / 6 / 8 在 QQ 上全部不触发）；② `tests/test_mod_host.py` 符号链接用例条件 skip → **已由 B5.3 收口**（skip 1 → 0）。
+
+**B5.3 落地口径（L1 验收，2026-12-12）**：
+
+1. **QQ 侧四钩子取值的唯一写法 = `getattr(core, "gate"/"inject"/"mod_host"/"lifecycle", None)`**；关闭态四者全 `None` → QQ 路径与基线**逐字节一致**（L2 字节级探针：`raw_logs` sha256 / 发送序列 / `stats()` / `system_instruction` sha256 全等）。
+2. **QQ 侧 `AsyncWorker` 必须传 `gateway.coordinator.is_busy` 真实方法**（`tests/test_qq_bot.py` 有 `is` 身份断言 + AST 守卫禁 `lambda`）；否则后台代谢会在用户聊天时抢跑。
+3. **QQ 侧闸门拦截 = 已读不回 + 零 QQ 提示**（`ws.sent == []` 断言）；管理员斜杠命令不受闸门影响；`/stats` 输出不变。
+4. **退出顺序固定**：`digest_stop.set()` → `worker.stop()` → `on_session_end` → `on_process_stop`（两条退出路径各 1 次，不吞异常）。
+5. **服务端实测**：按 `deploy/server-test-plan-B5.3.md` 执行（A 关闭态 / B 生命周期+调度 / C 注入 / D 闸门 / E 出站），结论回填 `PLAN.md` §4。
 
 **铁律**：mod 出厂默认 `enabled = false`，宿主总开关默认 `false`；关闭态必须**零行为变更**（`raw_logs` 追加序列、返回气泡、`system_instruction` 字节全等）；mod 内容**严禁进 `system_instruction`**，只能走动态区尾部注入；mod 对内核数据**默认只读**，写权限须 L1 单独立项授权。
 

@@ -43,8 +43,8 @@
 | 项 | 状态 |
 | :--- | :--- |
 | 宿主 `app/mod_host.py`（挂钩 3 / 4 / 7 + 第 9 挂钩注册表 + 5 个挂钩的宿主侧实现） | ✅ 已落地 |
-| 入口接线（`app/cli_chat.py`：`build_core()` 接 gate / inject / lifecycle；`main()` 接 `on_process_start` / `AsyncWorker` / `on_session_end` / `on_process_stop`） | ✅ **仅 CLI 入口** |
-| **QQ 入口接线**（`app/qq_bot.py` 零 diff、`app/adapters/qq_gateway.py` 冻结） | ❌ **未接** → 挂钩 1（turn 级）/ 2 / 5 / 6 / 8 在 QQ 侧**暂不触发**（见 §3.6） |
+| 入口接线（`app/cli_chat.py`：`build_core()` 接 gate / inject / lifecycle；`main()` 接 `on_process_start` / `AsyncWorker` / `on_session_end` / `on_process_stop`） | ✅ CLI 入口 |
+| **QQ 入口接线**（**B5.3 已落地**，`c6902dd`：`app/adapters/qq_gateway.py` 的 `TurnCoordinator` 补 `gate` / `inject` / `host` / `lifecycle`；`app/qq_bot.py` `main()` 补 `on_process_start` / `AsyncWorker(is_busy=coordinator.is_busy)` / `worker.stop()` / `on_session_end` / `on_process_stop`） | ✅ **CLI 与 QQ 双入口均已接线**（关闭态四钩子全 `None` = 零行为变更） |
 | capability 口 / 媒体 / 工具 | ⏳ 待 v0.3（见 §7） |
 
 ### 3.2 mod 侧可选顶层函数（**权威签名**）
@@ -121,10 +121,10 @@
 
 ### 3.6 已知缺口（v0.2 收尾时点，mod 立项前必读）
 
-1. **QQ 入口未接线**：`app/qq_bot.py` / `app/adapters/qq_gateway.py` 在 B5.2 白名单内被冻结 → **挂钩 1（turn 级）/ 2 / 5 / 6 / 8 在 QQ 侧不触发**。**池 A mod 在 QQ 上暂不生效**，须 L1 另立项补接线。
+1. ~~QQ 入口未接线~~ **已收口（B5.3，`c6902dd`，2026-12-12）**：QQ 侧协调器已接 `gate` / `inject` / `host` / `lifecycle`，`qq_bot.main()` 已接 `on_process_start` / `AsyncWorker` / 停机钩子。**池 A mod 在 QQ 上已可生效**（仍须 L1 单独立项）。**服务端实测按 `deploy/server-test-plan-B5.3.md` 执行**。
 2. `host.capabilities()` / `host.has()` **恒空 / 恒 `False`**（v0.3 C0 实现）；声明文件 `requires` / `optional` 字段 **v0.3 C0 才加**（**当前未知字段仍报错**）。
 3. `OutboundMessage.media` **恒空**（v0.3 C4' 开放）；**第 10 挂钩媒体服务口** v0.3 落地（见 §7.2）。
-4. `tests/test_mod_host.py` 中 3 处**符号链接越权用例**在本机无 symlink 权限（`WinError 1314`）条件 skip —— 路径越权防护在本机**未被这几条用例实测覆盖**（与 mod 日常功能无关）。
+4. ~~`tests/test_mod_host.py` 符号链接用例条件 skip~~ **已收口（B5.3）**：改为「`os.symlink` → `mklink /J` → `tmp_path` 占位 + `monkeypatch app.mod_host._linked`」三级降级，**删除 `pytest.skip`**，skip 1 → 0；另新增 S9 AST 源码守卫（禁止模块级 `skip` / `skipif` / `xfail` / `importorskip`，且 3 个链接用例必须仍断言「拒绝 + ERROR/WARNING」）。
 
 **声明文件**（mod 身份、开关、快照声明、能力声明）位置与格式**已定**：`<repo_root>/config/mods/<name>.yaml`，字段 `enabled`（默认 `false`）/ `module`（解析后必须落在 `<repo_root>/mods/<name>/` 内）/ `snapshot_exclude`（路径**相对仓库根**）；模板 `*.example.yaml` 入库、本地 `*.yaml` 忽略。详见 `config/mods/README.md`。**v0.3 C0 追加两个能力字段**（见 §7）：`requires` / `optional`（capability 列表；**未知字段仍报错** → 解析器与字段同批改）。
 
