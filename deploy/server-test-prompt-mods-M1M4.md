@@ -1,6 +1,6 @@
 # 服务端 agent 测试提示词（v0.3 mod 标杆 M1–M4 全开实测）
 
-> **用法**：把本文件**整段**（从下面 `---` 之后开始）复制给服务端 agent 作为首条指令。服务端先 `git pull` 拿到本文件与代码（目标 commit `e9d1cef`）。
+> **用法**：把本文件**整段**（从下面 `---` 之后开始）复制给服务端 agent 作为首条指令。**更新由 agent 自己完成，不需要人工单独 pull**；目标 commit `d73548b` 或更新。
 > **L1 出具**：2026-12-12。**被测内容**：C0 内核地基（`d2c73e6`，默认全关）+ M1–M4 标杆 mod 首批（`da4eeeb`）+ M4-R 心跳重做与参数外置（`7cc0817`）。**参考文档**：`deploy/handoff-mod-line-20261212.md`（mod 线断点日志，四 mod 行为 / 参数 / 接手必知）、`mods/MOD_SPEC.md` §3（接口契约）。
 > **本次目标**：确认①升级后关闭态零行为变更；②四个 mod **全部打开**后主链路稳定、无报错、数据不坏；③拿到心跳分数分布与时机观感的**第一手数据**。**不做代码修复**，缺陷只记录。
 
@@ -14,7 +14,7 @@
 
 **禁止（违反即作废本次实测）**：
 1. 改 `app/**`、`tests/**`、`mods/**` 既有文件、`requirements.txt`、`config.example.yaml`、`deploy/**`、`.gitignore`、任何 `.md`；
-2. `git commit` / `git push` / `git reset` / `git checkout --` / `git stash` / `git clean`；
+2. `git commit` / `git push` / `git reset` / `git checkout --` / `git stash` / `git clean`；改 git 配置（`http.*` / `remote set-url`；仅 §0.1 无 origin 时的 `remote add` 例外）；
 3. 手工编辑 `memory/`（含 `raw_logs.jsonl`、`USER.md`、`SOUL.md`）与 `data/episodic.db`；**手工编辑 `modsdata/*/ideas.json` / `state.json`**（只看不改）；
 4. 改 `config.yaml` 里**除** `mod_host.*` / `async_worker.*` 以外的任何字段（**尤其不许动 `models.*` 与 `purify_backend.*`**——主模型配置本次不变）；
 5. **禁止重启协议端**（每次重启消耗用户一次扫码）；起额外线程 / 守护进程 / 计划任务；装依赖；改防火墙或端口；
@@ -29,11 +29,38 @@
 ```bash
 cd <服务端仓库根>            # 若不确定：git rev-parse --show-toplevel
 git status --short > <仓库外>/mods_git_status_baseline.txt   # 存基线（A 组用），不要清理任何未跟踪项
-git pull                      # 目标：git log --oneline -1 显示 e9d1cef
-git log --oneline -8          # 必须能看到 e9d1cef / 7cc0817 / d2c73e6 / da4eeeb
 ```
 
-**第 0 步即停条件**：`git status --short` 在 pull **之前**出现**已跟踪文件的改动**（` M ` / ` D ` 开头）→ 停下回报；**未跟踪项（`??`）是正常运行产物，原样不动**。pull 出现冲突 → 停下回报，**不要自行解决**。
+**第 0 步即停条件**：`git status --short` 出现**已跟踪文件的改动**（` M ` / ` D ` 开头）→ 停下回报；**未跟踪项（`??`）是正常运行产物，原样不动**。
+
+### 0.1 自主更新到目标 commit（不需要人工介入）
+
+```bash
+git remote -v                        # 确认有 origin，记下 URL（报告里遮掉凭据）
+git branch --show-current            # 应为 main
+git rev-parse HEAD                   # 升级前的 commit，写进报告
+git pull origin main                 # 目标：git log --oneline -1 显示 d73548b 或更新
+```
+
+**若没有 `origin`**（`git remote -v` 为空）：`git remote add origin https://github.com/20051111/companion-core.git` 后再 pull。这是唯一允许改 git 配置的情形，且只允许这一条。
+
+**已知网络坑（Windows + 代理环境）**：git 的 `schannel` 后端走代理时 TLS 握手会失败，报 `fatal: ... schannel: failed to receive handshake` 或直接卡住超过 2 分钟。**遇到就换 OpenSSL 后端重试，只对单条命令生效，不落盘**：
+
+```bash
+git -c http.sslBackend=openssl -c http.proxy="%HTTPS_PROXY%" pull origin main
+# PowerShell 用：git -c http.sslBackend=openssl -c http.proxy="$env:HTTPS_PROXY" pull origin main
+```
+
+仍失败 → 停下回报，附上报错原文。**禁止**关代理、`git clone` 覆盖现有目录、`reset --hard`。
+
+### 0.2 拉取后核对
+
+```bash
+git log --oneline -9          # 必须能看到 d73548b / e9d1cef / 7cc0817 / d2c73e6 / da4eeeb
+ls deploy/server-test-prompt-mods-M1M4.md   # 本文件存在
+```
+
+pull 出现冲突 → 停下回报，**不要自行解决，禁止 `reset --hard` / `stash` / `checkout --`**。
 
 0. **协议端健康（硬门禁）**：WebUI `http://127.0.0.1:3080` 确认 `loggedIn: true` 且稳定运行 ≥ 30 分钟。不满足 → 不开测。登录态异常 → **停下回报，由用户处理**。
 1. **备份**：`cp config.yaml config.yaml.bak-mods`；`cd memory && git status --short && git commit -am "backup before mods M1-M4" || true`（`memory/` 是独立仓库）。
@@ -240,7 +267,8 @@ for m in human_state mood_state ambient_context heartbeat_mind; do cp $m.example
 ## 9. 遇到这些情况立刻停下回报，不要继续
 
 - A 组任一项不通过
-- pull 冲突，或需要改 `app/**` / `tests/**` / 既有 `mods/**` 才能继续
+- 换 OpenSSL 后端重试后 pull 仍失败 / 冲突
+- 需要改 `app/**` / `tests/**` / 既有 `mods/**` 才能继续
 - 主链路报错、`raw_logs` 出现重复或空洞 `msg_id`、消息丢失
 - **白天（8–24 点）消息被拦截不回**
 - `git status --short` 的**已跟踪文件**出现你没改过的改动
