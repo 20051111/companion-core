@@ -83,6 +83,10 @@ class QQGateway:
             base_window=cfg.qq.debounce_window,
             on_reply=self._on_reply,
             on_error=self._on_error,
+            gate=getattr(core, "gate", None),
+            inject=getattr(core, "inject", None),
+            host=getattr(core, "mod_host", None),
+            lifecycle=getattr(core, "lifecycle", None),
         )
         # The existing QQ entry point need not know about individual commands.
         if snapshot_service is None:
