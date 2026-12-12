@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 import queue
 import random
@@ -810,3 +811,128 @@ def test_module_and_script_launch_import_same_main(tmp_path, repo_root):
         assert result.returncode == 1, result.stderr
         assert "启动失败：" in result.stderr
         assert "cannot load config.yaml" in result.stderr
+
+
+def test_mod_hooks_are_none_for_legacy_core(make_core, attach):
+    core = make_core()
+    gateway, _, _ = attach(core)
+    assert gateway.coordinator._gate is None
+    assert gateway.coordinator._inject is None
+    assert gateway.coordinator._host is None
+    assert gateway.coordinator._lifecycle is None
+
+
+def test_qq_gate_defers_and_replays_without_duplicate_log_rows(make_core, attach):
+    core = make_core()
+    allowed = [False]
+    core.gate = lambda turn: allowed[0]
+    gateway, ws, _ = attach(core)
+    _receive(gateway, _event(text="你好"))
+    _wait_for(gateway.coordinator.barrier)
+    assert [message.role for message in core.history()] == ["user"]
+    assert core.client.calls == 0
+    assert ws.sent == []
+    assert core.store.get_state("pending_inbox") == "1"
+
+    allowed[0] = True
+    _receive(gateway, _event(text="继续"))
+    _wait_for(gateway.coordinator.barrier)
+    assert [message.msg_id for message in core.history()] == [1, 2, 3]
+    assert _replies(ws) == ["ok"]
+    assert core.client.calls == 1
+
+    _receive(gateway, _event(text="/stats"))
+    assert "window_tokens:" in _replies(ws)[-1]
+
+
+@pytest.fixture
+def make_independent_core(tmp_path, example_yaml_path):
+    # The existing factory always creates profiles/ and a DB under its tmp_path.
+    independent_path = tmp_path / "independent"
+    independent_path.mkdir()
+    with contextmanager(make_core.__wrapped__)(independent_path, example_yaml_path) as build:
+        yield build
+
+
+def test_qq_inject_is_user_prompt_only(make_core, make_independent_core, attach):
+    core = make_core(("ok", "ok"))
+    core.inject = lambda turn: ("mod & <hint>",)
+    gateway, _, _ = attach(core)
+    _receive(gateway, _event(text="你好"))
+    _wait_for(gateway.coordinator.barrier)
+    system, _, user_text = core.client.call_log[0]
+    assert user_text.endswith("<injected_blocks>\nmod &amp; &lt;hint&gt;\n</injected_blocks>\n你好")
+    assert system == core.context_builder.system_instruction
+
+    core = make_independent_core(("ok",))
+    core.inject = lambda turn: ()
+    gateway, ws, _ = attach(core)
+    _receive(gateway, _event(text="没有注入"))
+    _wait_for(gateway.coordinator.barrier)
+    assert "injected_blocks" not in core.client.call_log[-1][2]
+    assert _replies(ws) == ["ok"]
+
+
+def test_qq_lifecycle_receives_turn_info(make_core, attach):
+    core = make_core()
+    events = []
+    core.lifecycle = lambda name, args: events.append((name, args))
+    gateway, _, _ = attach(core)
+    _receive(gateway, _event(text="你好"))
+    _wait_for(gateway.coordinator.barrier)
+    assert [item[0] for item in events] == ["on_turn_start", "on_turn_end"]
+    start = events[0][1][0]
+    end_turn, reply = events[1][1]
+    assert start.msg_ids == (1,)
+    assert start.text == "你好"
+    assert isinstance(start.now, int)
+    assert end_turn == start
+    assert reply == "ok"
+
+
+def _records_app_session(caplog, message):
+    return [
+        record for record in caplog.records
+        if record.name == "app.session" and record.levelno == logging.WARNING
+        and record.getMessage() == message
+    ]
+
+
+def test_qq_mod_outbound_is_routed_and_media_is_rejected(
+    make_core, make_independent_core, attach, monkeypatch, caplog,
+):
+    from app.mod_host import OutboundMessage
+
+    class Host:
+        def __init__(self):
+            self.calls = 0
+
+        def collect_outbound(self):
+            self.calls += 1
+            return (OutboundMessage("mod says"),) if self.calls == 1 else ()
+
+    core = make_core(("ok", "ok"), debounce_window=10.0)
+    core.mod_host = Host()
+    gateway, ws, _ = attach(core)
+    monkeypatch.setattr(core, "handle_turn", lambda *args, **kwargs: pytest.fail("direct handle_turn"))
+    _receive(gateway, _event(text="trigger"))
+    gateway.coordinator.flush()
+    _wait_for(gateway.coordinator.barrier)
+    assert _replies(ws) == ["ok"]
+    assert [(message.role, message.text) for message in core.history()] == [
+        ("user", "trigger"), ("user", "mod says"), ("assistant", "ok"),
+    ]
+
+    class MediaHost:
+        def collect_outbound(self):
+            return (OutboundMessage("x", media=("p.png",)),)
+
+    media_core = make_independent_core(("ok",), debounce_window=10.0)
+    media_core.mod_host = MediaHost()
+    media_gateway, media_ws, _ = attach(media_core)
+    with caplog.at_level(logging.WARNING, logger="app.session"):
+        _receive(media_gateway, _event(text="next"))
+        _wait_for(media_gateway.coordinator.barrier)
+    assert len(_records_app_session(caplog, "Outbound message rejected")) == 1
+    assert [m.text for m in media_core.history() if m.role == "user"] == ["next"]
+    assert _replies(media_ws) == ["ok"]

@@ -58,15 +58,29 @@ def _records(caplog, level):
     return [record for record in caplog.records if record.name == "app.mod_host" and record.levelno == level]
 
 
-def _symlink(link, target, *, directory=True):
+def _symlink(link, target, *, directory=True, monkeypatch):
     try:
         os.symlink(target, link, target_is_directory=directory)
-    except OSError as exc:
-        if os.name == "nt" and directory:
+        return
+    except OSError:
+        pass
+    if os.name == "nt" and directory:
+        try:
             result = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
+        except OSError:
+            pass
+        else:
             if result.returncode == 0:
                 return
-        pytest.skip(f"symlinks unavailable: {exc}")
+    if directory:
+        from shutil import copytree
+
+        # Keep fixtures visible if the host fails to reject the simulated link.
+        copytree(target, link)
+    else:
+        link.write_bytes(b"fake-link")
+    original = mod_host._linked
+    monkeypatch.setattr(mod_host, "_linked", lambda path: Path(path) == link or original(path))
 
 
 _ENABLED = {"enabled": True, "module": "mods.x"}
@@ -121,13 +135,13 @@ def test_S1_disabled_host_ignores_injected_view(make_host, caplog, monkeypatch):
 
 
 @pytest.mark.parametrize("kind", ["missing", "empty", "example", "file", "link"])
-def test_S2_empty_environments(make_host, tmp_path, caplog, kind):
+def test_S2_empty_environments(make_host, tmp_path, caplog, kind, monkeypatch):
     if kind == "file":
         (tmp_path / "plain").touch()
     elif kind == "link":
         (tmp_path / "target").mkdir()
         (tmp_path / "target/x.yaml").write_text("not a mapping", encoding="utf-8")
-        _symlink(tmp_path / "alias", tmp_path / "target")
+        _symlink(tmp_path / "alias", tmp_path / "target", monkeypatch=monkeypatch)
     cfg_dir = {"missing": "missing", "file": "plain", "link": str(tmp_path / "alias")}.get(kind, "config/mods")
     declarations = {"x.Example.YAML": "invalid: ["} if kind == "example" else None
     assert make_host(declarations=declarations, extra_cfg={"config_dir": cfg_dir}).mods() == {}
@@ -180,7 +194,7 @@ def test_S4_linked_package_is_not_imported(make_host, tmp_path, caplog, monkeypa
     evil.mkdir()
     (evil / "__init__.py").write_text("raise RuntimeError('must not import')", encoding="utf-8")
     (tmp_path / "mods").mkdir()
-    _symlink(tmp_path / "mods/y", evil)
+    _symlink(tmp_path / "mods/y", evil, monkeypatch=monkeypatch)
     monkeypatch.setattr(importlib, "import_module", lambda _: pytest.fail("must not import"))
     assert make_host(declarations={"y": {**_ENABLED, "module": "mods.y"}}).mods() == {}
     assert len(_records(caplog, logging.WARNING)) == 1
@@ -312,7 +326,7 @@ def test_S6_rejects_secrets_without_logging_them(loaded, caplog, secret, in_path
 
 
 @pytest.mark.parametrize("part", ["root", "mod", "parent", "file"])
-def test_S6_rejects_storage_links(loaded, tmp_path, caplog, part):
+def test_S6_rejects_storage_links(loaded, tmp_path, caplog, part, monkeypatch):
     memory = tmp_path / "memory"
     memory.mkdir()
     protected = memory / "protected.md"
@@ -325,7 +339,7 @@ def test_S6_rejects_storage_links(loaded, tmp_path, caplog, part):
         "file": (data / "x.md", protected, "x.md"),
     }[part]
     link.parent.mkdir(parents=True, exist_ok=True)
-    _symlink(link, target, directory=part != "file")
+    _symlink(link, target, directory=part != "file", monkeypatch=monkeypatch)
     assert not loaded.write_mod_file("x", relative, "new")
     assert loaded.read_mod_file("x", relative) is None
     assert len(_records(caplog, logging.ERROR)) == len(_records(caplog, logging.WARNING)) == 1
@@ -704,3 +718,45 @@ class ModHost:
 """)
     assert "gate_decision" in _enabled_guard_names(guarded)
     assert "gate_decision" not in _enabled_guard_names(unguarded)
+
+
+def _assert_sources(tree, function_name):
+    import ast
+
+    function = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == function_name
+    )
+    return [ast.unparse(node) for node in ast.walk(function) if isinstance(node, ast.Assert)], function
+
+
+def test_b53_S9_link_cases_still_assert_rejection_and_logs(repo_root):
+    """B5.3 mutation gate ④: relaxing the link cases (no "rejected + ERROR/WARNING" checks) must fail."""
+    import ast
+
+    tree = ast.parse((repo_root / "tests" / "test_mod_host.py").read_text(encoding="utf-8"))
+    for name in ("test_S2_empty_environments", "test_S4_linked_package_is_not_imported", "test_S6_rejects_storage_links"):
+        asserts, function = _assert_sources(tree, name)
+        joined = "\n".join(asserts)
+        if name == "test_S6_rejects_storage_links":
+            assert "assert not loaded.write_mod_file('x', relative, 'new')" in joined
+            assert "assert loaded.read_mod_file('x', relative) is None" in joined
+            assert "_records(caplog, logging.ERROR)" in joined and "_records(caplog, logging.WARNING)" in joined
+            assert "protected.read_bytes() == b'original'" in joined
+        elif name == "test_S4_linked_package_is_not_imported":
+            assert ".mods() == {}" in joined and "_records(caplog, logging.WARNING)) == 1" in joined
+        else:
+            assert ".mods() == {}" in joined and "not caplog.records" in joined
+        # Every link case must still build its link through the helper, never through skip/xfail.
+        source = ast.unparse(function)
+        assert "_symlink(" in source
+        assert "skip" not in source and "xfail" not in source
+    # Module level: no skip/xfail call or marker anywhere (AST-level, so this guard's own
+    # string literals cannot trip it). Mutation gate 4b: reintroducing a skip must fail here.
+    banned = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            banned.add(node.attr)
+        elif isinstance(node, ast.Name):
+            banned.add(node.id)
+    assert not banned & {"skip", "skipif", "xfail", "importorskip"}, banned & {"skip", "skipif", "xfail", "importorskip"}

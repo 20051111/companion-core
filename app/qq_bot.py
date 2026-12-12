@@ -7,6 +7,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.adapters.qq_gateway import QQGateway
+from app.async_worker import AsyncWorker
 from app.cli_chat import _configure_logging, build_core
 from app.config import ConfigError, load_config
 from app.context_builder import ContextBuildError
@@ -24,17 +25,26 @@ def main() -> int:
         core = build_core()
         with core.store:
             _configure_logging(core.config.logging)
+            host = getattr(core, "mod_host", None)
+            if host is not None:
+                host.call_hook("on_process_start")
             gateway = QQGateway(core, core.config)
             # Real gateways expose coordinator.is_busy; test doubles without it degrade to "not busy".
             is_busy = getattr(getattr(gateway, "coordinator", None), "is_busy", None)
             digest_stop = start_idle_digest(core, is_busy=is_busy)
+            worker = AsyncWorker(core, is_busy=is_busy)
             rc = 0
             try:
+                worker.start()
                 rc = gateway.run()
             except KeyboardInterrupt:
                 gateway.stop()
             finally:
                 digest_stop.set()
+                worker.stop()
+                if host is not None:
+                    core.lifecycle("on_session_end", ())
+                    core.lifecycle("on_process_stop", ())
         return rc
     except (ConfigError, ContextBuildError, CoreError, StoreError, OSError) as exc:
         sys.stderr.write(f"启动失败：{exc}\n")
