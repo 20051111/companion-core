@@ -28,9 +28,14 @@
 ```bash
 cd <服务端仓库根>            # 若不确定：git rev-parse --show-toplevel
 git log --oneline -3         # 必须能看到 c6902dd（B5.3 代码）与 fd09416（文档同步）
-git status --short           # 必须为空；非空 → 停下回报，不要自行清理
+git status --short > <仓库外>/b53_git_status_baseline.txt   # 存基线（A6 用），不要清理任何未跟踪项
 ```
 
+**第 0 步即停条件**：`git status --short` 出现**已跟踪文件的改动**（` M ` / ` D ` 开头）→ 停下回报；**未跟踪项（`??`）属于服务器正常运行产物，原样不动**，只存基线。
+
+0. **协议端健康（2026-12-12 新增，硬门禁）**：打开 WebUI `http://127.0.0.1:3080` 确认 **`loggedIn: true`** 且协议端**已稳定运行 ≥ 30 分钟**（当日无掉线记录）。**不满足 → 不开测**，先修登录态。
+   - **铁律：禁止重启协议端**（每次重启都会消耗用户一次扫码；登录态丢失时自动登录必失败、WS 3001 会随即关闭，用户来不及扫码）。需要重启 → **停下回报，由用户操作**。
+   - **根因不明时先只读诊断**（查 `data/qq_bot.log`、WebUI `/api/login-info`、`nt-protocol` 数据目录），**不得靠反复重启试错**。
 1. **备份**：`cp config.yaml config.yaml.bak-b53`；`cd memory && git status --short && git commit -am "backup before B5.3" || true`（`memory/` 是独立仓库）。
 2. **确认默认全关**（B5.3 **不需要任何新字段**，缺节也照常启动）：
    ```bash
@@ -141,7 +146,7 @@ module: mods._probe
 | A3 | QQ 发 `/stats` | 与接线前**逐字一致**（**不得**出现 `pending` / `mod` 字样） |
 | A4 | 查线程（任务管理器 / `Get-Process`） | **无** `companion-async-worker` 线程 |
 | A5 | 正常停止网关 | 干净退出，无 traceback |
-| A6 | `git status --short`（主仓库） | 空 |
+| A6 | `git status --short > <仓库外>/b53_after.txt; diff <仓库外>/b53_git_status_baseline.txt <仓库外>/b53_after.txt` | **逐行相同**（未跟踪项原样不动；已跟踪文件零改动） |
 
 > **A 组任一项不通过 → 立即停止全部后续测试，恢复 `config.yaml.bak-b53`，回报 L1。**
 
@@ -202,7 +207,7 @@ module: mods._probe
 1. 全部开关关回默认：`mod_host.enabled=false` / `gate_enabled=false` / `inject_enabled=false` / `backend=""` / `async_worker.enabled=false`
 2. **删干净探针**：`rm -rf mods/_probe config/mods/_probe.yaml`
 3. 重启网关，回归 **A1 / A3 / A5**
-4. `git status --short`（主仓库）**必须为空**；`memory/` 仓库无异常改动
+4. `diff <仓库外>/b53_git_status_baseline.txt <(git status --short)` → **无差异**（主仓库）；`memory/` 仓库无异常改动
 5. 恢复配置：`cp config.yaml.bak-b53 config.yaml`（确认与备份一致后再删备份，或保留备份由用户决定）
 
 ---
@@ -236,5 +241,6 @@ module: mods._probe
 - A 组任一项不通过
 - 需要改 `app/**` / `tests/**` / 既有 `mods/**` 才能继续
 - 主链路报错、`raw_logs` 出现重复或空洞 `msg_id`、消息丢失
-- `git status` 出现你没改过的文件
+- `git status --short` 的**已跟踪文件**出现你没改过的改动
+- 协议端掉线 / 登录态异常（**不要重启协议端**，记录时间点与日志后回报，等用户处理）
 - 任何你不确定是否会破坏生产数据的操作

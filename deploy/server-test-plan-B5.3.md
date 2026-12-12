@@ -10,6 +10,8 @@
 
 | 步 | 动作 | 判据 |
 | :--- | :--- | :--- |
+| 0.0 | **协议端健康（2026-12-12 新增，硬门禁）**：WebUI `http://127.0.0.1:3080` 确认 **`loggedIn: true`** 且协议端**已稳定运行 ≥ 30 分钟**（当日无掉线记录）；不满足 → **不开测**。**全程禁止重启协议端**（每次重启消耗用户一次扫码；登录态丢失时自动登录必失败、WS 3001 随即关闭，用户来不及扫码）；根因不明时**先只读诊断**（`data/qq_bot.log` / WebUI `/api/login-info` / `nt-protocol` 数据目录），不得靠重启试错 | `loggedIn: true` + 稳定 ≥ 30 分钟 |
+| 0.0b | **存 git 基线（A6 用）**：`git status --short > <仓库外>/b53_git_status_baseline.txt`。**未跟踪项是服务器正常运行产物，原样不动、不清理、全程禁 `git add`**；仅「已跟踪文件有改动」才停 | 基线文件已存 |
 | 0.1 | **备份**：`memory/`（独立仓库）先 `git status` 干净 + 手动 `git commit -am "backup before B5.3"`；`config.yaml` 复制一份为 `config.yaml.bak-b53` | 两份备份存在 |
 | 0.2 | **拉代码**：主仓库 `git pull`（应包含 B5.3 合入 commit + 本文件） | `git log --oneline -5` 可见 B5.3 |
 | 0.3 | **确认默认全关**：`config.yaml` 中 `mod_host.enabled` / `mod_host.gate_enabled` / `mod_host.inject_enabled` / `mod_host.backend` / `async_worker.enabled` **全部为 `false` / `""`**（**B5.3 不需要任何新字段**；缺节也照常启动） | `grep -n "mod_host" -A6 config.yaml` |
@@ -31,7 +33,7 @@
 | A3 | QQ 发 `/stats` | 输出与接线前**逐字一致**（**不得**新增任何行，尤其不得出现 `pending` / `mod` 字样） |
 | A4 | 查进程线程数（任务管理器 / `Get-Process` 线程列） | **无** `companion-async-worker` 线程（`async_worker.enabled=false` → 零线程） |
 | A5 | 正常停止网关（Ctrl+C 或服务停止） | 干净退出，无 traceback；`data/qq_bot.log` 末行附近**无** `mod_host` 报错 |
-| A6 | `git status --short`（主仓库） | **空**（除 `.gitignore` 忽略项）；`memory/` 仓库仅可能有 B4 自动 commit |
+| A6 | `git status --short`（主仓库）与第 0.0b 步基线 `diff` | **逐行相同**（未跟踪运行产物原样不动；已跟踪文件零改动）；`memory/` 仓库仅可能有 B4 自动 commit |
 
 **A 组任一项不通过 → 立即停止后续测试，回报 L1，不要继续往下开开关。**
 
@@ -116,7 +118,7 @@
 1. **全部开关关回默认**：`mod_host.enabled=false` / `gate_enabled=false` / `inject_enabled=false` / `backend=""` / `async_worker.enabled=false`。
 2. **删除探针**：`rm -rf mods/_probe config/mods/_probe.yaml`（**必须删干净**，否则 mod 会随代码推送）。
 3. **重启网关** + 走一遍 A 组 A1 / A3 / A5 回归。
-4. `git status --short`（主仓库）**必须为空**；`memory/` 仓库无异常改动。
+4. `git status --short`（主仓库）与第 0.0b 步基线 `diff` **无差异**；`memory/` 仓库无异常改动。
 5. **回填结论**到 `PLAN.md` §4（**只写结论与指标，不贴原始对话内容**），格式：
    ```
    ### v0.2 B5.3 服务端实测（YYYY-MM-DD，服务端 agent）
