@@ -46,6 +46,7 @@ class ModelsCfg:
     main_chat_protocol: str
     disable_thinking_kwargs: bool
     embedding: str
+    main_chat_input: tuple[str, ...] = ("image", "audio")
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +169,15 @@ class ModHostCfg:
 
 
 @dataclass(frozen=True, slots=True)
+class MediaCfg:
+    enabled: bool = False
+    input: tuple[str, ...] = ("image", "audio")
+    max_image_bytes: int = 10485760
+    max_audio_seconds: int = 60
+    history_turns: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class Config:
     paths: PathsCfg
     api_keys: ApiKeysCfg
@@ -184,6 +194,7 @@ class Config:
     fallback: FallbackCfg = field(default_factory=FallbackCfg)
     async_worker: AsyncWorkerCfg = field(default_factory=AsyncWorkerCfg)
     mod_host: ModHostCfg = field(default_factory=ModHostCfg)
+    media: MediaCfg = field(default_factory=MediaCfg)
 
 
 def find_repo_root(start: Path | None = None) -> Path:
@@ -301,8 +312,15 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
             minimum = 1
         if path == "retrieval.event_neighbor_window_seconds":
             minimum = 1
+        if path == "media.max_image_bytes":
+            minimum = 1024
+        elif path == "media.max_audio_seconds":
+            minimum = 1
         if value < minimum:
             raise ConfigError(f"{path}: must be at least {minimum}")
+        maximum = {"media.max_audio_seconds": 600, "media.history_turns": 10}.get(path)
+        if maximum is not None and value > maximum:
+            raise ConfigError(f"{path}: must be at most {maximum}")
         return value
 
     if kind is float:
@@ -331,6 +349,16 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
         for index, item in enumerate(value):
             if not isinstance(item, int) or isinstance(item, bool):
                 raise ConfigError(f"{path}[{index}]: expected an integer")
+        return tuple(value)
+
+    if path in {"media.input", "models.main_chat_input"}:
+        if not isinstance(value, list):
+            raise ConfigError(f"{path}: expected a list")
+        for index, item in enumerate(value):
+            if not isinstance(item, str) or not item.strip():
+                raise ConfigError(f"{path}[{index}]: expected a non-empty string")
+            if item not in {"image", "audio"}:
+                raise ConfigError(f"{path}[{index}]: must be 'image' or 'audio'")
         return tuple(value)
 
     if kind == tuple[str, ...]:

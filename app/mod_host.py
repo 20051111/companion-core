@@ -46,6 +46,8 @@ class ModDeclaration:
     name: str
     module: str
     snapshot_exclude: tuple[str, ...] = ()
+    requires: tuple[str, ...] = ()
+    optional: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,7 +151,7 @@ class BackendRegistry:
 
 def _declaration(name: str, path: Path) -> tuple[bool, ModDeclaration]:
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict) or set(raw) - {"enabled", "module", "snapshot_exclude"}:
+    if not isinstance(raw, dict) or set(raw) - {"enabled", "module", "snapshot_exclude", "requires", "optional"}:
         raise ValueError("invalid declaration")
     enabled, module = raw.get("enabled", False), raw.get("module")
     excludes = raw.get("snapshot_exclude", [])
@@ -159,7 +161,11 @@ def _declaration(name: str, path: Path) -> tuple[bool, ModDeclaration]:
         raise ValueError("invalid module identifier")
     if not isinstance(excludes, list) or any(not isinstance(item, str) or not item.strip() for item in excludes):
         raise ValueError("invalid snapshot_exclude")
-    return enabled, ModDeclaration(name, module, tuple(excludes))
+    requires, optional = raw.get("requires", []), raw.get("optional", [])
+    for key, items in (("requires", requires), ("optional", optional)):
+        if not isinstance(items, list) or any(not isinstance(item, str) or not item.strip() for item in items):
+            raise ValueError(f"invalid {key}")
+    return enabled, ModDeclaration(name, module, tuple(excludes), tuple(requires), tuple(optional))
 
 
 class _LocalFinder:
@@ -230,6 +236,7 @@ class ModHost:
         self._view = view
         self._backends = BackendRegistry()
         self._modules: dict[str, ModuleType] = {}
+        self._capabilities: frozenset[str] = frozenset()
         self._mods = self._load()
 
     def mods(self) -> Mapping[str, ModDeclaration]:
@@ -280,6 +287,7 @@ class ModHost:
             if path.suffix.lower() != ".yaml" or path.name.lower().endswith(".example.yaml"):
                 continue
             name = path.stem
+            missing = []
             try:
                 if _linked(path):
                     raise ValueError("linked declaration")
@@ -287,10 +295,16 @@ class ModHost:
                     continue
                 enabled, declaration = _declaration(name, path)
                 if enabled:
+                    missing = [c for c in declaration.requires if c not in self._capabilities]
+                    if missing:
+                        raise ValueError(f"missing capabilities: {', '.join(missing)}")
                     self._modules[name] = _import_mod(self._root, declaration)
                     result[name] = declaration
             except Exception as exc:
-                logger.warning("mod_host: declaration for %s rejected (%s)", _label(name), type(exc).__name__)
+                reason = type(exc).__name__
+                if missing:
+                    reason += f": missing capabilities: {', '.join(map(_label, missing))}"
+                logger.warning("mod_host: declaration for %s rejected (%s)", _label(name), reason)
         return result
 
     def _storage_path(self, name: str, relative: str) -> Path:
@@ -422,11 +436,20 @@ class ModHost:
                 logger.warning("mod_host: invalid scheduled job rejected")
         return tuple(jobs)
 
+    def set_capabilities(self, caps: frozenset[str]) -> None:
+        self._capabilities = frozenset(caps)
+        self._reload_if_loaded()
+
+    def _reload_if_loaded(self) -> None:
+        if self._config.mod_host.enabled:
+            self._modules.clear()
+            self._mods = self._load()
+
     def capabilities(self) -> frozenset[str]:
-        return frozenset()
+        return self._capabilities
 
     def has(self, name: str) -> bool:
-        return False
+        return name in self._capabilities
 
     def read_mod_file(self, name: str, relative: str) -> bytes | None:
         try:

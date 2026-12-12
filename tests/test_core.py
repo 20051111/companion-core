@@ -1768,3 +1768,203 @@ def test_prepare_default_matches_synchronous_turn_with_hooks_uninvoked(make_core
     assert phased.raw_log.path.read_bytes() == direct.raw_log.path.read_bytes()
     assert phased.client.call_log == direct.client.call_log
     assert phased.stats() == direct.stats()
+
+
+_RICH_IMAGE_REQUEST = ({"kind": "image", "data": b"\x89PNGfake", "mime": "image/png"},)
+
+
+def test_rich_support_preserves_core_interface_signatures(make_core):
+    core = make_core()
+    turn_signature = inspect.signature(core.handle_turn)
+    assert str(turn_signature) == "(text: str, media: list | None = None) -> list[str]"
+    assert inspect.signature(handle_turn) == turn_signature
+
+    prepare_params = inspect.signature(type(core).prepare).parameters
+    assert list(prepare_params) == ["self", "joined_query", "mark_accessed", "cancel", "last_msg_id"]
+    assert prepare_params["self"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    assert prepare_params["joined_query"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    for param in ("mark_accessed", "cancel", "last_msg_id"):
+        assert prepare_params[param].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def test_core_negotiates_capabilities_each_time(make_core):
+    from app.capabilities import MEDIA_IN_AUDIO, MEDIA_IN_IMAGE
+
+    image_caps = frozenset({MEDIA_IN_IMAGE})
+    core = make_core()
+    disabled = core.config
+    assert not disabled.media.enabled
+    assert core.client.capabilities == core.capabilities() == frozenset()
+    core.client = FakeClient(("main",), capabilities=image_caps | {MEDIA_IN_AUDIO})
+    assert core.capabilities() == frozenset()
+    core.config = replace(
+        disabled,
+        media=replace(disabled.media, enabled=True, input=("image",)),
+        models=replace(disabled.models, main_chat_input=("image",)),
+    )
+    assert core.fallback_client is None
+    assert core.capabilities() == image_caps
+
+    # A present fallback participates even when its capabilities are empty.
+    core.fallback_client = FakeClient(("fallback",))
+    assert core.capabilities() == frozenset()
+    core.fallback_client = SimpleNamespace(chat=lambda **_: "fallback")
+    assert core.capabilities() == frozenset()
+    core.fallback_client = FakeClient(("fallback",), capabilities=image_caps)
+    assert core.capabilities() == image_caps
+
+    core.client._capabilities = frozenset({MEDIA_IN_AUDIO})
+    assert core.capabilities() == frozenset()
+    core.client._capabilities = image_caps
+    assert core.capabilities() == image_caps
+    core.client = SimpleNamespace(chat=lambda **_: "main")
+    assert core.capabilities() == frozenset()
+
+
+def _prepare_rich_turn(core):
+    ctx = core.prepare("inspect this image")
+    assert ctx is not None
+    core._rich_request = _RICH_IMAGE_REQUEST
+    return ctx
+
+
+def test_generate_without_rich_media_keeps_text_path(make_core):
+    baseline = make_core("legacy")
+    assert baseline._rich_request == ()
+    assert baseline.handle_turn("text only") == ["ok", "fine"]
+    baseline_reply = _read_jsonl(baseline.raw_log)[-1]["text"]
+    for name in ("untouched-default", "explicit-empty"):
+        core = make_core(name)
+        if name == "explicit-empty":
+            core._rich_request = ()
+        ctx = core.prepare("text only")
+        assert ctx is not None
+        assert core.generate(ctx) == baseline_reply
+        assert core.client.call_log == baseline.client.call_log
+        assert not core.client.rich_calls
+
+
+def test_generate_with_media_only_calls_chat_rich(make_core):
+    core = make_core()
+    core.raw_log.append("user", "previous question")
+    core.raw_log.append("assistant", "previous reply")
+    ctx = _prepare_rich_turn(core)
+    before = _read_jsonl(core.raw_log)
+    assert core.generate(ctx) == "ok|||fine"
+    assert core.client.rich_calls == [(
+        ctx.system_instruction, tuple(ctx.history), _RICH_IMAGE_REQUEST, ctx.user_text,
+    )]
+    assert not core.client.call_log
+    assert core._rich_request is _RICH_IMAGE_REQUEST
+    assert _read_jsonl(core.raw_log) == before
+
+
+@pytest.mark.parametrize("method", [None, "not callable"])
+def test_generate_with_media_rejects_clients_without_rich_support(make_core, method):
+    core = make_core()
+    plain = _ScriptedChat("wrong path")
+    if method is not None:
+        plain.chat_rich = method
+    core.client = plain
+    with pytest.raises(CoreError, match="^client does not support rich requests$"):
+        core.generate(_prepare_rich_turn(core))
+    assert plain.call_log == []
+
+
+def test_generate_with_media_checks_cancel_before_call(make_core):
+    core = make_core()
+    ctx = _prepare_rich_turn(core)
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(CoreError, match="^turn cancelled$"):
+        core.generate(ctx, cancel=cancel)
+    assert core.client.calls == 0
+
+
+def _assert_stripped_request(call, ctx):
+    from app.capabilities import MEDIA_STRIPPED_NOTICE
+
+    system_instruction, history, user_text = call
+    assert (system_instruction, history) == (ctx.system_instruction, tuple(ctx.history))
+    assert user_text == MEDIA_STRIPPED_NOTICE + "\n" + ctx.user_text
+    assert "data:" not in user_text and "base64," not in user_text
+
+
+def test_generate_with_active_fallback_only_sends_stripped_text(make_core):
+    fallback = FakeClient(("fallback",))
+    core = make_core(fallback_client=fallback)
+    _enable_fallback(core)
+    core.fallback_active = 1
+    ctx = _prepare_rich_turn(core)
+    assert core.generate(ctx) == "fallback"
+    assert core.client.calls == 0 and not core.client.call_log and not core.client.rich_calls
+    assert not fallback.rich_calls
+    [call] = fallback.call_log
+    _assert_stripped_request(call, ctx)
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_generate_with_media_switches_at_fallback_failure_threshold(make_core, caplog, limit):
+    # Use a plain chat-only fallback to ensure rich support is not required there.
+    fallback = _ScriptedChat("fallback", "still fallback")
+    core = make_core(fallback_client=fallback, monotonic=lambda: 0.0)
+    _enable_fallback(core, max_consecutive_failures=limit)
+    error = LLMError("primary failed")
+    rich_attempts, notifications = [], []
+
+    def fail_rich(**request):
+        rich_attempts.append(request)
+        raise error
+
+    core.client.chat_rich = fail_rich
+    core.on_fallback = lambda: notifications.append(core.fallback_active)
+    ctx = _prepare_rich_turn(core)
+    if limit == 2:
+        with pytest.raises(CoreError, match="^primary failed$") as caught:
+            core.generate(ctx)
+        assert caught.value.__cause__ is error
+        assert core.fallback_active == 0
+        assert not fallback.call_log and not caplog.records and not notifications
+
+    assert core.generate(ctx) == "fallback"
+    assert core.fallback_active == 1
+    assert core.generate(ctx) == "still fallback"
+    assert len(rich_attempts) == limit
+    assert all(request == dict(
+        system_instruction=ctx.system_instruction, history=ctx.history,
+        user_text=ctx.user_text, media=_RICH_IMAGE_REQUEST,
+    ) for request in rich_attempts)
+    assert not core.client.call_log
+    assert len(fallback.call_log) == 2
+    for call in fallback.call_log:
+        _assert_stripped_request(call, ctx)
+    assert notifications == [1]
+    assert [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING] == [
+        "Main chat switched to fallback model",
+    ]
+
+
+@pytest.mark.parametrize(("elapsed", "switched"), [(60.0, False), (60.5, True)])
+def test_generate_with_media_preserves_fallback_timeout_and_resets_streak(make_core, elapsed, switched):
+    ticks = iter((100.0, 100.0 + elapsed))
+    fallback = FakeClient(("fallback",))
+    core = make_core(replies=("primary",), fallback_client=fallback, monotonic=lambda: next(ticks))
+    _enable_fallback(core, timeout_seconds=60, max_consecutive_failures=2)
+    core._consecutive_main_failures = 1
+    ctx = _prepare_rich_turn(core)
+    assert core.generate(ctx) == ("fallback" if switched else "primary")
+    assert len(core.client.rich_calls) == 1
+    assert core._consecutive_main_failures == 0
+    assert core.fallback_active == int(switched)
+    assert fallback.calls == int(switched)
+    if switched:
+        _assert_stripped_request(fallback.call_log[0], ctx)
+
+
+def test_handle_turn_ignores_pending_rich_request(make_core):
+    core = make_core()
+    core._rich_request = _RICH_IMAGE_REQUEST
+    assert core.handle_turn("direct", media=["fixture.png"]) == ["ok", "fine"]
+    assert len(core.client.call_log) == 1 and not core.client.rich_calls
+    assert core._rich_request is _RICH_IMAGE_REQUEST
+    assert [row["media_refs"] for row in _read_jsonl(core.raw_log)] == [["fixture.png"], []]

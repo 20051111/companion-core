@@ -772,3 +772,249 @@ def test_agy_facts_key_still_rejects_string(tmp_path):
     with pytest.raises(LLMError) as caught:
         _agy_chat(client)
     assert caught.value.kind == "bad_output"
+
+
+def _rich_image(data=b"\x89PNGfake", mime="image/png"):
+    return {"kind": "image", "data": data, "mime": mime}
+
+
+def _rich_client(cls, cfg, *, client_factory=None, **options):
+    if cls is FakeClient:
+        return cls(("ok",), **options)
+    return cls(
+        api_key=cfg.api_keys.gemini,
+        model=cfg.models.main_chat,
+        client_factory=client_factory,
+        **options,
+    )
+
+
+@pytest.mark.parametrize("cls", [GeminiClient, OpenAICompatClient, FakeClient])
+def test_rich_client_signatures(cls):
+    for method, names in (
+        (cls.chat, ["self", "system_instruction", "history", "user_text"]),
+        (cls.chat_rich, ["self", "system_instruction", "history", "user_text", "media"]),
+    ):
+        signature = inspect.signature(method)
+        assert list(signature.parameters) == names
+        assert all(signature.parameters[name].kind is inspect.Parameter.KEYWORD_ONLY for name in names[1:])
+        assert signature.return_annotation is str
+    assert inspect.signature(cls).parameters["capabilities"].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def test_rich_does_not_expand_text_protocol_or_agy():
+    for cls in (ChatClient, AgyCliClient):
+        assert not hasattr(cls, "chat_rich")
+        assert not hasattr(cls, "capabilities")
+        assert "capabilities" not in getattr(cls, "__annotations__", {})
+
+
+@pytest.mark.parametrize("cls", [GeminiClient, OpenAICompatClient, FakeClient])
+@pytest.mark.parametrize("container", [set, list, tuple, frozenset])
+def test_rich_capabilities_are_explicit_and_read_only(fake_config, cls, container):
+    if cls is GeminiClient:
+        assert fake_config.models.main_chat_protocol == "google"
+    assert _rich_client(cls, fake_config).capabilities == frozenset()
+    client = _rich_client(cls, fake_config, capabilities=container(["media.in.image"]))
+    assert isinstance(client.capabilities, frozenset)
+    assert client.capabilities == frozenset({"media.in.image"})
+    with pytest.raises(AttributeError):
+        client.capabilities = frozenset()
+
+
+@pytest.mark.parametrize("cls", [GeminiClient, OpenAICompatClient, FakeClient])
+@pytest.mark.parametrize(("media", "error"), [
+    pytest.param(None, "media must be a sequence", id="not-a-sequence"),
+    pytest.param(("image",), "media items must be dictionaries", id="not-a-dict"),
+    pytest.param((_rich_image() | {"kind": "audio"},), "^unsupported media kind: audio$", id="audio"),
+    pytest.param(({"data": b"image", "mime": "image/png"},), "media kind", id="no-kind"),
+    pytest.param((_rich_image() | {"kind": 1},), "media kind", id="non-string-kind"),
+    pytest.param(({"kind": "image", "mime": "image/png"},), "must contain", id="no-data"),
+    pytest.param(({"kind": "image", "data": b"image"},), "must contain", id="no-mime"),
+    pytest.param((_rich_image(data="image"),), "media data must be bytes", id="not-bytes"),
+    pytest.param((_rich_image(mime="text/plain"),), "image MIME type", id="wrong-mime"),
+    pytest.param((_rich_image(mime=""),), "image MIME type", id="empty-mime"),
+    pytest.param((_rich_image(mime=None),), "image MIME type", id="non-string-mime"),
+])
+def test_rich_validates_all_media_before_call(fake_config, cls, media, error):
+    def forbidden_factory(**_kwargs):
+        pytest.fail("invalid media must not initialize or call the SDK")
+
+    client = _rich_client(cls, fake_config, client_factory=forbidden_factory)
+    if media is not None:
+        media = (_rich_image(), *media)
+    with pytest.raises(LLMError, match=error):
+        client.chat_rich(**_call_args(), media=media)
+    if cls is FakeClient:
+        assert client.calls == 0 and not client.rich_calls
+
+
+@pytest.mark.parametrize("endpoint", ["", "https://example.invalid"])
+def test_gemini_rich_contents_match_text_and_validate_in_sdk(fake_config, endpoint):
+    from google.genai import types as gt
+
+    def make_client(sdk, captured):
+        def factory(**kwargs):
+            captured.append(kwargs)
+            return sdk
+
+        return _rich_client(GeminiClient, fake_config, client_factory=factory, endpoint=endpoint)
+
+    baseline, sdk = _RecordingSDK(), _RecordingSDK()
+    chat_factories, rich_factories = [], []
+    plain = make_client(baseline, chat_factories)
+    rich = make_client(sdk, rich_factories)
+    assert chat_factories == rich_factories == []
+    args = _call_args()
+    args["history"].append({"role": "assistant", "text": "b", "media_refs": ["old.png"]})
+    image = _rich_image()
+
+    assert plain.chat(**args) == rich.chat_rich(**args, media=(image,)) == "ok"
+    expected_factory = {"api_key": fake_config.api_keys.gemini}
+    if endpoint:
+        expected_factory["http_options"] = {"base_url": endpoint}
+    assert chat_factories == rich_factories == [expected_factory]
+    assert sdk.model == baseline.model
+    assert sdk.config.model_dump(exclude_none=True) == baseline.config.model_dump(exclude_none=True)
+    assert [content.role for content in sdk.contents] == ["user", "model", "user"]
+    assert sdk.contents[:-1] == baseline.contents[:-1]
+    assert [content.parts[0].text for content in sdk.contents] == ["a", "b", "c"]
+    text_part, image_part = sdk.contents[-1].parts
+    assert text_part.text == "c"
+    assert image_part.inline_data.data == image["data"]
+    assert image_part.inline_data.mime_type == image["mime"]
+    for content in sdk.contents:
+        assert gt.Content.model_validate(content.model_dump(exclude_none=True)) == content
+
+    assert rich.chat_rich(**args, media=()) == "ok"
+    assert [c.model_dump() for c in sdk.contents] == [c.model_dump() for c in baseline.contents]
+    [part] = sdk.contents[-1].parts
+    assert part.text == "c"
+    assert rich_factories == [expected_factory]
+
+
+def test_gemini_rich_retries_with_media_on_every_attempt(gemini_retry_client):
+    client, sdk, sleeps, jitter_calls = gemini_retry_client(
+        RuntimeError("503: overloaded"), RuntimeError("UNAVAILABLE: overloaded"), "recovered",
+    )
+    requests = []
+    generate = sdk.models.generate_content
+
+    def record(**request):
+        requests.append(request)
+        return generate(**request)
+
+    sdk.models.generate_content = record
+    image = _rich_image()
+    assert client.chat_rich(**_call_args(), media=(image,)) == "recovered"
+    assert sdk.calls == len(requests) == 3
+    assert sleeps == [1.25, 2.25]
+    assert jitter_calls == [(0, 0.5), (0, 0.5)]
+    for request in requests:
+        text_part, image_part = request["contents"][-1].parts
+        assert text_part.text == "c"
+        assert (image_part.inline_data.data, image_part.inline_data.mime_type) == (image["data"], image["mime"])
+
+
+@pytest.mark.parametrize(("messages", "expected_sleeps"), [
+    (("503 first", "503 second", "503 final"), [1.25, 2.25]),
+    (("400 INVALID_ARGUMENT",), []),
+])
+def test_gemini_rich_retry_failure_wraps_last_exception(gemini_retry_client, messages, expected_sleeps):
+    errors = [RuntimeError(message) for message in messages]
+    client, sdk, sleeps, _ = gemini_retry_client(*errors)
+    with pytest.raises(LLMError, match="^gemini call failed") as caught:
+        client.chat_rich(**_call_args(), media=(_rich_image(),))
+    assert caught.value.__cause__ is errors[-1]
+    assert sdk.calls == len(errors)
+    assert sleeps == expected_sleeps
+
+
+@pytest.mark.parametrize("cls", [GeminiClient, OpenAICompatClient])
+def test_rich_sdk_error_wraps_cause_and_none_reply_is_empty(fake_config, cls):
+    error = RuntimeError("boom")
+    sdk = _RecordingSDK(error=error, text=None, content=None)
+    client = _rich_client(cls, fake_config, client_factory=lambda **_: sdk)
+    args = _call_args() | {"media": (_rich_image(),)}
+    prefix = "gemini" if cls is GeminiClient else "openai-compat"
+    with pytest.raises(LLMError, match=f"^{prefix} call failed: boom$") as caught:
+        client.chat_rich(**args)
+    assert caught.value.__cause__ is error
+    sdk.error = None
+    with pytest.raises(LLMError, match="^empty response$"):
+        client.chat_rich(**args)
+
+
+@pytest.mark.parametrize("options", [{}, {"thinking_effort": "medium"}, {"disable_thinking_kwargs": False}])
+def test_openai_rich_preserves_text_request_fields_and_orders_images(fake_config, options):
+    from base64 import b64encode
+
+    requests = []
+
+    def create(**request):
+        requests.append(request)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    client = _rich_client(OpenAICompatClient, fake_config, client_factory=lambda **_: sdk, **options)
+    args = _call_args()
+    args["history"][0]["media_refs"] = ["never attach.png"]
+    args["history"].append({"role": "assistant", "text": "b"})
+    assert client.chat(**args) == client.chat_rich(**args, media=()) == "ok"
+    plain, empty = requests
+    assert empty == plain
+    assert empty["messages"][-1] == {"role": "user", "content": "c"}
+
+    images = [_rich_image(bytearray(b"first")), _rich_image(memoryview(b"second"), "image/jpeg")]
+    assert client.chat_rich(**args, media=images) == "ok"
+    rich = requests[-1]
+    assert rich.keys() == plain.keys()
+    assert {key: value for key, value in rich.items() if key != "messages"} == {
+        key: value for key, value in plain.items() if key != "messages"
+    }
+    assert rich["messages"][:-1] == [
+        {"role": "system", "content": "S"}, {"role": "user", "content": "a"},
+        {"role": "assistant", "content": "b"},
+    ]
+    assert rich["messages"][-1] == {"role": "user", "content": [
+        {"type": "text", "text": "c"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64encode(b"first").decode("ascii")}},
+        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64encode(b"second").decode("ascii")}},
+    ]}
+    assert isinstance(images[0]["data"], bytearray) and isinstance(images[1]["data"], memoryview)
+
+
+def test_rich_media_is_not_logged_or_written_to_rawlog(fake_config, tmp_path, caplog):
+    import logging
+
+    from app.rawlog import RawLog, RawLogError
+
+    with caplog.at_level(logging.DEBUG):
+        for cls in (GeminiClient, OpenAICompatClient):
+            sdk = _RecordingSDK()
+            client = _rich_client(cls, fake_config, client_factory=lambda **_: sdk)
+            assert client.chat_rich(**_call_args(), media=(_rich_image(),)) == "ok"
+    for marker in ("base64,", "data:"):
+        assert marker not in caplog.text
+        assert all(marker not in record.getMessage() for record in caplog.records)
+
+    log = RawLog(tmp_path / "raw_logs.jsonl", clock=lambda: 1)
+    with pytest.raises(RawLogError, match="^Base64 data is not allowed in raw logs$"):
+        log.append("user", "data:image/png;base64,AAAA")
+    assert not log.path.exists()
+
+
+def test_fake_rich_calls_share_response_cursor_with_chat():
+    client = FakeClient(("text", "rich", "last"))
+    args = _call_args()
+    image = (_rich_image(),)
+    assert client.capabilities == frozenset()
+    assert client.chat(**args) == "text"
+    assert client.chat_rich(**args, media=image) == "rich"
+    assert client.chat(**args) == "last"
+    assert client.call_log == [("S", tuple(args["history"]), "c")] * 2
+    assert client.rich_calls == [("S", tuple(args["history"]), image, "c")]
+    assert client.rich_calls[0][2] is image
+    with pytest.raises(LLMError, match="^fake responses exhausted$"):
+        client.chat_rich(**args, media=image)
+    assert client.calls == 4 and len(client.rich_calls) == 1 and len(client.call_log) == 2

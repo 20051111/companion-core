@@ -249,7 +249,7 @@ def test_S5_view_and_public_surface(make_host):
     with pytest.raises(FrozenInstanceError):
         mod_host.ModDeclaration("x", "mods.x").name = "y"
     public = {name for name, _ in inspect.getmembers(mod_host.ModHost, inspect.isfunction) if not name.startswith("_")}
-    assert {name for name in public if re.match(r"(write|save|update|delete|set_|remove|put_|append)", name)} == {"write_mod_file"}
+    assert {name for name in public if re.match(r"(write|save|update|delete|set_|remove|put_|append)", name)} == {"write_mod_file", "set_capabilities"}
 
 
 @pytest.fixture
@@ -630,12 +630,14 @@ def test_b52_S7_gate_disabled_does_not_call_mod(hook_host, turn_info, caplog):
 
 
 def test_b52_S9_capabilities_are_only_reserved(hook_host, repo_root, caplog):
-    host = hook_host("def capabilities(): return frozenset({'x'})\n")
+    host = hook_host("def capabilities(): return frozenset({'x'})\ndef has(name): return name == 'x'\n")
     assert host.capabilities() == frozenset()
+    host.set_capabilities(frozenset({"media.in.image"}))
     assert host.has("x") is False
-    assert not (repo_root / "app/capabilities.py").exists()
+    assert host.has("media.in.image") is True
+    assert host.capabilities() == frozenset({"media.in.image"})
     public = {name for name, _ in inspect.getmembers(mod_host.ModHost, inspect.isfunction) if not name.startswith("_")}
-    assert {name for name in public if re.match(r"(write|save|update|delete|set_|remove|put_|append)", name)} == {"write_mod_file"}
+    assert {name for name in public if re.match(r"(write|save|update|delete|set_|remove|put_|append)", name)} == {"write_mod_file", "set_capabilities"}
     assert not caplog.records
 
 
@@ -760,3 +762,139 @@ def test_b53_S9_link_cases_still_assert_rejection_and_logs(repo_root):
         elif isinstance(node, ast.Name):
             banned.add(node.id)
     assert not banned & {"skip", "skipif", "xfail", "importorskip"}, banned & {"skip", "skipif", "xfail", "importorskip"}
+
+
+def test_c0_missing_required_capability_rejects_mod_and_warns_once(make_host, tmp_path, turn_info, caplog):
+    _source(tmp_path, text="def on_turn_start(turn): return 'called'\n")
+    caplog.set_level(logging.INFO, logger=mod_host.__name__)
+    host = make_host(declarations={"x": {**_ENABLED, "requires": ["media.in.image"]}})
+    assert "x" not in host.mods()
+    assert host.call_hook("on_turn_start", turn_info) == ()
+    records = _records(caplog, logging.WARNING)
+    assert len(records) == len(caplog.records) == 1
+    assert "for x rejected" in records[0].getMessage()
+    assert "missing capabilities: media.in.image" in records[0].getMessage()
+
+
+def test_c0_satisfied_requirement_allows_hook_without_logging(make_host, tmp_path, turn_info, caplog):
+    _source(tmp_path, text="def on_turn_start(turn): return 'called'\n")
+    caplog.set_level(logging.INFO, logger=mod_host.__name__)
+    host = make_host(declarations={"x": {**_ENABLED, "requires": ["media.in.image"]}})
+    caplog.clear()
+    host.set_capabilities(frozenset({"media.in.image"}))
+    assert host.mods()["x"].requires == ("media.in.image",)
+    assert host.call_hook("on_turn_start", turn_info) == ("called",)
+    assert not caplog.records
+
+
+def test_c0_missing_optional_capabilities_do_not_block_or_log(make_host, tmp_path, caplog):
+    _source(tmp_path)
+    caplog.set_level(logging.INFO, logger=mod_host.__name__)
+    host = make_host(declarations={"x": {**_ENABLED, "optional": ["media.describe", "custom.optional"]}})
+    assert host.mods()["x"].optional == ("media.describe", "custom.optional")
+    assert host.has("media.describe") is False
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("fields", [{}, {"requires": []}])
+def test_c0_empty_or_omitted_requires_loads_without_logging(make_host, tmp_path, caplog, fields):
+    _source(tmp_path)
+    caplog.set_level(logging.INFO, logger=mod_host.__name__)
+    host = make_host(declarations={"x": {**_ENABLED, **fields}})
+    assert host.mods()["x"].requires == host.mods()["x"].optional == ()
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("key", ["requires", "optional"])
+@pytest.mark.parametrize("value", ["media.in.image", [""], [" "], [1]])
+def test_c0_capability_declarations_must_be_lists_of_nonempty_strings(make_host, tmp_path, caplog, key, value):
+    _source(tmp_path)
+    host = make_host(declarations={"x": {**_ENABLED, key: value}})
+    assert host.mods() == {}
+    records = _records(caplog, logging.WARNING)
+    assert len(records) == 1 and "for x rejected" in records[0].getMessage()
+    assert "missing capabilities" not in records[0].getMessage()
+
+
+def test_c0_unknown_declaration_key_is_still_rejected(make_host, tmp_path, caplog):
+    _source(tmp_path)
+    host = make_host(declarations={"x": {**_ENABLED, "requires": ["media.in.image"], "foo": 1}})
+    assert host.mods() == {}
+    records = _records(caplog, logging.WARNING)
+    assert len(records) == 1 and "for x rejected" in records[0].getMessage()
+    assert "missing capabilities" not in records[0].getMessage()
+
+
+def test_c0_host_does_not_consult_mod_capability_functions(hook_host, caplog):
+    host = hook_host("def capabilities(): return frozenset({'x'})\ndef has(name): return name == 'x'\n")
+    assert "x" in host.mods()
+    assert host.capabilities() == frozenset() and host.has("x") is False
+    host.set_capabilities(frozenset({"media.in.image"}))
+    assert "x" in host.mods()
+    assert host.capabilities() == frozenset({"media.in.image"})
+    assert host.has("media.in.image") is True and host.has("x") is False
+    assert not caplog.records
+
+
+def test_c0_set_capabilities_reloads_and_imports_previously_rejected_mod(make_host, tmp_path):
+    _source(tmp_path)
+    host = make_host(declarations={"x": {**_ENABLED, "requires": ["media.in.image"]}})
+    assert "x" not in host.mods() and "mods.x" not in sys.modules
+    host.set_capabilities(frozenset({"media.in.image"}))
+    assert "x" in host.mods() and "mods.x" in sys.modules
+    host.set_capabilities(frozenset())
+    assert "x" not in host.mods()
+
+
+def test_c0_requires_checks_before_import(make_host, tmp_path, monkeypatch):
+    _source(tmp_path)
+    monkeypatch.setattr(mod_host, "_import_mod", lambda *_: pytest.fail("must not import a rejected mod"))
+    host = make_host(declarations={"x": {**_ENABLED, "requires": ["media.in.image"]}})
+    assert "x" not in host.mods() and "mods.x" not in sys.modules
+
+
+def test_c0_set_capabilities_does_not_reload_disabled_host(make_host, tmp_path, caplog, monkeypatch):
+    _source(tmp_path)
+    host = make_host(enabled=False, declarations={"x": _ENABLED})
+    original_iterdir = Path.iterdir
+
+    def spy_iterdir(path):
+        assert path != tmp_path / "config/mods", "disabled host looked up declarations"
+        return original_iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", spy_iterdir)
+    monkeypatch.setattr(mod_host, "_import_mod", lambda *_: pytest.fail("disabled host must not import mods"))
+    caplog.set_level(logging.INFO, logger=mod_host.__name__)
+    caplog.clear()
+    host.set_capabilities(frozenset({"media.in.image"}))
+    assert host.mods() == {} and "mods.x" not in sys.modules
+    assert not caplog.records
+
+
+def test_c0_has_is_false_before_capability_injection(loaded):
+    assert loaded.capabilities() == frozenset()
+    assert loaded.has("media.in.image") is False and loaded.has("x") is False
+
+
+@pytest.mark.parametrize("container", [set, list, tuple])
+def test_c0_set_capabilities_normalizes_iterable_without_filtering(make_host, tmp_path, container):
+    _source(tmp_path)
+    host = make_host(declarations={"x": {**_ENABLED, "requires": ["custom.input"]}})
+    host.set_capabilities(container(("media.in.image", "custom.input")))
+    assert isinstance(host.capabilities(), frozenset)
+    assert host.capabilities() == frozenset({"media.in.image", "custom.input"})
+    assert host.has("custom.input") is True and "x" in host.mods()
+
+
+def test_c0_repeated_injection_does_not_reexecute_module(make_host, tmp_path, caplog):
+    _source(tmp_path, text="IMPORT_TOKEN = object()\n")
+    caplog.set_level(logging.INFO, logger=mod_host.__name__)
+    host = make_host(declarations={"x": _ENABLED})
+    module = sys.modules["mods.x"]
+    token = module.IMPORT_TOKEN
+    caps = frozenset({"media.in.image"})
+    for _ in range(2):
+        host.set_capabilities(caps)
+        assert "x" in host.mods() and host.capabilities() == caps
+        assert sys.modules["mods.x"] is module and module.IMPORT_TOKEN is token
+    assert not caplog.records

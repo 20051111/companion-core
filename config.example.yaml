@@ -38,6 +38,7 @@ models:
   main_chat_protocol: google   # 主对话协议：google（原生 SDK，默认，支持全模态）| openai（任意 OpenAI 兼容 /chat/completions，此时 endpoints.gemini 必填）
   disable_thinking_kwargs: true # openai 协议下是否传 reasoning_effort="none" + extra_body.thinking.disabled；严格服务商拒绝未知字段时改 false
   embedding: Qwen/Qwen3-Embedding-0.6B # 本地 CPU，非量化 FP32 / 1024 维；兼容 fastembed 0.9.1，中文余弦区分度优于 e5-large
+  main_chat_input: [image, audio] # 主模型声明的输入模态（image | audio）；空列表关闭全部直读；media.enabled=false 时无效
 
 # ---------- 活跃窗口与换页阈值（生产值） ----------
 # 调试期可整体调低（例：1500 / 600），便于 5~8 轮实测换页与召回。
@@ -164,3 +165,11 @@ mod_host:
   gate_enabled: false           # 推理闸门总开关（与 enabled 共同生效）
   inject_enabled: false         # 动态区注入槽位总开关
   backend: ""                  # 第 9 挂钩选用的后端名；留空使用默认构造
+
+# ---------- 多模态输入（v0.3 C0：默认关闭） ----------
+media:
+  enabled: false                # 多模态输入总开关
+  input: [image, audio]         # 允许的输入模态（image | audio）；空列表关闭全部输入
+  max_image_bytes: 10485760      # 单张图片的字节上限（至少 1024）
+  max_audio_seconds: 60          # 单段音频的秒数上限（1–600）
+  history_turns: 0               # 保留媒体的历史轮数（0–10；0 = 不保留）
