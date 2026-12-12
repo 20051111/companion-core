@@ -301,7 +301,8 @@ CREATE TABLE memories (
 
 ### v0.3 标杆 Mod 与模板脱敏（**2026-12-12 用户拍板；规格见 `PLAN.md` §11.10–§11.12**）
 - **标杆 mod（3–4 个，验证 9 挂钩宿主机制，不追求 16/17 个全量）**：`human-state`（作息状态 / 挂钩 3+8+1）、`mood-state`（情绪波动 / 挂钩 2+4）、`ambient-context`（天气暗线 / 挂钩 3+2，**网络出口白名单须 L1 单独批**）、`heartbeat-mind`（主动破冰 / 挂钩 6+5+7，**主动出站强制 No-Anchor**）。**第 9 挂钩（模型后端注册口）本轮不覆盖**，留待 `model-backends` 立项。全部属池 A（前置仅 B5.2），白名单与内核批次不相交 → **可与 v0.3 内核批次真并行**；默认 `enabled=false`，关闭态零行为变更。
-- **模板脱敏**：`memory/` 整目录已被主仓库忽略（已满足）；新增 `templates/SOUL.example.md` + `templates/USER.example.md`，**只抽结构骨架、零私人内容、不与真实文件自动同步**。
+- **模板脱敏（已落地）**：`memory/` 整目录已被主仓库忽略（已满足）；`templates/SOUL.example.md` + `templates/USER.example.md` **已写**（四段式 XML / `<user_profile>` 六字段骨架 + 编写准则注释，**零私人内容、不与真实文件自动同步、不自动创建 `memory/SOUL.md`**）；复制到 `memory/` 后须删掉全部 `<!-- -->` 注释块（注释会进 `system_instruction`）。
+- **C2c OpenAI 兼容多模态（2026-12-12 L1 自决）**：`chat_rich()` 的 OpenAI 兼容形态**不并入 C2a**，另开 **C2c**（图片走**请求体内** data URI，仅内存、绝不落 `raw_logs` / `media_refs` / `memory/`）；C5 排在 C2c 之后，仍不阻断 v0.3 收口。
 - **C5 多模态实测对比（非内核施工）**：国产（MiniMax-M4 / GLM-5.4）vs 海外（Gemini 4 Hydrogen），图片 / 语音 / 图文混合 × 3 档难度；国产侧需 `chat_rich()` 的 OpenAI 兼容形态（**请求体内 data URI 仅内存，绝不落 `raw_logs` / `media_refs` / `memory/`**）；结论回填 `PLAN.md` §4，**不作为 v0.3 阻断项**。
 
 ### v0.3.1：极简 Web / PWA 客户端与 HTTPS 部署（**2026-12-12 用户拍板；规格见 `PLAN.md` §13**）
