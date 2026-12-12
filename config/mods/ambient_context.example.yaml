@@ -1,0 +1,6 @@
+# Copy to ambient_context.yaml and enable explicitly to fetch current conditions.
+# Location defaults to 30.27 / 120.15; change WeatherLocation in code, not YAML.
+enabled: false
+module: "mods.ambient_context"
+snapshot_exclude:
+  - "modsdata/ambient_context/weather.json"
