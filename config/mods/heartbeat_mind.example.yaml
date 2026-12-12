@@ -1,0 +1,5 @@
+# Copy to heartbeat_mind.yaml and enable to opt in. The host also needs mod_host.enabled.
+# Keep anchor history in snapshots so rate limits and deduplication survive restarts.
+enabled: false
+module: mods.heartbeat_mind
+snapshot_exclude: []

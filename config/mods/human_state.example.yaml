@@ -1,0 +1,12 @@
+# Copy to human_state.yaml to declare the mod, then enable it explicitly.
+# Parameter changes are code-level only (DEFAULTS in mods/human_state/state.py)
+# until C0. Do not add parameter keys to the declaration.
+# silence_threshold_sec: 5400
+# sleep_start_hour: 0
+# sleep_end_hour: 8
+# late_night_start_hour: 1
+# late_night_end_hour: 6
+# Hours use the host timezone (default Asia/Shanghai).
+enabled: false
+module: "mods.human_state"
+snapshot_exclude: []

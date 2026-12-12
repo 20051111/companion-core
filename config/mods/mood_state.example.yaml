@@ -1,0 +1,22 @@
+# Copy to mood_state.yaml and set enabled: true to opt in.
+enabled: false
+module: mods.mood_state
+snapshot_exclude: []
+
+# Tuning is in mods/mood_state/state.py (Params), not in this declaration.
+# initial_energy: 50
+# initial_clingy: 20
+# min_value: 0
+# max_value: 100
+# energy_half_life_sec: 21600
+# clingy_half_life_sec: 10800
+# long_gap_sec: 7200
+# burst_threshold: 3
+# burst_energy_step: 8
+# long_user_energy_step: 6
+# long_user_chars: 120
+# long_gap_clingy_step: 10
+# burst_clingy_step: 8
+# short_reply_clingy_step: 4
+# short_reply_chars: 20
+# reply_ratio_energy_step: 4

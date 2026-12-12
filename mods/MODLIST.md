@@ -100,7 +100,7 @@
 
 ---
 
-## 4. 阻塞状态（截至 2026-12-12 17:45）
+## 4. 阻塞状态（截至 2026-12-12 18:30）
 
 | 项 | 状态 |
 | :--- | :--- |
@@ -109,9 +109,9 @@
 | **B5.3** QQ 入口接线 + symlink 用例去依赖化 | ✅ 已合入主仓库 `c6902dd`（1333 passed / 0 skipped） |
 | **v0.3 C0** 能力协商 / **C4'** 出站媒体管道 + 第 10 挂钩服务口 | ⛔ 未落地 |
 | **池 A 13 个** | ✅ 宿主前置已全部满足 |
-| **标杆 M1–M4**（`human-state` / `mood-state` / `ambient-context` / `heartbeat-mind`） | ⏳ **施工中**（RunTag `L1-20261212-174500-M1M4`；规格 `PLAN.md` §11.10.1；天气白名单已批 Open-Meteo） |
+| **标杆 M1–M4**（`human-state` / `mood-state` / `ambient-context` / `heartbeat-mind`） | ✅ **沙箱施工完成**（RunTag `L1-20261212-174500-M1M4`，分支 `wip/L1-20261212-174500-M1M4`；代码标识符为下划线 `human_state` / `mood_state` / `ambient_context` / `heartbeat_mind`（宿主 `_MODULE` 正则拒绝连字符）；`<verify_cmd>` 1452 passed / 0 skipped 连续 2 轮；待 L1 回主仓库 `git apply` 合入） |
 | **池 B 4 个** | ⛔ 全部等 v0.3（C0 + C4'）+ L1 授权 |
-| `mods/` 实际内容 | 规范文档 5 份 + M1–M4 代码施工中 |
+| `mods/` 实际内容 | 规范文档 5 份 + M1–M4 代码（4 包 17 个 `.py` + 4 个 `config/mods/*.example.yaml` + 4 个 `tests/test_mod_*.py`，出厂全部 `enabled: false`） |
 
 ---
 
