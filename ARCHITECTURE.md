@@ -84,7 +84,7 @@ companion-core/
     ├── async_worker.py         # [v0.2] 异步代谢、红线拦截与 Git 自动提交
     ├── mod_host.py             # [v0.2/B5.1 骨架 + B5.2 接线] mod 宿主：声明加载 + 挂钩 3 只读数据口 / 4 自有存储 / 7 统一失败隔离 + 第 9 挂钩 `BackendRegistry`（B5.1）；挂钩 1/2/5/6/8 分发 + capability 预留口（`capabilities()` / `has()` 恒空，B5.2）；总开关 `mod_host.enabled` 默认 false（不读声明、不 import 任何 mod 代码）；**B5.3 起 CLI 与 QQ 两个入口均已接线**
     ├── session_digest.py       # [v0.2/S7] 日结会话摘要与情绪残余（Mood Momentum）结算
-    ├── capabilities.py         # [v0.3/C0] 能力协商（capability 常量集 + `ChatClient.capabilities` 只读属性 + `core.capabilities()`；默认全关）
+    ├── capabilities.py         # [v0.3/C0 已落地 d2c73e6] 能力协商：5 个 capability 常量 + `negotiate()` 交集协商（未知名丢弃）+ `declared_capabilities(cfg)` 纯函数；零 import 项目模块
     ├── media.py                # [v0.3/C1] 统一媒体库（落盘去重 sha256 / MIME 嗅探 / 大小类型闸门 / `memory/media/index.jsonl`）
     ├── audio_voice.py           # [v0.3/C2b] QQ 语音：`record.url` 下载 → **魔数判定** → 解码（PyAV 待拍板）→ PCM → WAV；**rkey 绝不写进 media_refs**；未知格式 / 失败一律降级
     ├── vendor/silk/            # ~~[v0.3/C2b]~~ **已取消**：实测语音原件为 **AMR**（非 SILK），且 vendored 方案因编译链问题不采用
@@ -108,6 +108,15 @@ companion-core/
 | **B5.3（已完成 `c6902dd`）** | ① **QQ 入口接线**：`app/adapters/qq_gateway.py` 的 `TurnCoordinator(...)` 追加 `gate` / `inject` / `host` / `lifecycle` 四个 keyword（`getattr(core, ..., None)`，与 `cli_chat.run_repl` 逐字同构）；`app/qq_bot.py` `main()` 补 `on_process_start` / `AsyncWorker(is_busy=gateway.coordinator.is_busy)`（**真实绑定方法，禁 `lambda: False`**）/ `worker.stop()` / `on_session_end` / `on_process_stop`，正常与 `KeyboardInterrupt` 两条退出路径均覆盖。② **`tests/test_mod_host.py` 符号链接用例去依赖化**（`os.symlink` → `mklink /J` → `tmp_path` 占位 + `monkeypatch app.mod_host._linked`；**删除 `pytest.skip`**）+ 新增 S9 AST 源码守卫。**`<verify_cmd>` 1333 passed / 0 skipped**（skip 1 → 0） | 接线（`adapters/qq_gateway` / `qq_bot`；`app/mod_host.py` 等内核文件零 diff） |
 
 **推理闸门（挂钩 8）语义**：**消息落盘、回复挂起** —— 判定点插在「user 行已落盘之后、调主模型之前」；拦截时 user 行照常写入 `raw_logs.jsonl`（只增不改 + 消息不丢），不检索 / 不拼 prompt / 不调主模型 / 不写 assistant 行 / 不推气泡（用户侧 = 已读不回）；`pending_inbox` **只记未回复水位**（内存队列 + `system_state` 键，重启可从 `raw_logs` 重建，不另存正文、不写 `memory/`）；放行后由下一条新消息**搭便车**并进同一轮（走 `prepare / generate / commit`，绝不重复 append user 行）；管理员斜杠命令、B4.2 fallback、B4 后台代谢**均不受闸门影响**；无 mod / `enabled=false` / mod 异常 → **一律放行（fail-open）**。
+
+**v0.3 C0 双版本地基（已完成 `d2c73e6`，2026-12-12；规格 `PLAN.md` §11.13）**：
+
+- **能力协商**：`app/capabilities.py` 定义 5 个 capability（`media.in.image` / `media.in.audio` / `media.describe` / `media.out.tts` / `media.out.image`）；`core.capabilities()` = `negotiate(配置声明, 主 client, fallback)`，**对 fallback 取交集**（§11.3 第 4 格的前置：fallback 触发时必须也能处理媒体）。配置声明 = `media.enabled ∧ media.input ∩ models.main_chat_input`；**不写死「google = 全模态」**，客户端能力只来自构造参数。
+- **`chat_rich()` 并列契约**：`chat_rich(self, *, system_instruction, history, user_text, media: tuple[dict, ...]) -> str`；`ChatClient` Protocol 与三个 `chat()` 实现体**一字不改（D14）**，老客户端 / `AgyCliClient` / 第 9 挂钩自定义后端没有该方法即视为不支持。Gemini 走 `Part.from_bytes`（原字节），OpenAI 兼容走请求体内 data URI（**base64 仅存在于请求体，绝不落盘**）；`kind != "image"` → `LLMError`（audio 形态留 C2b）。
+- **`generate()` 分流**：`core._rich_request` 非空 → `_chat_rich()`，否则原 `_chat(ctx)`；fallback 时**剥离媒体 + 附 `MEDIA_STRIPPED_NOTICE`**；client 无 `chat_rich` → `CoreError`（**不得静默降级为纯文本**——那是「模型没看到图却装看到了」）。**C0 阶段主链路无人置位 `_rich_request`**，直读从 C2a 起经协调器 `prepare → generate` 生效。
+- **mod 声明 `requires` / `optional`**：`requires` 任一项不在 `host.capabilities()` → **不加载 + 恰 1 条 WARNING（含 capability 名）+ 零 import**；`optional` 缺失 → 照常加载、零日志。`ModHost.set_capabilities()` 为唯一 `set_` 前缀公开方法，注入后 `_reload_if_loaded()`。
+- **配置**：新增 `media` 节 5 叶（`enabled` 默认 `false` / `input` / `max_image_bytes` / `max_audio_seconds` / `history_turns`）+ `models.main_chat_input`；模板 90 → **96 叶**，全部带默认值，**v0.2 的 `config.yaml` 不改一字即可在 v0.3 上加载**。
+- **关闭态零行为变更（L1 独立探针）**：基线 `7324135` vs `d2c73e6`，同一 venv / 固定时钟 / `FakeClient` / v0.2 模板配置，4 条主链路路径（模块级 `handle_turn` / `core.handle_turn` / 协调器防抖 / 协调器 legacy）的 `raw_logs` 字节 sha256、`call_log`、`stats`、`prompt_preview`、`system_instruction` **全部逐字节一致**；关闭态能力集恒空。`<verify_cmd>` **1600 passed / 0 skipped**。
 
 **B5.2 落地口径（L1 验收，2026-12-12）**：
 
@@ -311,7 +320,7 @@ CREATE TABLE memories (
 ### v0.3 标杆 Mod 与模板脱敏（**2026-12-12 用户拍板；规格见 `PLAN.md` §11.10–§11.12**）
 - **标杆 mod（3–4 个，验证 9 挂钩宿主机制，不追求 16/17 个全量）**：`human-state`（作息状态 / 挂钩 3+8+1）、`mood-state`（情绪波动 / 挂钩 2+4）、`ambient-context`（天气暗线 / 挂钩 3+2，**网络出口白名单须 L1 单独批**）、`heartbeat-mind`（主动破冰 / 挂钩 6+5+7，**主动出站强制 No-Anchor**）。**第 9 挂钩（模型后端注册口）本轮不覆盖**，留待 `model-backends` 立项。全部属池 A（前置仅 B5.2），白名单与内核批次不相交 → **可与 v0.3 内核批次真并行**；默认 `enabled=false`，关闭态零行为变更。
 - **模板脱敏（已落地）**：`memory/` 整目录已被主仓库忽略（已满足）；`templates/SOUL.example.md` + `templates/USER.example.md` **已写**（四段式 XML / `<user_profile>` 六字段骨架 + 编写准则注释，**零私人内容、不与真实文件自动同步、不自动创建 `memory/SOUL.md`**）；复制到 `memory/` 后须删掉全部 `<!-- -->` 注释块（注释会进 `system_instruction`）。
-- **C2c OpenAI 兼容多模态（2026-12-12 L1 自决）**：`chat_rich()` 的 OpenAI 兼容形态**不并入 C2a**，另开 **C2c**（图片走**请求体内** data URI，仅内存、绝不落 `raw_logs` / `media_refs` / `memory/`）；C5 排在 C2c 之后，仍不阻断 v0.3 收口。
+- **C2c OpenAI 兼容多模态（2026-12-12 L1 自决；C0 后收窄）**：`OpenAICompatClient.chat_rich()` **已在 C0 落地**（`d2c73e6`，图片走**请求体内** data URI，仅内存、绝不落 `raw_logs` / `media_refs` / `memory/`）；**C2c 剩余** = 协调器 / `core._rich_request` 的 OpenAI 侧置位接线 + `main_chat_protocol: openai` 下的能力声明核对 + C5 素材准备；仍**不并入 C2a**，C5 排在 C2c 之后，不阻断 v0.3 收口。
 - **C5 多模态实测对比（非内核施工）**：国产（MiniMax-M4 / GLM-5.4）vs 海外（Gemini 4 Hydrogen），图片 / 语音 / 图文混合 × 3 档难度；国产侧需 `chat_rich()` 的 OpenAI 兼容形态（**请求体内 data URI 仅内存，绝不落 `raw_logs` / `media_refs` / `memory/`**）；结论回填 `PLAN.md` §4，**不作为 v0.3 阻断项**。
 
 ### v0.3.1：极简 Web / PWA 客户端与 HTTPS 部署（**2026-12-12 用户拍板；规格见 `PLAN.md` §13**）

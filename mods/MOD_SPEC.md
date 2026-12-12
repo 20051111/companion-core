@@ -45,7 +45,8 @@
 | 宿主 `app/mod_host.py`（挂钩 3 / 4 / 7 + 第 9 挂钩注册表 + 5 个挂钩的宿主侧实现） | ✅ 已落地 |
 | 入口接线（`app/cli_chat.py`：`build_core()` 接 gate / inject / lifecycle；`main()` 接 `on_process_start` / `AsyncWorker` / `on_session_end` / `on_process_stop`） | ✅ CLI 入口 |
 | **QQ 入口接线**（**B5.3 已落地**，`c6902dd`：`app/adapters/qq_gateway.py` 的 `TurnCoordinator` 补 `gate` / `inject` / `host` / `lifecycle`；`app/qq_bot.py` `main()` 补 `on_process_start` / `AsyncWorker(is_busy=coordinator.is_busy)` / `worker.stop()` / `on_session_end` / `on_process_stop`） | ✅ **CLI 与 QQ 双入口均已接线**（关闭态四钩子全 `None` = 零行为变更） |
-| capability 口 / 媒体 / 工具 | ⏳ 待 v0.3（见 §7） |
+| **v0.3 C0 能力协商（`d2c73e6`）**：`host.capabilities()` / `host.has()` 已实现（未注入时恒空）；声明文件 `requires` / `optional` 已支持（见 §7）；`media` 节 + `models.main_chat_input` 共 6 新叶 | ✅ 已落地（关闭态零行为变更） |
+| 媒体直读 / 第 10 挂钩媒体服务口 / 出站媒体 | ⏳ 待 v0.3 C1 / C2a / C2b / C4'（见 §7.2） |
 
 ### 3.2 mod 侧可选顶层函数（**权威签名**）
 
@@ -122,7 +123,7 @@
 ### 3.6 已知缺口（v0.2 收尾时点，mod 立项前必读）
 
 1. ~~QQ 入口未接线~~ **已收口（B5.3，`c6902dd`，2026-12-12）**：QQ 侧协调器已接 `gate` / `inject` / `host` / `lifecycle`，`qq_bot.main()` 已接 `on_process_start` / `AsyncWorker` / 停机钩子。**池 A mod 在 QQ 上已可生效**（仍须 L1 单独立项）。**服务端实测按 `deploy/server-test-plan-B5.3.md` 执行**。
-2. `host.capabilities()` / `host.has()` **恒空 / 恒 `False`**（v0.3 C0 实现）；声明文件 `requires` / `optional` 字段 **v0.3 C0 才加**（**当前未知字段仍报错**）。
+2. ~~`host.capabilities()` / `host.has()` 恒空 / 恒 `False`；声明文件 `requires` / `optional` 字段 v0.3 C0 才加~~ **已收口（v0.3 C0，`d2c73e6`，2026-12-12）**：`host.capabilities()` 返回宿主协商后的能力集（**关闭态恒空**）；声明文件支持 `requires` / `optional`（**未知字段仍报错**）；`requires` 缺失 → mod 不加载 + 1 条 WARNING + 零 import。**注意**：mod 现在就可以在声明里写 `requires`，但宿主能力集要等 C1 / C2a 落地后才会非空。
 3. `OutboundMessage.media` **恒空**（v0.3 C4' 开放）；**第 10 挂钩媒体服务口** v0.3 落地（见 §7.2）。
 4. ~~`tests/test_mod_host.py` 符号链接用例条件 skip~~ **已收口（B5.3）**：改为「`os.symlink` → `mklink /J` → `tmp_path` 占位 + `monkeypatch app.mod_host._linked`」三级降级，**删除 `pytest.skip`**，skip 1 → 0；另新增 S9 AST 源码守卫（禁止模块级 `skip` / `skipif` / `xfail` / `importorskip`，且 3 个链接用例必须仍断言「拒绝 + ERROR/WARNING」）。
 
@@ -194,7 +195,7 @@ mod 的配置与数据**整目录进快照**（`config/` + `modsdata/`，见 `PL
 
 ---
 
-## 7. 能力协商与媒体出口（2026-12-12 用户拍板；v0.3 C0 落地）
+## 7. 能力协商与媒体出口（2026-12-12 用户拍板；**能力协商部分已由 v0.3 C0 落地 `d2c73e6`**）
 
 > **背景**：内核 v0.3 起**同时支持多模态模型与非多模态模型**（单代码库 + capability 协商，不维护两份内核）。mod 必须**同一份代码自动适配两个版本**。
 
