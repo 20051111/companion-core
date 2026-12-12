@@ -1,34 +1,9 @@
 """Pure mood-state model; only numeric observations survive a turn."""
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
 
-logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class Params:
-    initial_energy: int = 50
-    initial_clingy: int = 20
-    min_value: int = 0
-    max_value: int = 100
-    energy_half_life_sec: int = 6 * 3600
-    clingy_half_life_sec: int = 3 * 3600
-    long_gap_sec: int = 2 * 3600
-    burst_threshold: int = 3
-    burst_energy_step: int = 8
-    long_user_energy_step: int = 6
-    long_user_chars: int = 120
-    long_gap_clingy_step: int = 10
-    burst_clingy_step: int = 8
-    short_reply_clingy_step: int = 4
-    short_reply_chars: int = 20
-    reply_ratio_energy_step: int = 4
-
-    def __post_init__(self) -> None:
-        if not 0 <= self.min_value <= self.max_value <= 100:
-            raise ValueError("mood-state bounds must lie within 0–100")
+from .params import Params
 
 
 @dataclass(frozen=True)

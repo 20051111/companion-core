@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import importlib
 import io
 import json
 import logging
@@ -10,6 +11,7 @@ import socket
 import sqlite3
 import sys
 from contextlib import closing, contextmanager
+from dataclasses import asdict, replace
 from datetime import date, datetime
 from email.message import Message
 from pathlib import Path
@@ -24,7 +26,7 @@ import pytest
 import yaml
 from app.config import load_config
 from app.mod_host import ModHost, TurnInfo
-from mods.ambient_context import inject, weather
+from mods.ambient_context import inject, params as ambient_params, weather
 from mods.ambient_context.activity import has_late_night_activity, read_active_cursor
 from mods.ambient_context.calendar import day_kind, is_weekend
 
@@ -33,7 +35,7 @@ TZ = ZoneInfo("Asia/Shanghai")
 NOW = int(datetime(2026, 3, 13, 16, 30, tzinfo=ZoneInfo("UTC")).timestamp())
 TURN = TurnInfo((), "ignored", NOW)
 RECORD: weather.WeatherRecord = {"temperature_c": 18.3, "apparent_c": 17.9, "humidity": 62,
-    "weather_code": 3, "fetched_at": NOW, "lat": 30.27, "lon": 120.15}
+    "weather_code": 3, "fetched_at": NOW, "lat": 28.68, "lon": 121.44}
 PAYLOAD = {"current": {"temperature_2m": 18.3, "apparent_temperature": 17.9,
                        "relative_humidity_2m": 62, "weather_code": 3}}
 
@@ -54,12 +56,12 @@ def seed(root: Path, fetched_at: int) -> Path:
     return path
 
 def test_default_url() -> None:
-    url = weather.default_url(30.27, 120.15)
+    url = weather.default_url(28.68, 121.44)
     weather.validate_url(url)
     weather.validate_url("https://API.OPEN-METEO.COM:443/v1/forecast")
     parts = urlsplit(url)
     assert (parts.scheme, parts.hostname, parts.port or 443, parts.path) == ("https", "api.open-meteo.com", 443, "/v1/forecast")
-    assert parse_qs(parts.query) == {"latitude": ["30.27"], "longitude": ["120.15"], "timezone": ["auto"],
+    assert parse_qs(parts.query) == {"latitude": ["28.68"], "longitude": ["121.44"], "timezone": ["auto"],
         "current": ["temperature_2m,weather_code,apparent_temperature,relative_humidity_2m"]}
 
 @pytest.mark.parametrize("url", ["http://api.open-meteo.com/v1/forecast", "https://example.test/v1/forecast",
@@ -88,9 +90,9 @@ def test_default_transport_does_not_follow_redirect(monkeypatch: pytest.MonkeyPa
 def test_success_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(weather.time, "time", lambda: NOW)
     def open_fake(url: str, *, timeout: float) -> io.BytesIO:
-        assert timeout == 10.0 and url == weather.default_url(30.27, 120.15)
+        assert timeout == 10.0 and url == weather.default_url(28.68, 121.44)
         return io.BytesIO(json.dumps(PAYLOAD).encode())
-    result = weather.fetch_forecast(30.27, 120.15, opener=open_fake)
+    result = weather.fetch_forecast(28.68, 121.44, opener=open_fake)
     assert result == RECORD
     assert {key: type(value) for key, value in result.items()} == {key: type(value) for key, value in RECORD.items()}
 
@@ -117,7 +119,7 @@ def test_expired_cache_refreshes_once_and_replaces_atomically(tmp_path: Path) ->
     ctx = context(tmp_path, fetch)
     _, callback = ctx.scheduled_jobs()[0]
     callback()
-    assert "天气代码 3" in ctx.dynamic_blocks(TURN)[0] and calls == [(30.27, 120.15)]
+    assert "天气代码 3" in ctx.dynamic_blocks(TURN)[0] and calls == [(28.68, 121.44)]
     assert json.loads(path.read_bytes()) == RECORD and list(path.parent.iterdir()) == [path]
 
 def test_failed_refresh_never_shows_stale_weather(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -248,3 +250,116 @@ def test_example_and_reexport_only() -> None:
                        "snapshot_exclude": ["modsdata/ambient_context/weather.json"]}
     shim = (REPO / "mods/ambient_context/__init__.py").read_text(encoding="utf-8")
     assert len(shim.splitlines()) <= 30 and all(isinstance(n, (ast.Expr, ast.ImportFrom, ast.Assign)) for n in ast.parse(shim).body)
+
+
+def test_params_template(tmp_path: Path) -> None:
+    data_dir = tmp_path / "modsdata/ambient_context"
+    defaults = ambient_params.DEFAULTS
+    assert ambient_params.load_params(data_dir) == defaults
+    text = (data_dir / "params.yaml").read_text(encoding="utf-8")
+    values = asdict(defaults)
+    assert yaml.safe_load(text) == values
+    assert len(text.encode("utf-8")) < 2048
+    for comment, setting, (key, value) in zip(text.splitlines()[::2], text.splitlines()[1::2],
+                                                values.items(), strict=True):
+        assert comment.startswith("# ") and comment.endswith(f"（默认 {value}）")
+        assert setting.startswith(f"{key}: ")
+
+
+def test_params_unknown_key(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    (tmp_path / "params.yaml").write_text("weather_ttl_sec: 50\nunused_option: secret-value\n", encoding="utf-8")
+    assert ambient_params.load_params(tmp_path) == replace(ambient_params.DEFAULTS, weather_ttl_sec=50)
+    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and "unused_option" in warnings[0] and "secret-value" not in warnings[0]
+
+
+@pytest.mark.parametrize("coords", ["lat: 'bad-value'\nlon: true\n", "lat: -.inf\nlon: .nan\n", "lat: 91\nlon: -181\n"])
+def test_params_invalid_values(tmp_path: Path, caplog: pytest.LogCaptureFixture, coords: str) -> None:
+    (tmp_path / "params.yaml").write_text(coords + "weather_timeout_sec: 0\nmax_block_chars: 70\n", encoding="utf-8")
+    assert ambient_params.load_params(tmp_path) == replace(ambient_params.DEFAULTS, max_block_chars=70)
+    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 3 and "bad-value" not in caplog.text
+    for key in ("lat", "lon", "weather_timeout_sec"):
+        assert any(key in warning and "expected" in warning for warning in warnings)
+
+
+@pytest.mark.parametrize("raw", [b"\xff", b"[malformed-secret", b"[foo]", b"", b"bad: !!bool malformed-secret"])
+def test_params_invalid_document_is_preserved(tmp_path: Path, caplog: pytest.LogCaptureFixture, raw: bytes) -> None:
+    path = tmp_path / "params.yaml"
+    path.write_bytes(raw)
+    assert ambient_params.load_params(tmp_path) == ambient_params.DEFAULTS
+    assert path.read_bytes() == raw
+    assert len(caplog.records) == 1 and caplog.records[0].levelno == logging.WARNING
+    assert "malformed-secret" not in caplog.text and caplog.records[0].exc_info is None
+
+
+def test_params_import_does_not_create_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    with fresh_mod(monkeypatch), monkeypatch.context() as guard:
+        guard.setattr(Path, "open", lambda *_a, **_kw: pytest.fail("import accessed runtime files"))
+        importlib.import_module("mods.ambient_context")
+        assert not Path("modsdata").exists()
+
+
+def test_params_used_on_start_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data_dir = tmp_path / "modsdata/ambient_context"
+    data_dir.mkdir(parents=True)
+    path = data_dir / "params.yaml"
+    overrides = dict(lat=30, lon=130.5, weather_ttl_sec=20, weather_timeout_sec=2,
+                     late_night_start_hour=23, late_night_end_hour=2, max_block_chars=100)
+    path.write_text(yaml.safe_dump(overrides), encoding="utf-8")
+    calls = []
+
+    def fetch(lat: float, lon: float, *, timeout: int) -> weather.WeatherRecord:
+        calls.append((lat, lon, timeout))
+        return RECORD
+
+    monkeypatch.setattr(inject, "find_repo_root", lambda _: tmp_path)
+    monkeypatch.setattr(inject, "_input_config", lambda _: (tmp_path / "raw.jsonl", tmp_path / "cursor.db", TZ.key))
+    monkeypatch.setattr(inject, "fetch_forecast", fetch)
+    (tmp_path / "raw.jsonl").write_bytes(row(0))
+    inject.on_process_start()
+    runtime = inject._instance
+    assert runtime.params == replace(ambient_params.DEFAULTS, **overrides)
+    assert runtime.weather.ttl == inject.scheduled_jobs()[0][0] == 20
+    path.write_text("weather_timeout_sec: 99\n", encoding="utf-8")
+    block, = inject.dynamic_blocks(TURN)
+    assert "PC 深夜活跃" in block and len(block) <= 100
+    assert calls == [(30.0, 130.5, 2)]
+    assert inject.dynamic_blocks(TURN) == (block,) and len(calls) == 1
+
+
+def test_default_location_is_jiaojiang(tmp_path: Path) -> None:
+    location = weather.DEFAULT_LOCATION
+    assert location == weather.WeatherLocation(28.68, 121.44)
+    url = weather.default_url(location.lat, location.lon)
+    assert "latitude=28.68" in url and "longitude=121.44" in url
+    ctx = context(tmp_path)
+    assert (ctx.weather.lat, ctx.weather.lon) == (location.lat, location.lon)
+
+
+@pytest.mark.parametrize(("hour", "expected"), [(22, False), (23, True), (0, True), (2, False)])
+def test_custom_activity_window_wraps_midnight(tmp_path: Path, hour: int, expected: bool) -> None:
+    path = tmp_path / "raw.jsonl"
+    path.write_bytes(row(hour))
+    assert has_late_night_activity(path, datetime.fromtimestamp(NOW, TZ), 0, lambda: NOW, 23, 2) is expected
+
+
+def test_custom_cache_ttl_and_render_limit(tmp_path: Path) -> None:
+    now = NOW
+    seed(tmp_path, NOW - 4)
+    calls = []
+
+    def legacy_fetch(lat: float, lon: float) -> None:
+        calls.append((lat, lon))
+
+    ctx = inject.AmbientContext(data_dir=tmp_path / "cache", raw_log_path=tmp_path / "raw.jsonl",
+                                db_path=tmp_path / "cursor.db", clock=lambda: now, fetcher=legacy_fetch,
+                                params=replace(ambient_params.DEFAULTS, weather_ttl_sec=5, max_block_chars=1))
+    assert ctx.dynamic_blocks(TURN) == () and not calls
+    now += 1
+    assert ctx.dynamic_blocks(TURN) == () and len(calls) == 1
+    now += 4
+    assert ctx.weather.get() is None and len(calls) == 1
+    now += 1
+    assert ctx.weather.get() is None and len(calls) == 2

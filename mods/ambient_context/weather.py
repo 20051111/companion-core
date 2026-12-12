@@ -24,8 +24,8 @@ _last_warn_at: dict[str, float] = {}
 
 @dataclass(frozen=True)
 class WeatherLocation:
-    lat: float = 30.27
-    lon: float = 120.15
+    lat: float = 28.68
+    lon: float = 121.44
 
 
 DEFAULT_LOCATION = WeatherLocation()
@@ -41,13 +41,13 @@ class WeatherRecord(TypedDict):
     lon: float
 
 
-Fetcher = Callable[[float, float], WeatherRecord | None]
+Fetcher = Callable[..., WeatherRecord | None]
 Clock = Callable[[], float]
 
 
-def warn_unavailable(reason: str, now: float) -> None:
+def warn_unavailable(reason: str, now: float, *, ttl: int = TTL) -> None:
     previous = _last_warn_at.get(reason)
-    if previous is None or not 0 <= now - previous < TTL:
+    if previous is None or not 0 <= now - previous < ttl:
         _last_warn_at[reason] = now
         logger.warning("ambient-context: %s", reason)
 
@@ -192,9 +192,12 @@ def save_cache(path: Path, record: WeatherRecord) -> None:
 
 
 class WeatherCache:
-    def __init__(self, data_dir: Path, *, fetcher: Fetcher, clock: Clock, lat: float, lon: float) -> None:
+    def __init__(
+        self, data_dir: Path, *, fetcher: Fetcher, clock: Clock, lat: float, lon: float, ttl: int = TTL,
+    ) -> None:
         self.path = data_dir / "weather.json"
         self.fetcher, self.clock, self.lat, self.lon = fetcher, clock, lat, lon
+        self.ttl = ttl
         self._record = load_cache(self.path, clock)
         self._last_attempt: float | None = None
 
@@ -202,9 +205,9 @@ class WeatherCache:
         now = self.clock()
         record = self._record
         if (record is not None and (record["lat"], record["lon"]) == (self.lat, self.lon)
-                and 0 <= now - record["fetched_at"] < TTL):
+                and 0 <= now - record["fetched_at"] < self.ttl):
             return record
-        if self._last_attempt is not None and 0 <= now - self._last_attempt < TTL:
+        if self._last_attempt is not None and 0 <= now - self._last_attempt < self.ttl:
             return None
         self._last_attempt = now
         try:
@@ -218,7 +221,7 @@ class WeatherCache:
             logger.exception("ambient-context: weather fetcher failed")
             record = None
         if record is None:
-            warn_unavailable("weather unavailable", now)
+            warn_unavailable("weather unavailable", now, ttl=self.ttl)
             return None
         self._record = record
         try:

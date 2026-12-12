@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -12,21 +12,10 @@ from zoneinfo import ZoneInfo
 from app.mod_host import GateSignal, TurnInfo
 
 from . import sources, store
+from .params import DEFAULTS, Params, load_params
 from .store import State
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True, slots=True)
-class Params:
-    silence_threshold_sec: int = 5400
-    sleep_start_hour: int = 0
-    sleep_end_hour: int = 8
-    late_night_start_hour: int = 1
-    late_night_end_hour: int = 6
-
-
-DEFAULTS = Params()
 
 
 def _in_window(hour: int, start: int, end: int) -> bool:
@@ -36,8 +25,8 @@ def _in_window(hour: int, start: int, end: int) -> bool:
 
 
 def _wake_at(now: int, local_now: datetime, end_hour: int) -> int:
-    end = local_now.replace(hour=end_hour, minute=0, second=0, microsecond=0, fold=0)
-    if end.timestamp() <= now:
+    end = local_now.replace(hour=end_hour % 24, minute=0, second=0, microsecond=0, fold=0)
+    if end_hour == 24 or end.timestamp() <= now:
         end += timedelta(days=1)
     return int(end.timestamp())
 
@@ -63,12 +52,17 @@ class HumanState:
     raw_log_path: Path
     db_path: Path
     timezone: ZoneInfo
-    params: Params = DEFAULTS
+    params: Params | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.params is None:
+            object.__setattr__(self, "params", DEFAULTS)
 
     def _judge_turn(self, now: int, before_msg_id: int | None = None) -> State | None:
         cursor = sources.read_cursor(self.db_path)
         activity = sources.read_user_activity(self.raw_log_path, cursor)
         timestamps = (ts for msg_id, ts in activity if before_msg_id is None or msg_id < before_msg_id)
+        assert self.params is not None  # resolved in __post_init__
         return judge(timestamps, now, self.timezone, self.params)
 
     def gate_signal(self, turn: TurnInfo) -> GateSignal | None:
@@ -106,7 +100,9 @@ def on_process_start() -> None:
             return
         inputs = sources.load_inputs(root)
         if inputs is not None:
-            _runtime = HumanState(root / "modsdata/human_state", inputs.raw_log_path, inputs.db_path, inputs.timezone)
+            data_dir = root / "modsdata/human_state"
+            params = load_params(data_dir, DEFAULTS)
+            _runtime = HumanState(data_dir, inputs.raw_log_path, inputs.db_path, inputs.timezone, params=params)
     except Exception:
         logger.exception("Human-state startup failed; running without data")
 

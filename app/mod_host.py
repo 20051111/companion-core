@@ -15,6 +15,7 @@ import re
 import stat
 import sys
 import tempfile
+import time
 import traceback
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -26,8 +27,11 @@ from typing import Protocol, TypeVar
 import yaml
 
 from app.config import Config
+from app.llm import AgyCliClient, ChatClient
 
 logger = logging.getLogger(__name__)
+
+_last_bg_warning: dict[str, float] = {}
 
 _MAX_BYTES = 20 * 1024 * 1024
 _TEXT_SUFFIXES = {".md", ".txt", ".json", ".jsonl", ".yaml", ".yml"}
@@ -271,6 +275,31 @@ class ModHost:
     def mod_data_dir(self, name: str) -> Path:
         return self._root / self._config.mod_host.data_dir / name
 
+    def background_client(self, name: str, *, json_schema: dict, result_key: str, tail: str = "") -> ChatClient | None:
+        """Build a fresh agy client for a mod background task, if configured."""
+        try:
+            if not self._config.mod_host.enabled:
+                return None
+            backend, models = self._config.purify_backend, self._config.models
+            command, workdir, model, effort = backend.command, backend.workdir, models.fast_worker_a, models.fast_worker_a_effort
+            if backend.kind != "agy_cli":
+                reason = "backend"
+            elif not all(isinstance(value, str) and value.strip() for value in (command, workdir, model, effort)):
+                reason = "config"
+            elif not isinstance(json_schema, dict) or not isinstance(result_key, str) or not result_key.strip():
+                reason = "schema"
+            else:
+                return AgyCliClient(command=command, workdir=workdir, model=model, effort=effort,
+                                    timeout_seconds=backend.timeout_seconds, print_timeout=backend.print_timeout,
+                                    json_schema=json_schema, tail=tail, result_key=result_key)
+        except Exception:
+            reason = "construct"
+        now = time.time()
+        if now - _last_bg_warning.get(reason, -math.inf) >= 600:
+            _last_bg_warning[reason] = now
+            logger.warning("mod_host: background client unavailable for %s (%s)", _label(name), reason)
+        return None
+
     def _load(self) -> dict[str, ModDeclaration]:
         if not self._config.mod_host.enabled:
             return {}
@@ -299,6 +328,19 @@ class ModHost:
                     if missing:
                         raise ValueError(f"missing capabilities: {', '.join(missing)}")
                     self._modules[name] = _import_mod(self._root, declaration)
+                    module = self._modules[name]
+                    bind = getattr(module, "bind_background_client", None)
+                    if callable(bind) and isinstance(schema := getattr(module, "BACKGROUND_JSON_SCHEMA", None), dict):
+                        result_key = getattr(module, "BACKGROUND_RESULT_KEY", "ideas")
+                        if not isinstance(result_key, str) or not result_key.strip():
+                            result_key = "ideas"
+                        tail = getattr(module, "BACKGROUND_TAIL", "")
+                        if not isinstance(tail, str):
+                            tail = ""
+                        client = self.background_client(
+                            name, json_schema=schema, result_key=result_key, tail=tail,
+                        )
+                        call(f"mods.{name}.bind_background_client", bind, client)
                     result[name] = declaration
             except Exception as exc:
                 reason = type(exc).__name__
