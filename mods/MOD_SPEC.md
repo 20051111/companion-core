@@ -17,7 +17,7 @@
 | :--- | :--- | :--- |
 | **感知型** | 只读数据，产出客观状态 | 零 Token；状态必须是客观键值 |
 | **状态型** | 维护跨轮次连续状态 | 状态必须可重建或可快照；不得凭空生成 |
-| **主动型** | 会主动发起消息 | **必须绑定真实锚点**（No-Anchor, No-Speak）；走接口层主动出站通道 |
+| **主动型** | 会主动发起消息 | **必须绑定真实锚点**（No-Anchor, No-Speak）；走接口层主动出站通道；**若由模型产出候选，须让模型在生成时自评 0–10 分并给理由，mod 只按分数线做纯规则放行**（分数不够的搁置、下次换方向），mod 自身不得调模型打分 |
 | **生成型** | 产出文本/媒体内容 | 不得进静态头部；出站内容经统一清洗出口；**媒体产出必须经第 10 挂钩「媒体服务口」**（mod 不碰 SDK、不写 `memory/`）；**emoji 输出属生成型**（v0.3 起内核只输出文字） |
 | **记忆型** | 写入长期数据 | 写权限须 L1 授权；数据必须声明快照级别 |
 
@@ -106,6 +106,28 @@
 - `name` 必须是**合法标识符路径**（`[A-Za-z0-9_.]`，各段 `isidentifier()`）；重复注册 → 1 条 WARNING + `False`。
 - **宿主唯一调用形态 = `factory(config=cfg)`**（L1 裁决 ④，2026-12-12）——工厂自行从 `config` 取模型名 / 端点 / key，**不得改 `ChatClient.chat()` 签名（D14）**。
 - 宿主行为：`mod_host.backend` 非空且已注册 → 用工厂构造主对话 client；**未注册 → 1 条 WARNING + 回退默认构造**；**工厂抛异常 → 1 条 ERROR + 回退默认构造**（主链路绝不炸）。
+
+**后台模型口（2026-12-12 M4-R 增设，`7cc0817`）——mod 借用后台模型的唯一合规途径**：
+
+| 项 | 口径 |
+| :--- | :--- |
+| **动机** | 宿主对 mod 的全部调用都是**无参**的（`getattr(module, 函数名)` 后直接调），**从不把自身传入 mod** → 上表 `host.*` API 在 mod 侧**实际不可达**。要让 mod 用模型，必须由宿主主动注入。 |
+| **mod 侧声明** | 模块级常量（均可选）：`BACKGROUND_JSON_SCHEMA: dict`（object 根，`additionalProperties: false`）/ `BACKGROUND_RESULT_KEY: str` / `BACKGROUND_TAIL: str`；以及可选函数 `bind_background_client(client) -> None`。**缺 `BACKGROUND_JSON_SCHEMA` 或缺 `bind_background_client` → 宿主不注入**。 |
+| **宿主行为** | `ModHost._load()` 成功 import 后，若两者齐备 → 调 `ModHost.background_client(name, json_schema=..., result_key=..., tail=...)` **现造**一个 `AgyCliClient`（复用 `purify_backend.*` + `models.fast_worker_a(_effort)`，与近况摘要同构），经 `call()` 隔离注入。**`mod_host.enabled=false` / `purify_backend.kind != "agy_cli"` / 配置任一为空 / schema 非法 → 注入 `None`** + 1 条限频 WARNING（每类原因 10 分钟最多 1 条）。 |
+| **mod 义务** | ① `bind_background_client` **必须容忍 `None`**（= 无模型可用 → 该 mod 的模型相关功能停摆，**不得抛异常、不得假装有**）；② 只调用注入对象的 `.chat(system_instruction=..., history=[], user_text=...)`；③ **仍不得** import `google.genai` / `openai` / `app.llm`；④ 返回文本自行 `json.loads` 并校验，**注意 `AgyCliClient.chat()` 已按 `result_key` 解包**——拿到的是该键对应的值（通常是数组）而非整个对象；⑤ 调用失败 / 超时 / 返回不合法 → 本轮放弃 + WARNING，**绝不抛到调度线程**。 |
+| **不复用 `core.purify_client`** | `AgyCliClient` 的 schema 与 `result_key` 在构造时固定，提纯 client 是提纯口径；每个需要模型的 mod 各自现造，互不影响。 |
+| **token** | 走 `fast_worker_a` 通道（与提纯 / 近况摘要同一额度），thinking 已关。 |
+
+**参数外置约定（2026-12-12 M4-R 定案）——`modsdata/<name>/params.yaml`**：
+
+| 项 | 口径 |
+| :--- | :--- |
+| **为什么不走声明文件** | `config/mods/<name>.yaml` 的字段集由宿主 `_declaration()` 严格校验（未知字段 → 整个 mod 拒绝加载）。为避免每个新参数都要改内核解析器，**运行态参数一律外置**到 `modsdata/<name>/params.yaml`。声明文件只放身份 / 开关 / 快照 / 能力声明。 |
+| **读取时机** | mod 在 `on_process_start()` 时读取；**模块级（import 时）零文件 IO**。不热重载，改完重启生效。 |
+| **模板生成** | 文件不存在 → mod 用默认值**原子写出一份带中文注释的模板**（每键上方一行 `# 说明（默认 X）`），并使用默认值。 |
+| **容错** | 只接受已知键；未知键 → 忽略 + 1 条 WARNING；类型 / 范围不符 → 该键回退默认 + 1 条 WARNING；文件损坏 → 全部回退默认；**任何情况不抛异常**。 |
+| **快照** | `.yaml` 在扩展名白名单内、体积极小、**禁密钥** → L0 必收，不写 `snapshot_exclude`。 |
+| **当前落地** | `heartbeat_mind`（11 键：`send_threshold`=7 / `min_ideas`=5 / `min_outbound_gap_sec`=21600 …）· `human_state`（5 键：睡眠 0–8 / 熬夜 0–6 / 静默 5400s）· `ambient_context`（7 键：`lat`=28.68 / `lon`=121.44 椒江 / 天气 TTL 900s …）· `mood_state`（16 键）。 |
 
 ### 3.5 宿主侧限制与开关（mod 必须知道的硬约束）
 
