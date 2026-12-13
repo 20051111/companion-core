@@ -107,6 +107,31 @@ class Peer:
         return self._host.peer_state(mod_name)
 
 
+class ReadOnlyViewHandle:
+    """Read-only data port bound to one host; it forwards nothing else and offers no write path."""
+
+    __slots__ = ("_host",)
+
+    def __init__(self, host: ModHost) -> None:
+        self._host = host
+
+    def active_window(self) -> tuple:
+        return call("mod_host.view", self._isolated, self._host.active_window, default=())
+
+    def last_recalled(self) -> tuple:
+        return call("mod_host.view", self._isolated, self._host.last_recalled, default=())
+
+    def system_state(self, key: str) -> object:
+        if not isinstance(key, str):
+            return None
+        return call("mod_host.view", self._host.system_state, key)
+
+    @staticmethod
+    def _isolated(source: Callable[[], tuple]) -> tuple:
+        """Immutable copy; a value that cannot be copied falls back to an empty tuple via call()."""
+        return tuple(deepcopy(source()))
+
+
 def _label(value: str) -> str:
     return "***" if _SECRET.search(value) or any(ord(c) < 32 for c in value) else value
 
@@ -368,6 +393,10 @@ class ModHost:
                             name, json_schema=schema, result_key=result_key, tail=tail,
                         )
                         call(f"mods.{name}.bind_background_client", bind, client)
+                    bind_view = getattr(module, "bind_view", None)
+                    if callable(bind_view):
+                        handle = None if self._view is None else ReadOnlyViewHandle(self)
+                        call(f"mods.{name}.bind_view", bind_view, handle)
                     bind_peer = getattr(module, "bind_peer", None)
                     if callable(bind_peer):
                         call(f"mods.{name}.bind_peer", bind_peer, Peer(self, name))
