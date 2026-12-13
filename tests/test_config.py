@@ -69,7 +69,7 @@ def test_template_has_exactly_90_leaves(example_yaml_path):
         "logging", "timezone", "qq", "output", "fallback", "async_worker", "mod_host", "media",
     }
     leaves = dict(_leaves(template))
-    assert len(leaves) == 96
+    assert len(leaves) == 100
     assert {path for path, value in leaves.items() if isinstance(value, list)} == {
         "retrieval.anchor_phrases.recall", "retrieval.anchor_phrases.decision", "pager.categories",
         "purify_backend.backoff_seconds", "qq.admin_user_ids", "qq.allow_group_ids",
@@ -81,7 +81,7 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
     template_leaves = dict(_leaves(_load_template_yaml(example_yaml_path)))
     declared = list(iter_leaf_fields())
     dataclass_leaves = dict(declared)
-    assert len(declared) == 96
+    assert len(declared) == 100
     assert template_leaves.keys() == dataclass_leaves.keys()
     assert list(dataclass_leaves) == list(template_leaves)
     for path, value in template_leaves.items():
@@ -190,6 +190,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "output.drop_lone_pipes": False,
         "output.drop_cjk_inner_spaces": False,
         "output.drop_trailing_reminder": False,
+        "output.strip_rich_media": False,
         **_B42_DEFAULTS,
         "mod_host.enabled": False,
         "mod_host.config_dir": str((repo_root / "config" / "mods").resolve()),
@@ -202,8 +203,11 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "media.max_image_bytes": 10485760,
         "media.max_audio_seconds": 60,
         "media.history_turns": 0,
+        "media.max_items": 4,
+        "media.max_audio_bytes": 10485760,
+        "media.max_image_pixels": 40000000,
     }
-    assert len(expected) == 96
+    assert len(expected) == 100
     assert list(expected) == [path for path, _ in iter_leaf_fields()]
     for path, value in expected.items():
         assert _get(cfg, path) == value, path
@@ -806,6 +810,9 @@ def test_c0_defaults_when_media_and_main_chat_input_are_omitted(_mutate):
     assert cfg.media.max_image_bytes == 10485760
     assert cfg.media.max_audio_seconds == 60
     assert cfg.media.history_turns == 0
+    assert cfg.media.max_items == 4
+    assert cfg.media.max_audio_bytes == 10485760
+    assert cfg.media.max_image_pixels == 40000000
     assert _mutate("media", {"enabled": True}).media == MediaCfg(enabled=True)
 
 
@@ -849,12 +856,101 @@ def test_c0_media_accepts_inclusive_integer_bounds(_mutate):
     assert (cfg.media.max_audio_seconds, cfg.media.history_turns) == (600, 10)
 
 
+_C1_MEDIA_INT_DEFAULTS = {
+    "media.max_items": 4,
+    "media.max_audio_bytes": 10485760,
+    "media.max_image_pixels": 40000000,
+}
+
+
+@pytest.mark.parametrize("missing", [
+    "media.max_items", "media.max_audio_bytes", "media.max_image_pixels", "media",
+])
+def test_c1_new_media_leaves_default_when_omitted(_mutate, missing):
+    from app.config import MediaCfg
+
+    cfg = _mutate(missing, _DELETE)
+    assert cfg.media == MediaCfg()
+    assert {path: _get(cfg, path) for path in _C1_MEDIA_INT_DEFAULTS} == _C1_MEDIA_INT_DEFAULTS
+    assert (cfg.media.enabled, cfg.media.input, cfg.media.max_image_bytes, cfg.media.max_audio_seconds) == (
+        False, ("image", "audio"), 10485760, 60,
+    )
+
+
+def test_c1_legacy_media_section_keeps_existing_semantics(_mutate):
+    legacy = {"enabled": True, "input": ["image"], "max_image_bytes": 2048, "max_audio_seconds": 30, "history_turns": 2}
+    cfg = _mutate("media", legacy)
+    assert (cfg.media.enabled, cfg.media.input, cfg.media.max_image_bytes, cfg.media.max_audio_seconds) == (
+        True, ("image",), 2048, 30,
+    )
+    assert cfg.media.history_turns == 2
+    assert {path: _get(cfg, path) for path in _C1_MEDIA_INT_DEFAULTS} == _C1_MEDIA_INT_DEFAULTS
+
+
+def test_c1_new_media_leaves_accept_explicit_values(_mutate):
+    cfg = _mutate("media.max_items", 1, ("media.max_audio_bytes", 1024), ("media.max_image_pixels", 1))
+    assert (cfg.media.max_items, cfg.media.max_audio_bytes, cfg.media.max_image_pixels) == (1, 1024, 1)
+    assert all(type(value) is int for value in (cfg.media.max_items, cfg.media.max_audio_bytes, cfg.media.max_image_pixels))
+
+
+@pytest.mark.parametrize("path", list(_C1_MEDIA_INT_DEFAULTS))
+@pytest.mark.parametrize(("value", "message"), [
+    (True, "expected an integer"),
+    (False, "expected an integer"),
+    ("4", "expected an integer"),
+    (4.0, "expected an integer"),
+    (None, "expected an integer"),
+    ([4], "expected an integer"),
+    (0, "must be at least 1"),
+    (-1, "must be at least 1"),
+])
+def test_c1_new_media_leaves_reject_invalid_values(_mutate, path, value, message):
+    with pytest.raises(ConfigError, match=rf"^{re.escape(f'{path}: {message}')}$"):
+        _mutate(path, value)
+
+
+def test_c1_new_media_leaves_have_no_upper_bound(_mutate):
+    cfg = _mutate("media.max_items", 10**6, ("media.max_audio_bytes", 10**9), ("media.max_image_pixels", 10**12))
+    assert (cfg.media.max_items, cfg.media.max_audio_bytes, cfg.media.max_image_pixels) == (10**6, 10**9, 10**12)
+
+
+def test_c1_media_unknown_field_rejected(_mutate):
+    with pytest.raises(ConfigError, match=r"^media\.extra: unknown field$"):
+        _mutate("media.extra", 1)
+
+
+def test_c1_existing_media_bounds_unchanged_by_new_leaves(_mutate):
+    with pytest.raises(ConfigError, match=r"^media\.max_image_bytes: must be at least 1024$"):
+        _mutate("media.max_image_bytes", 1023, ("media.max_items", 8))
+    with pytest.raises(ConfigError, match=r"^media\.max_audio_seconds: must be at most 600$"):
+        _mutate("media.max_audio_seconds", 601, ("media.max_image_pixels", 1))
+
+
+def test_c1_strip_rich_media_defaults_off(_mutate):
+    from app.config import OutputCfg
+
+    cfg = _mutate("output.strip_rich_media", _DELETE)
+    assert cfg.output == OutputCfg()
+    assert cfg.output.strip_rich_media is False
+    assert _mutate("output.strip_rich_media", True).output.strip_rich_media is True
+    assert _mutate("output", {"strip_rich_media": True}).output.strip_rich_media is True
+    assert _mutate("output", _DELETE).output == OutputCfg()
+
+
+@pytest.mark.parametrize("bad_value", ["false", 0, 1, None, []])
+def test_c1_strip_rich_media_requires_bool(_mutate, bad_value):
+    with pytest.raises(ConfigError, match=r"^output\.strip_rich_media: expected a boolean$"):
+        _mutate("output.strip_rich_media", bad_value)
+
+
 def test_c0_template_and_schema_media_leaf_order(example_yaml_path):
     template_paths = [path for path, _ in _leaves(_load_template_yaml(example_yaml_path))]
     declared_paths = [path for path, _ in iter_leaf_fields()]
-    assert len(template_paths) == len(declared_paths) == 96
+    assert len(template_paths) == len(declared_paths) == 100
     assert template_paths == declared_paths
     assert declared_paths.index("models.main_chat_input") == declared_paths.index("models.embedding") + 1
-    assert declared_paths[-5:] == [
+    assert declared_paths.index("output.strip_rich_media") == declared_paths.index("output.drop_trailing_reminder") + 1
+    assert declared_paths[-8:] == [
         "media.enabled", "media.input", "media.max_image_bytes", "media.max_audio_seconds", "media.history_turns",
+        "media.max_items", "media.max_audio_bytes", "media.max_image_pixels",
     ]

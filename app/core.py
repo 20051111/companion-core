@@ -105,10 +105,24 @@ class CompanionCore:
         self._rich_request: tuple[dict, ...] = ()
 
     def capabilities(self) -> frozenset[str]:
+        """Main-model + fallback intersection consumed by ModHost (``requires`` / ``optional``)."""
         sources = [getattr(self.client, "capabilities", frozenset())]
         if self.fallback_client is not None:
             sources.append(getattr(self.fallback_client, "capabilities", frozenset()))
         return negotiate(declared_capabilities(self.config), *sources)
+
+    def main_input_capabilities(self) -> frozenset[str]:
+        """Input capabilities of the main model for the media gate ("config → capability → file").
+
+        Only the configuration declaration and ``self.client.capabilities`` take part: the
+        fallback never gates input (it receives stripped plain text instead), and nothing is
+        inferred from protocol, model name, or the presence of ``chat_rich``. A disabled media
+        config short-circuits before the client attribute is touched.
+        """
+        declared = declared_capabilities(self.config)
+        if not declared:
+            return frozenset()
+        return negotiate(declared, getattr(self.client, "capabilities", frozenset()))
 
     def _fallback_threshold_reached(self, started: float | None = None) -> bool:
         cfg = self.config.fallback
