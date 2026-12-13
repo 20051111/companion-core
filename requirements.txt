@@ -26,5 +26,8 @@ tiktoken>=0.7.0
 # QQ 网关（S5.25）：LLBot OneBot v11 正向 WebSocket 客户端（已是 google-genai 的传递依赖，显式声明）
 websockets>=13,<18
 
+# C1 本地音频时长元数据（PyAV，惰性加载）
+av>=14.0.0
+
 # 测试
 pytest>=8.0.0

@@ -138,6 +138,7 @@ class OutputCfg:
     drop_lone_pipes: bool = False
     drop_cjk_inner_spaces: bool = False
     drop_trailing_reminder: bool = False
+    strip_rich_media: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +176,9 @@ class MediaCfg:
     max_image_bytes: int = 10485760
     max_audio_seconds: int = 60
     history_turns: int = 0
+    max_items: int = 4
+    max_audio_bytes: int = 10485760
+    max_image_pixels: int = 40000000
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,7 +318,7 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
             minimum = 1
         if path == "media.max_image_bytes":
             minimum = 1024
-        elif path == "media.max_audio_seconds":
+        elif path in {"media.max_audio_seconds", "media.max_items", "media.max_audio_bytes", "media.max_image_pixels"}:
             minimum = 1
         if value < minimum:
             raise ConfigError(f"{path}: must be at least {minimum}")

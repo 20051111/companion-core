@@ -1821,6 +1821,92 @@ def test_core_negotiates_capabilities_each_time(make_core):
     assert core.capabilities() == frozenset()
 
 
+def test_c1_main_input_capabilities_are_lazy_and_main_only_with_real_core(make_core):
+    from app.capabilities import MEDIA_IN_AUDIO, MEDIA_IN_IMAGE
+
+    image_caps = frozenset({MEDIA_IN_IMAGE})
+    both = frozenset({MEDIA_IN_IMAGE, MEDIA_IN_AUDIO})
+    core = make_core()
+    disabled = core.config
+
+    # Closed config: short-circuits before touching the client attribute.
+    class NoTouch:
+        @property
+        def capabilities(self):
+            raise AssertionError("A closed config must not touch client capabilities")
+
+        def chat(self, **_):
+            return "main"
+
+    core.client = NoTouch()
+    assert core.main_input_capabilities() == frozenset()
+    enabled = replace(
+        disabled,
+        media=replace(disabled.media, enabled=True, input=("image", "audio")),
+        models=replace(disabled.models, main_chat_input=("image", "audio")),
+    )
+    core.config = enabled
+    assert core.fallback_client is None
+    with pytest.raises(AssertionError):
+        core.main_input_capabilities()  # Enabled config does consult the main client.
+
+    core.client = FakeClient(("main",), capabilities=both)
+    assert core.main_input_capabilities() == both
+    # A fallback that lacks the capability must not close the main-model input gate...
+    core.fallback_client = FakeClient(("fallback",))
+    assert core.main_input_capabilities() == both
+    # ...while the ModHost-facing intersection still drops it.
+    assert core.capabilities() == frozenset()
+    # Reverse: a capable fallback never grants input the main model lacks.
+    core.client = FakeClient(("main",))
+    core.fallback_client = FakeClient(("fallback",), capabilities=both)
+    assert core.main_input_capabilities() == frozenset()
+    assert core.capabilities() == frozenset()
+    # Recomputed every call; no caching of a stale answer.
+    core.client = FakeClient(("main",), capabilities=image_caps)
+    assert core.main_input_capabilities() == image_caps
+    core.client._capabilities = frozenset()
+    assert core.main_input_capabilities() == frozenset()
+    assert core.client.calls == core.fallback_client.calls == 0
+
+
+def test_c1_main_input_capabilities_do_not_change_fallback_plain_text_stripping(make_core):
+    fallback = FakeClient(("fallback", "fallback"))
+    core = make_core(fallback_client=fallback)
+    _enable_fallback(core)
+    # v0.2 baseline: an empty raw_log yields no history rows; preset one turn so the plain
+    # text path's history is observable (same fixture style as the rich-request tests).
+    core.raw_log.append("user", "earlier question")
+    core.raw_log.append("assistant", "earlier reply")
+    core.config = replace(
+        core.config,
+        media=replace(core.config.media, enabled=True, input=("image",)),
+        models=replace(core.config.models, main_chat_input=("image",)),
+    )
+    core.client = FakeClient(("main",), capabilities=frozenset({"media.in.image"}))
+    # Main model may take images, fallback may not: input gate open, ModHost intersection closed.
+    assert core.main_input_capabilities() == frozenset({"media.in.image"})
+    assert core.capabilities() == frozenset()
+
+    core.fallback_active = 1
+    ctx = _prepare_rich_turn(core)
+    assert core.generate(ctx) == "fallback"
+    assert core.client.calls == 0 and not core.client.rich_calls and not fallback.rich_calls
+    _assert_stripped_request(fallback.call_log[0], ctx)
+    # The synchronous text path is untouched: handle_turn ignores the pending rich request and
+    # sends the plain prompt as-is (no notice, no media) while fallback is active.
+    assert core.handle_turn("plain text") == ["fallback"]
+    system_instruction, history, user_text = fallback.call_log[1]
+    assert user_text.endswith("plain text") and "[图片未能查看]" not in user_text
+    assert "data:" not in user_text and "base64," not in user_text
+    assert system_instruction == "<soul>\n静态角色\n</soul>\n<user_profile>\n静态档案\n</user_profile>"
+    assert [row["role"] for row in history] == ["user", "assistant"]
+    assert history[0]["text"].endswith("earlier question")  # user row keeps its v0.2 time anchor
+    assert _strip_history_item(history[0]) == {"role": "user", "text": "earlier question"}
+    assert history[1] == {"role": "assistant", "text": "earlier reply"}
+    assert core.client.calls == 0 and not fallback.rich_calls and not core.client.rich_calls
+
+
 def _prepare_rich_turn(core):
     ctx = core.prepare("inspect this image")
     assert ctx is not None

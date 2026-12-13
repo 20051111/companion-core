@@ -140,6 +140,7 @@ output:
   drop_lone_pipes: false
   drop_cjk_inner_spaces: false
   drop_trailing_reminder: false
+  strip_rich_media: false    # true = 剥离 Markdown 图片与 HTML img/audio/video 标签（保留 alt）；默认关闭时回复逐字节不变
 
 # ---------- 主链路兜底（默认关闭） ----------
 fallback:
@@ -173,3 +174,6 @@ media:
   max_image_bytes: 10485760      # 单张图片的字节上限（至少 1024）
   max_audio_seconds: 60          # 单段音频的秒数上限（1–600）
   history_turns: 0               # 保留媒体的历史轮数（0–10；0 = 不保留）
+  max_items: 4                   # 单回合允许的媒体条数上限（正整数；超出即拒绝）
+  max_audio_bytes: 10485760      # 单段音频的字节上限（正整数；C1 仅作闸门，不做转码）
+  max_image_pixels: 40000000     # 单张图片的像素总数上限（宽×高，正整数；防解压炸弹）
