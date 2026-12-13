@@ -1260,3 +1260,207 @@ def test_b11_reentrant_same_event_is_dropped_with_one_warning(make_host, tmp_pat
     warnings = _records(caplog, logging.WARNING)
     assert len(warnings) == len(caplog.records) == 1
     assert "already being delivered" in warnings[0].getMessage()
+
+
+# --- 宿主只读数据口（bind_view） ---
+
+
+_BIND_VIEW = "received = []\ndef bind_view(view): received.append(view)\n"
+
+
+class RecordingView:
+    """Mutable view fixture: window/recalled hold mutable elements so copies can be verified."""
+
+    def __init__(self):
+        self.calls = []
+        self.window = ({"id": 1, "tags": ["a"]}, "plain")
+        self.recalled = ([1, 2],)
+        self.state = {"k": {"answer": 42}}
+
+    def active_window(self):
+        self.calls.append("active_window")
+        return self.window
+
+    def last_recalled(self):
+        self.calls.append("last_recalled")
+        return self.recalled
+
+    def system_state(self, key):
+        self.calls.append(("system_state", key))
+        return self.state.get(key)
+
+
+def test_view_handle_forwards_all_three_reads(make_host, tmp_path, caplog):
+    view = RecordingView()
+    _source(tmp_path, text=_BIND_VIEW)
+    host = make_host(view=view, declarations={"x": _ENABLED})
+    (handle,) = sys.modules["mods.x"].received
+    assert isinstance(handle, mod_host.ReadOnlyViewHandle)
+    assert handle.active_window() == host.active_window() == view.window
+    assert handle.last_recalled() == host.last_recalled() == view.recalled
+    assert handle.system_state("k") == host.system_state("k") == {"answer": 42}
+    assert view.calls[:2] == ["active_window", "active_window"]
+    assert view.calls.count("last_recalled") == 2
+    assert view.calls.count(("system_state", "k")) == 2
+    assert not caplog.records
+
+
+def test_view_handle_exposes_only_three_read_methods(make_host, tmp_path, caplog):
+    _source(tmp_path, text=_BIND_VIEW)
+    make_host(view=RecordingView(), declarations={"x": _ENABLED})
+    (handle,) = sys.modules["mods.x"].received
+    assert type(handle) is mod_host.ReadOnlyViewHandle
+    assert not isinstance(handle, (mod_host.ModHost, mod_host.Peer))
+    assert handle.__slots__ == ("_host",)
+    assert sorted(name for name in dir(handle) if not name.startswith("_")) == [
+        "active_window", "last_recalled", "system_state",
+    ]
+    for forbidden in ("mods", "call_hook", "write_mod_file", "read_mod_file", "mod_data_dir",
+                      "mod_config_path", "publish", "peer_state", "background_client",
+                      "set_capabilities", "capabilities", "has", "call", "view", "backend_registry"):
+        assert not hasattr(handle, forbidden)
+    with pytest.raises(AttributeError):
+        handle.write_mod_file("x", "notes.md", b"x")
+    assert not caplog.records
+
+
+def test_view_handle_returns_immutable_copies(make_host, tmp_path, caplog):
+    view = RecordingView()
+    _source(tmp_path, text=_BIND_VIEW)
+    host = make_host(view=view, declarations={"x": _ENABLED})
+    (handle,) = sys.modules["mods.x"].received
+
+    window = handle.active_window()
+    assert isinstance(window, tuple) and window is not view.window
+    with pytest.raises(TypeError):
+        window[0] = "replaced"
+    window[0]["id"] = 99
+    window[0]["tags"].append("mutated")
+    assert host.active_window() == ({"id": 1, "tags": ["a"]}, "plain")
+    assert view.window == ({"id": 1, "tags": ["a"]}, "plain")
+
+    recalled = handle.last_recalled()
+    assert isinstance(recalled, tuple) and recalled is not view.recalled
+    with pytest.raises(TypeError):
+        recalled[0] = "replaced"
+    recalled[0].append(3)
+    assert host.last_recalled() == ([1, 2],) and view.recalled == ([1, 2],)
+    assert not caplog.records
+
+
+def test_view_handle_isolates_view_failures(make_host, tmp_path, caplog):
+    class BoomView:
+        def active_window(self):
+            raise ValueError("fixture error")
+
+        def last_recalled(self):
+            raise ValueError("fixture error")
+
+        def system_state(self, key):
+            raise ValueError("fixture error")
+
+    _source(tmp_path, text=_BIND_VIEW)
+    make_host(view=BoomView(), declarations={"x": _ENABLED})
+    (handle,) = sys.modules["mods.x"].received
+    for read, expected in (
+        (handle.active_window, ()),
+        (handle.last_recalled, ()),
+        (lambda: handle.system_state("k"), None),
+    ):
+        caplog.clear()
+        assert read() == expected
+        records = _records(caplog, logging.ERROR)
+        assert len(records) == len(caplog.records) == 1
+        assert records[0].exc_info is not None
+
+
+@pytest.mark.parametrize("key", [None, 42, ("k",), b"k", ["k"], 1.5])
+def test_view_handle_rejects_non_string_state_keys(make_host, tmp_path, caplog, monkeypatch, key):
+    view = RecordingView()
+    monkeypatch.setattr(view, "system_state", lambda value: pytest.fail("non-str key reached the view"))
+    _source(tmp_path, text=_BIND_VIEW)
+    make_host(view=view, declarations={"x": _ENABLED})
+    (handle,) = sys.modules["mods.x"].received
+    assert handle.system_state(key) is None
+    assert view.calls == []
+    assert not caplog.records
+
+
+def test_view_handle_not_injected_when_host_disabled(make_host, tmp_path, caplog, monkeypatch):
+    view = RecordingView()
+    for method in ("active_window", "last_recalled", "system_state"):
+        monkeypatch.setattr(view, method, lambda *args: pytest.fail("disabled host must not call the view"))
+    _source(tmp_path, text=_BIND_VIEW)
+    host = make_host(enabled=False, view=view, declarations={"x": _ENABLED})
+    assert host.mods() == {} and "mods.x" not in sys.modules
+    assert host.view is view
+    assert host.active_window() == host.last_recalled() == ()
+    assert host.system_state("k") is None
+    assert not caplog.records
+
+
+def test_view_handle_none_is_tolerated(make_host, tmp_path, caplog):
+    _source(tmp_path, text=_BIND_VIEW)
+    host = make_host(view=None, declarations={"x": _ENABLED})
+    module = sys.modules["mods.x"]
+    assert "x" in host.mods() and module.received == [None]
+    assert module.bind_view(None) is None
+    assert host.active_window() == host.last_recalled() == ()
+    assert host.system_state("k") is None
+    assert not caplog.records
+
+
+def test_view_bind_failure_is_isolated_and_missing_declaration_is_ignored(make_host, tmp_path, caplog):
+    _source(tmp_path, "a/__init__.py", "def bind_view(view): raise ValueError('fixture error')\n")
+    _source(tmp_path, "b/__init__.py", "VALUE = 'loaded'\n")
+    _source(tmp_path, "c/__init__.py", _BIND_VIEW)
+    host = make_host(
+        view=RecordingView(),
+        declarations={name: {"enabled": True, "module": f"mods.{name}"} for name in "abc"},
+    )
+    errors = _records(caplog, logging.ERROR)
+    assert set(host.mods()) == {"a", "b", "c"}
+    assert len(errors) == len(caplog.records) == 1
+    assert errors[0].exc_info is not None and "mods.a.bind_view" in errors[0].getMessage()
+    assert not hasattr(sys.modules["mods.b"], "bind_view") and sys.modules["mods.b"].VALUE == "loaded"
+    assert callable(sys.modules["mods.a"].bind_view)
+    assert len(sys.modules["mods.c"].received) == 1
+
+
+def test_view_handle_source_discipline(repo_root):
+    import ast
+
+    tree = ast.parse((repo_root / "app/mod_host.py").read_text(encoding="utf-8"))
+    static = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            static.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            static.add(node.module or "")
+            static.update(alias.name for alias in node.names)
+    assert not any(name == "mods" or name.startswith("mods.") for name in static), static
+
+    handle = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef) and node.name == "ReadOnlyViewHandle"
+    )
+    assert handle.bases == []
+    methods = {
+        node.name for node in handle.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    public = {name for name in methods if not name.startswith("_")}
+    assert public == {"active_window", "last_recalled", "system_state"}
+    assert not any(
+        re.match(r"(write|save|update|delete|set_|remove|put_|append|publish)", name) for name in public
+    )
+    for name in public:
+        body = next(
+            node for node in handle.body
+            if isinstance(node, ast.FunctionDef) and node.name == name
+        )
+        assert "mod_host.view" in ast.unparse(body)
+    rendered = ast.unparse(handle)
+    for forbidden in ("write_mod_file", "read_mod_file", "publish", "peer_state", "call_hook",
+                      "mod_data_dir", "mod_config_path", "set_capabilities", "background_client"):
+        assert forbidden not in rendered
