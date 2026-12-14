@@ -22,6 +22,32 @@ _PROMPT_TAGS = ("soul", "user_profile", "recalled_memories", "turn_context")
 _REMINDER_PREFIXES = ("早点", "快去", "赶紧", "多穿", "回来跟我说", "回来再", "说一声", "跟我汇报", "回来汇报")
 _CJK_INNER_SPACES = re.compile(r"(?<=[\u4e00-\u9fff])[ \u3000]+(?=[\u4e00-\u9fff])")
 
+# Rich-media stripping (output.strip_rich_media). Markdown images keep their alt text; HTML
+# media tags go away whole. Plain links, other HTML tags and Markdown tables are never matched.
+_HTML_TAG_BODY = r"(?:[^>\"']|\"[^\"]*\"|'[^']*')*"
+_MD_IMAGE = re.compile(
+    r"!\[((?:[^\[\]\\]|\\.|\[(?:[^\[\]\\]|\\.)*\])*)\]\(\s*"
+    r"(?:[^()\\\s]|\\.|\((?:[^()\\]|\\.)*\))*\s*\)"
+)
+_HTML_MEDIA_BLOCK = re.compile(
+    r"<(audio|video)\b" + _HTML_TAG_BODY + r">.*?</\1\s*>", re.IGNORECASE | re.DOTALL
+)
+_HTML_IMG_TAG = re.compile(r"<img\b" + _HTML_TAG_BODY + r">", re.IGNORECASE)
+_HTML_MEDIA_TAG = re.compile(r"</?(?:audio|video)\b" + _HTML_TAG_BODY + r">", re.IGNORECASE)
+
+
+def _markdown_image_alt(match: "re.Match[str]") -> str:
+    """Keep only the alt text of a Markdown image; an empty alt removes the image whole."""
+    return match.group(1).strip()
+
+
+def _strip_rich_media(text: str) -> str:
+    """Remove Markdown images and HTML img/audio/video markup from a whole reply."""
+    text = _HTML_MEDIA_BLOCK.sub("", text)
+    text = _HTML_IMG_TAG.sub("", text)
+    text = _HTML_MEDIA_TAG.sub("", text)
+    return _MD_IMAGE.sub(_markdown_image_alt, text)
+
 
 class CoreError(Exception):
     """The core is unconfigured or a local conversation operation failed."""
@@ -40,8 +66,13 @@ def sanitize_reply(text: str, output_cfg: OutputCfg) -> str:
         output_cfg.drop_lone_pipes,
         output_cfg.drop_cjk_inner_spaces,
         output_cfg.drop_trailing_reminder,
+        output_cfg.strip_rich_media,
     )):
         return text
+
+    if output_cfg.strip_rich_media:
+        # Rich media is stripped from the whole reply before any bubble-level cleanup.
+        text = _strip_rich_media(text)
 
     parts = []
     # Splitting first protects all separators, including blank lines, without a sentinel
@@ -263,12 +294,19 @@ class CompanionCore:
         except LLMError as exc:
             raise CoreError(str(exc)) from exc
 
-    def commit(self, ctx: BuiltContext | None, reply: str) -> str:
+    def commit(
+        self, ctx: BuiltContext | None, reply: str, *, media_refs: list[str] | None = None,
+    ) -> str:
         """写入清洗后的助手回复并同步补记延后的访问统计，不检查取消。"""
         self._last_prompt = ctx
         if isinstance(reply, str):
             reply = sanitize_reply(reply, self.config.output)
-        self.raw_log.append("assistant", reply)
+        try:
+            # C1 only exposes the landing slot: refs are forwarded untouched and validated
+            # (including Base64 rejection) by RawLog before anything reaches the log file.
+            self.raw_log.append("assistant", reply, media_refs=media_refs)
+        except RawLogError as exc:
+            raise CoreError(str(exc)) from exc
         if ctx is not None and ctx.recalled_ids:
             try:
                 self.store.mark_accessed(list(ctx.recalled_ids), accessed_at=self._now())
@@ -277,17 +315,12 @@ class CompanionCore:
         return reply
 
     def stats(self) -> dict[str, int]:
-        window = self.config.window
         try:
             cursor = self.store.get_active_cursor()
-            tokens = sum(
-                estimate_tokens(
-                    message.text,
-                    token_estimator=window.token_estimator,
-                    tiktoken_encoding=window.tiktoken_encoding,
-                )
-                for message in self.raw_log.active_window(cursor)
-            )
+            # One accounting for /stats, the 35k/15k threshold and boundary selection alike:
+            # the pager's window weight (text plus charged user media, read from the index only).
+            # It equals the former text-only sum whenever media is disabled or no user media is charged.
+            tokens = self.pager.window_tokens()
             memories = self.store.all_memories()
             glossary_count = sum(memory.channel == "glossary" for memory in memories)
             return {
