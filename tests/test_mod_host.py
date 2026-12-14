@@ -1464,3 +1464,22 @@ def test_view_handle_source_discipline(repo_root):
     for forbidden in ("write_mod_file", "read_mod_file", "publish", "peer_state", "call_hook",
                       "mod_data_dir", "mod_config_path", "set_capabilities", "background_client"):
         assert forbidden not in rendered
+
+
+def test_c1_unchanged_capabilities_do_not_reload(make_host, tmp_path, caplog):
+    # C1 待办（PLAN §11.14）：能力集未变化时 set_capabilities 必须短路，不再重跑 _load()。
+    _source(tmp_path)
+    caplog.set_level(logging.INFO, logger=mod_host.__name__)
+    host = make_host(declarations={"x": {**_ENABLED, "requires": ["media.in.image"]}})
+    assert "x" not in host.mods()
+    assert len(_records(caplog, logging.WARNING)) == 1  # 构造期那一条
+    caplog.clear()
+    host.set_capabilities(frozenset())  # 与初始空集相同 → 不得重载、不得再告警
+    assert host.mods() == {} and host.capabilities() == frozenset()
+    assert not caplog.records
+    host.set_capabilities(frozenset({"media.in.image"}))  # 变化 → 必须重载
+    assert "x" in host.mods() and host.has("media.in.image") is True
+    caplog.clear()
+    host.set_capabilities(frozenset({"media.in.image"}))  # 再次相同 → 仍不得重载
+    assert "x" in host.mods()
+    assert not caplog.records

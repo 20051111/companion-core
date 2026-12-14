@@ -604,7 +604,12 @@ class ModHost:
         return tuple(jobs)
 
     def set_capabilities(self, caps: frozenset[str]) -> None:
-        self._capabilities = frozenset(caps)
+        normalized = frozenset(caps)
+        if normalized == self._capabilities:
+            # Nothing the mods can observe changed: skip the reload so an unchanged
+            # capability set never re-runs _load() (and never re-emits its warnings).
+            return
+        self._capabilities = normalized
         self._reload_if_loaded()
 
     def _reload_if_loaded(self) -> None:
