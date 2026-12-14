@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Core Architecture</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600&family=Roboto:wght@400;500&display=swap" rel="stylesheet" />
+<style>
+  :root {
+    --bg: #0d0e12;
+    --grid-dot: rgba(255, 255, 255, 0.05);
+    --grid-line: rgba(255, 255, 255, 0.02);
+    --node-fill: #15171d;
+    --node-fill-core: #181a22;
+    --node-fill-store: #14161c;
+    --text: #e6e8ee;
+    --live: #34d399;
+    --read: #5ca8ff;
+    --async: #b97cff;
+    --store: #f59e0b;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background-color: var(--bg);
+    background-image:
+      radial-gradient(circle at 26% 34%, rgba(52, 211, 153, 0.068), transparent 36%),
+      radial-gradient(circle at 56% 44%, rgba(92, 168, 255, 0.06), transparent 40%),
+      radial-gradient(circle at 46% 72%, rgba(185, 124, 255, 0.068), transparent 38%),
+      radial-gradient(circle at 88% 54%, rgba(245, 158, 11, 0.068), transparent 30%),
+      linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px),
+      radial-gradient(var(--grid-dot) 1px, transparent 1px);
+    background-size: 100% 100%, 100% 100%, 100% 100%, 100% 100%, 64px 64px, 64px 64px, 16px 16px;
+    background-position: 0 0, 0 0, 0 0, 0 0, 0 0, 0 0, 8px 8px;
+    display: flex; align-items: center; justify-content: center; user-select: none;
+    font-family: "Google Sans", "Product Sans", "Plus Jakarta Sans", "Inter", "Roboto", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  svg#graph { width: 100vw; height: 100vh; display: block; }
+  .edge { fill: none; stroke-linecap: round; transition: opacity 0.26s ease, stroke-width 0.26s ease, filter 0.26s ease; }
+  .edge.live  { stroke: var(--live);  stroke-width: 1.95; opacity: 0.76; }
+  .edge.read  { stroke: var(--read);  stroke-width: 1.55; stroke-dasharray: 5 4; opacity: 0.54; }
+  .edge.async { stroke: var(--async); stroke-width: 1.75; opacity: 0.7; }
+  .edge.store { stroke: var(--store); stroke-width: 1.55; opacity: 0.56; }
+  .edge.dim { opacity: 0.05; }
+  .edge.active.live  { opacity: 0.98; stroke-width: 2.55; filter: url(#glow-live); }
+  .edge.active.read  { opacity: 0.98; stroke-width: 2.3;  filter: url(#glow-read); }
+  .edge.active.async { opacity: 0.98; stroke-width: 2.45; filter: url(#glow-async); }
+  .edge.active.store { opacity: 0.98; stroke-width: 2.35; filter: url(#glow-store); }
+  .edge-dot { transition: opacity 0.26s ease; pointer-events: none; }
+  .edge-dot.dim { opacity: 0.05; }
+  .node { cursor: pointer; transition: opacity 0.26s ease; }
+  .node.dim { opacity: 0.2; }
+  .node-shape { fill: var(--node-fill); stroke: rgba(92,168,255,0.22); stroke-width: 1.15; transition: stroke 0.24s ease, fill 0.24s ease, filter 0.24s ease; }
+  .node.core .node-shape { fill: var(--node-fill-core); stroke: rgba(185,124,255,0.3); stroke-width: 1.35; }
+  .node.ingress .node-shape { stroke: rgba(52,211,153,0.3); stroke-width: 1.25; }
+  .node.store .node-shape { fill: var(--node-fill-store); stroke: rgba(245,158,11,0.32); stroke-width: 1.25; }
+  .node-inner { fill: none; stroke: rgba(255,255,255,0.045); stroke-width: 0.85; pointer-events: none; }
+  .node.store .node-inner { stroke: rgba(245,158,11,0.12); }
+  .node-tick { fill: rgba(92,168,255,0.48); pointer-events: none; }
+  .node.core .node-tick { fill: rgba(185,124,255,0.52); }
+  .node.ingress .node-tick { fill: rgba(52,211,153,0.55); }
+  .node.store .node-tick { fill: rgba(245,158,11,0.55); }
+  .node:hover .node-shape, .node.active .node-shape { fill: #1e212a; stroke: rgba(255,255,255,0.5); filter: url(#node-shadow-active); }
+  .node.core:hover .node-shape, .node.core.active .node-shape { stroke: rgba(196,152,255,0.8); }
+  .node.ingress:hover .node-shape, .node.ingress.active .node-shape { stroke: rgba(52,211,153,0.82); }
+  .node.store:hover .node-shape, .node.store.active .node-shape { stroke: rgba(245,158,11,0.82); }
+  .node-label { fill: var(--text); font-size: 14px; font-weight: 500; letter-spacing: 0.015em; text-anchor: middle; dominant-baseline: central; pointer-events: none; }
+  .node.core .node-label { font-size: 14.5px; font-weight: 600; fill: #f4f5f9; }
+</style>
+</head>
+<body>
+<svg id="graph" viewBox="0 0 1920 1040" preserveAspectRatio="xMidYMid meet">
+  <defs>
+    <filter id="glow-live" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="3.2" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+    <filter id="glow-read" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="3.2" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+    <filter id="glow-async" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="3.4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+    <filter id="glow-store" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="3.2" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+    <filter id="node-shadow" x="-25%" y="-35%" width="150%" height="170%"><feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000" flood-opacity="0.48"/></filter>
+    <filter id="node-shadow-active" x="-30%" y="-40%" width="160%" height="180%"><feDropShadow dx="0" dy="6" stdDeviation="12" flood-color="#8b5cf6" flood-opacity="0.24"/></filter>
+    <marker id="arrow-live" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.4" markerHeight="6.4" orient="auto-start-reverse"><path d="M 1 1.5 L 8.8 5 L 1 8.5 L 2.8 5 Z" fill="#34d399"/></marker>
+    <marker id="arrow-read" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 1 1.6 L 8.6 5 L 1 8.4 L 2.7 5 Z" fill="#5ca8ff"/></marker>
+    <marker id="arrow-async" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.4" markerHeight="6.4" orient="auto-start-reverse"><path d="M 1 1.5 L 8.8 5 L 1 8.5 L 2.8 5 Z" fill="#b97cff"/></marker>
+    <marker id="arrow-store" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 1 1.6 L 8.6 5 L 1 8.4 L 2.7 5 Z" fill="#f59e0b"/></marker>
+  </defs>
+  <g opacity="0.18">
+    <circle cx="960" cy="520" r="265" fill="none" stroke="rgba(255,255,255,0.06)" stroke-width="0.8" stroke-dasharray="3 9" />
+    <circle cx="960" cy="520" r="465" fill="none" stroke="rgba(255,255,255,0.045)" stroke-width="0.8" stroke-dasharray="2 12" />
+    <circle cx="960" cy="520" r="675" fill="none" stroke="rgba(255,255,255,0.03)" stroke-width="0.8" />
+  </g>
+  <g id="edges-layer"></g>
+  <g id="nodes-layer"></g>
+</svg>
+<script>
+(() => {
+  const NS = "http://www.w3.org/2000/svg";
+  const special = { qq: "QQ", cli: "CLI", git: "Git" };
+  const toTitle = (id) => id.split("_").map(w => special[w] || (w[0].toUpperCase() + w.slice(1))).join(" ");
+  const nodes = [{"id": "qq_gateway", "x": 165, "y": 235, "w": 170, "h": 52, "kind": "ingress"}, {"id": "cli_shell", "x": 165, "y": 430, "w": 158, "h": 52, "kind": "ingress"}, {"id": "slash_commands", "x": 165, "y": 785, "w": 184, "h": 52, "kind": "ingress"}, {"id": "turn_coordinator", "x": 515, "y": 330, "w": 192, "h": 58, "kind": "core"}, {"id": "mod_host", "x": 515, "y": 625, "w": 170, "h": 58, "kind": "core"}, {"id": "capability_matrix", "x": 515, "y": 865, "w": 188, "h": 52, "kind": "module"}, {"id": "companion_core", "x": 900, "y": 245, "w": 188, "h": 60, "kind": "core"}, {"id": "context_builder", "x": 900, "y": 505, "w": 186, "h": 58, "kind": "core"}, {"id": "async_worker", "x": 900, "y": 775, "w": 176, "h": 56, "kind": "core"}, {"id": "main_inference", "x": 1320, "y": 175, "w": 184, "h": 58, "kind": "core"}, {"id": "funnel_retriever", "x": 1320, "y": 385, "w": 186, "h": 52, "kind": "module"}, {"id": "memory_pager", "x": 1320, "y": 575, "w": 178, "h": 52, "kind": "module"}, {"id": "fast_worker", "x": 1320, "y": 745, "w": 168, "h": 54, "kind": "module"}, {"id": "session_digest", "x": 1320, "y": 905, "w": 176, "h": 52, "kind": "module"}, {"id": "static_persona", "x": 1735, "y": 150, "w": 174, "h": 54, "kind": "store"}, {"id": "raw_log", "x": 1735, "y": 385, "w": 162, "h": 54, "kind": "store"}, {"id": "episodic_store", "x": 1735, "y": 625, "w": 174, "h": 54, "kind": "store"}, {"id": "git_snapshot", "x": 1735, "y": 875, "w": 170, "h": 54, "kind": "store"}];
+  const edges = [{"from": "qq_gateway", "to": "turn_coordinator", "kind": "live", "bend": 24}, {"from": "cli_shell", "to": "turn_coordinator", "kind": "live", "bend": -24}, {"from": "turn_coordinator", "to": "companion_core", "kind": "live", "bend": -34}, {"from": "companion_core", "to": "turn_coordinator", "kind": "live", "bend": -34}, {"from": "companion_core", "to": "context_builder", "kind": "live", "bend": -36}, {"from": "context_builder", "to": "main_inference", "kind": "live", "bend": 30}, {"from": "main_inference", "to": "companion_core", "kind": "live", "bend": 32}, {"from": "static_persona", "to": "context_builder", "kind": "read", "bend": 55}, {"from": "raw_log", "to": "context_builder", "kind": "read", "bend": -105}, {"from": "episodic_store", "to": "funnel_retriever", "kind": "read", "bend": 28}, {"from": "funnel_retriever", "to": "context_builder", "kind": "read", "bend": 24}, {"from": "session_digest", "to": "context_builder", "kind": "read", "bend": -118}, {"from": "mod_host", "to": "context_builder", "kind": "read", "bend": 24}, {"from": "capability_matrix", "to": "mod_host", "kind": "read", "bend": 32}, {"from": "capability_matrix", "to": "companion_core", "kind": "read", "bend": -16}, {"from": "raw_log", "to": "memory_pager", "kind": "read", "bend": -24}, {"from": "raw_log", "to": "session_digest", "kind": "read", "bend": -20}, {"from": "turn_coordinator", "to": "mod_host", "kind": "async", "bend": 36}, {"from": "mod_host", "to": "turn_coordinator", "kind": "async", "bend": 36}, {"from": "async_worker", "to": "mod_host", "kind": "async", "bend": -28}, {"from": "async_worker", "to": "memory_pager", "kind": "async", "bend": -26}, {"from": "async_worker", "to": "session_digest", "kind": "async", "bend": 24}, {"from": "memory_pager", "to": "fast_worker", "kind": "async", "bend": 34}, {"from": "session_digest", "to": "fast_worker", "kind": "async", "bend": -34}, {"from": "mod_host", "to": "fast_worker", "kind": "async", "bend": -152}, {"from": "companion_core", "to": "raw_log", "kind": "store", "bend": -18}, {"from": "memory_pager", "to": "episodic_store", "kind": "store", "bend": -22}, {"from": "slash_commands", "to": "turn_coordinator", "kind": "store", "bend": -48}, {"from": "slash_commands", "to": "git_snapshot", "kind": "store", "bend": 18}, {"from": "static_persona", "to": "git_snapshot", "kind": "store", "bend": -230}, {"from": "raw_log", "to": "git_snapshot", "kind": "store", "bend": -192}, {"from": "episodic_store", "to": "git_snapshot", "kind": "store", "bend": -30}];
+  const colors = { live: "#34d399", read: "#5ca8ff", async: "#b97cff", store: "#f59e0b" };
+  const nmap = new Map(nodes.map(n => [n.id, n]));
+  const edgesLayer = document.getElementById("edges-layer");
+  const nodesLayer = document.getElementById("nodes-layer");
+  const el = (tag, attrs = {}) => {
+    const n = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+    return n;
+  };
+  const boundary = (node, tx, ty, pad = 6) => {
+    const dx = tx - node.x, dy = ty - node.y;
+    if (!dx && !dy) return { x: node.x, y: node.y };
+    const t = Math.min(dx ? (node.w / 2 + pad) / Math.abs(dx) : Infinity, dy ? (node.h / 2 + pad) / Math.abs(dy) : Infinity);
+    return { x: node.x + dx * t, y: node.y + dy * t };
+  };
+  const chamfer = (x, y, w, h, c) => {
+    const l = x - w / 2, r = x + w / 2, t = y - h / 2, b = y + h / 2;
+    return `M ${l+c} ${t} L ${r-c} ${t} L ${r} ${t+c} L ${r} ${b-c} L ${r-c} ${b} L ${l+c} ${b} L ${l} ${b-c} L ${l} ${t+c} Z`;
+  };
+  const hexPill = (x, y, w, h, tip) => {
+    const l = x - w / 2, r = x + w / 2, t = y - h / 2, b = y + h / 2;
+    return `M ${l+tip} ${t} L ${r-tip} ${t} L ${r} ${y} L ${r-tip} ${b} L ${l+tip} ${b} L ${l} ${y} Z`;
+  };
+
+  const edgeRecs = edges.map(edge => {
+    const a = nmap.get(edge.from), b = nmap.get(edge.to);
+    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
+    const cx = mx + (-dy / len) * edge.bend, cy = my + (dx / len) * edge.bend;
+    const s = boundary(a, cx, cy, 4), e = boundary(b, cx, cy, 7);
+    const path = el("path", {
+      class: `edge ${edge.kind}`,
+      d: `M ${s.x.toFixed(1)} ${s.y.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${e.x.toFixed(1)} ${e.y.toFixed(1)}`,
+      "marker-end": `url(#arrow-${edge.kind})`
+    });
+    const dot = el("circle", { class: "edge-dot", cx: s.x.toFixed(1), cy: s.y.toFixed(1), r: 2.3, fill: colors[edge.kind], opacity: 0.82 });
+    edgesLayer.appendChild(path);
+    edgesLayer.appendChild(dot);
+    return { from: edge.from, to: edge.to, path, dot };
+  });
+
+  const nodeEls = new Map();
+  nodes.forEach(n => {
+    const g = el("g", { class: `node ${n.kind}`, filter: "url(#node-shadow)" });
+    let shape, inner;
+    if (n.kind === "core") {
+      shape = el("path", { class: "node-shape", d: chamfer(n.x, n.y, n.w, n.h, 13) });
+      inner = el("path", { class: "node-inner", d: chamfer(n.x, n.y, n.w - 9, n.h - 9, 9) });
+    } else if (n.kind === "ingress") {
+      shape = el("path", { class: "node-shape", d: hexPill(n.x, n.y, n.w, n.h, 16) });
+      inner = el("path", { class: "node-inner", d: hexPill(n.x, n.y, n.w - 10, n.h - 9, 13) });
+    } else if (n.kind === "store") {
+      shape = el("path", { class: "node-shape", d: chamfer(n.x, n.y, n.w, n.h, 8) });
+      inner = el("path", { class: "node-inner", d: chamfer(n.x, n.y, n.w - 10, n.h - 10, 5) });
+    } else {
+      shape = el("rect", { class: "node-shape", x: n.x - n.w / 2, y: n.y - n.h / 2, width: n.w, height: n.h, rx: 12, ry: 12 });
+      inner = el("rect", { class: "node-inner", x: n.x - n.w / 2 + 4.5, y: n.y - n.h / 2 + 4.5, width: n.w - 9, height: n.h - 9, rx: 8.5, ry: 8.5 });
+    }
+    g.appendChild(shape); g.appendChild(inner);
+    const off = n.kind === "ingress" ? n.w / 2 - 12 : n.w / 2 - 9;
+    g.appendChild(el("circle", { class: "node-tick", cx: n.x - off, cy: n.y, r: 2 }));
+    g.appendChild(el("circle", { class: "node-tick", cx: n.x + off, cy: n.y, r: 2 }));
+    const label = el("text", { class: "node-label", x: n.x, y: n.y });
+    label.textContent = toTitle(n.id);
+    g.appendChild(label);
+    nodesLayer.appendChild(g);
+    nodeEls.set(n.id, g);
+    g.addEventListener("mouseenter", () => {
+      const hitNodes = new Set([n.id]);
+      edgeRecs.forEach(r => {
+        const hit = r.from === n.id || r.to === n.id;
+        r.path.classList.toggle("active", hit);
+        r.path.classList.toggle("dim", !hit);
+        r.dot.classList.toggle("dim", !hit);
+        if (hit) { hitNodes.add(r.from); hitNodes.add(r.to); }
+      });
+      nodeEls.forEach((elG, nid) => {
+        elG.classList.toggle("active", nid === n.id);
+        elG.classList.toggle("dim", !hitNodes.has(nid));
+      });
+    });
+    g.addEventListener("mouseleave", () => {
+      edgeRecs.forEach(r => { r.path.classList.remove("active", "dim"); r.dot.classList.remove("dim"); });
+      nodeEls.forEach(elG => elG.classList.remove("active", "dim"));
+    });
+  });
+})();
+</script>
+</body>
+</html>

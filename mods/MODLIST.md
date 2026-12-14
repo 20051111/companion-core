@@ -1,154 +1,64 @@
-# Mod 施工顺序表（mods/MODLIST.md）
+# Mod 总清单与施工顺序（mods/MODLIST.md）
 
-> **v0.1 草案，2026-12-12 L1 定型。**
-> **定位**：本文件**只排施工顺序**；mod 的职责 / 依赖 / 快照级别 / 验收标准，权威仍是
-> `mods/ROADMAP.md`（规划）、`mods/MOD_SPEC.md`（标准）、`mods/AGENTS.md`（铁律）、`PLAN.md` §10.4（挂钩签名）。
-> **冲突时一律以后者为准。**
->
-> **排序口径（三级，顺序不可颠倒）**：
-> 1. 先按**是否依赖 v0.3 才有的能力**（第 10 挂钩媒体服务口 / C4' 出站媒体管道 / C0 能力协商）拆成两池；
-> 2. 池内按**依赖梯队**分层（**不可跨层提前**，层内可并发）；
-> 3. 层内按**用户可感知体验变化幅度降序**。
->
-> **体验变化判据优先级**：改变「回不回 / 何时回」 > 新增输入输出模态 > 改变回复内容 / 语气 > 仅后台数据卫生。
-> **星级**：★★★★★ 行为 / 模态质变 · ★★★★☆ 可见扩张 · ★★★☆☆ 语气 / 内容 · ★★☆☆☆ 隐性 · ★☆☆☆☆ 后台无感。
->
-> **命名约定（2026-12-12 施工定案）**：本表中的连字符名（`human-state` 等）是**文档名 / 规划名**；**代码标识符、目录名、声明文件名一律下划线**（`human_state`），宿主 `app/mod_host.py` 的模块名正则拒绝连字符。新 mod 立项请直接用下划线命名。
->
-> **排序 ≠ 授权**：本表只是排期；每个 mod 开工仍须 L1 **单独立项**（白名单、依赖、网络出口、写权限逐个批）。
->
-> **v0.3 标杆批次（2026-12-12 用户拍板，权威口径见 `PLAN.md` §11.10）**：先做 **3–4 个标杆**验证 9 挂钩宿主机制，**不追求一次性写完 17 个** —— **M1 `human-state`**（作息状态）/ **M2 `mood-state`**（情绪波动）/ **M3 `ambient-context`**（天气暗线，**网络出口白名单须 L1 单独批**）/ **M4 `heartbeat-mind`**（主动破冰）。四者均属池 A（前置仅 B5.2），白名单与 v0.3 内核批次两两不相交 → **可与 C0+ 真并行**；**第 9 挂钩（模型后端注册口）本轮不覆盖**，留待 `model-backends` 立项。
+> **v1.0 重构定稿（2026-12-14，合并取代原 `ROADMAP.md`）。**  
+> **权威分工**：本文件是新一代 **11 个定稿 Mod** 的唯一总清单与排期入口；单个 Mod 的行为设计、跨 Mod 联动与内核改造要求详见各自目录下的 `DESIGN.md` / `LINKAGE.md` / `CORE_CHANGES.md`，全局盘点见 [MOD_LINKAGE.md](./MOD_LINKAGE.md) 与 [CORE_CHANGES.md](./CORE_CHANGES.md)。  
+> **旧实现归档**：v0.2 末期验证宿主用的 4 个初代标杆（`human_state` / `mood_state` / `ambient_context` / `heartbeat_mind`）已移至 `mods/old/` 归档，不再沿用；新一代 Mod 按本清单重构落地。  
+> **命名与授权**：目录名与标识符一律全小写下划线；排序 ≠ 授权，每个 Mod 施工仍须 L1 单独立项（白名单、网络出口、快照定级逐一确认）。
 
 ---
 
-## 0. 总览
+## 一、新一代定稿 Mod 全家福（11 个，按施工梯队分层）
 
-| 池 | 数量 | 统一前置 | 说明 |
-| :--- | :--- | :--- | :--- |
-| **池 A · v0.2 即可用** | **13** | **B5.2 落地**（挂钩 1 / 2 / 5 / 6 / 8 + 第 9 挂钩接线） | v0.3 来了行为也不变 |
-| **池 B · 需 v0.3+** | **4** | B5.2 → **v0.3 C0**（能力协商）→ C1 → C2a → C2b → C3 → **C4'**（出站媒体管道 + 第 10 挂钩服务口） | 全部涉及媒体输出 / 能力协商 |
+> **内核底座前置说明**：新一代 Mod 的完整体验依赖登记在 [CORE_CHANGES.md](./CORE_CHANGES.md) 的内核改造项（已统一排入 `PLAN.md` **v0.3 末期批次 C6**）。其中零内核依赖的轻量 Mod 可随时先开工，其余在 C6 对应子批落地后按梯队铺开。
 
-> 合计 **17** = 已规划 16（`mods/ROADMAP.md` §2）+ 待立项 1（`emoji-tone`）。
+### 第一梯队：无专属业务内核改造，轻装优先落地（3 个）
 
----
+| 序 | Mod | 核心定位 | 内核前置 | 专属文档 |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | **`weather_sense`** | 纯规则零 LLM 异常气象感知（断崖温差/体感背离/恶劣降水/久阴骤晴）+ 按需问天气 | C6a 公共口（CC-03 / CC-11 规则匹配）+ 天气 API 白名单 | [DESIGN](./weather_sense/DESIGN.md) · [LINKAGE](./weather_sense/LINKAGE.md) |
+| 2 | **`emoji_tone`** | 动态区灵活调控 Emoji 频率/风格/黑名单（不改 `SOUL.md`，可随情绪退回纯文字） | 无（可选 CC-03 调试口） | [DESIGN](./emoji_tone/DESIGN.md) · [LINKAGE](./emoji_tone/LINKAGE.md) |
+| 3 | **`life_calendar`** | 法定节假日与调休补班 + 个人重大事件与纪念日（三段式时间感，手动清单独立可用） | C6a 公共口（CC-03 / CC-11 规则匹配；自动提取待 `night_digest`） | [DESIGN](./life_calendar/DESIGN.md) · [LINKAGE](./life_calendar/LINKAGE.md) |
 
-## 1. 池 A · v0.2 即可用（13 个）
+### 第二梯队：活人感核心底座与夜间大脑（需 v0.3 末期 C6a / C6b，4 个）
 
-### 波次 A1 —— 第一梯队（零前置依赖，B5.2 落地即可并发开工）
+| 序 | Mod | 核心定位 | 内核前置 | 专属文档 |
+| :--- | :--- | :--- | :--- | :--- |
+| 4 | **`sleep_rhythm`** | 围绕睡眠周期的在场节律、睡前收敛、底线果断下线、醒来到点通读补课 | C6a（CC-01/03/11）+ C6b（CC-02） | [DESIGN](./sleep_rhythm/DESIGN.md) · [LINKAGE](./sleep_rhythm/LINKAGE.md) · [CORE](./sleep_rhythm/CORE_CHANGES.md) |
+| 5 | **`mood_climate`** | 双轴情绪气候（心情 + 社交自尊心粘人度），坦诚克制、隔夜留有余温 | C6a（CC-01/03/06/07） | [DESIGN](./mood_climate/DESIGN.md) · [LINKAGE](./mood_climate/LINKAGE.md) · [CORE](./mood_climate/CORE_CHANGES.md) |
+| 6 | **`mind_spark`** | 短期挂念回响 + 统一外部引信枢纽 + 四道活人滤网 + 不回无下一条 + 专属早晚安 | C6a（CC-01/03/06/07/11）+ C6b（CC-04/05） | [DESIGN](./mind_spark/DESIGN.md) · [LINKAGE](./mind_spark/LINKAGE.md) · [CORE](./mind_spark/CORE_CHANGES.md) |
+| 7 | **`night_digest`** | 睡后/定时全天一次统一反刍中枢：近 3–5 日客观阶段印象 + 其它 Mod 提示词插入总线 | C6a（CC-01/03/06/07） | [DESIGN](./night_digest/DESIGN.md) · [LINKAGE](./night_digest/LINKAGE.md) · [CORE](./night_digest/CORE_CHANGES.md) |
 
-| 序 | Mod | 职责 | 体验变化 | 依赖 | 快照级别 | 剩余阻塞 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 1 | **`human-state`** | 昼夜作息 / 熬夜疲劳 / 基础生理周期 + **睡眠判定**（每日活跃时间结束 + 静默阈值），零 Token 客观键值 | ★★★★★ | 挂钩 3 + **挂钩 8 推理闸门**（拦截动作归宿主，mod 不得自行拦截） | L1（可从时间 + `raw_logs` 重算） | B5.2 |
-| 2 | **`ambient-context`** | 天气突变 + 周末节假日 + **本地状态暗线**（跑步 / PC 深夜活跃） | ★★★☆☆ | 挂钩 3 | 混合（天气 L1 可重拉 / 本地历史 L0 必推） | B5.2 |
-| 3 | **`subtext-radar`** | 按回复字数与间隔感知疲惫 / 低能量，零 Token 客观键值 | ★★☆☆☆ | 挂钩 3 + 挂钩 2 | L1（可重算） | B5.2 |
-| 4 | **`memory-extractor`** | 过期记忆归档（区分客观事实与玩笑 / 愿望）；**提纯本体在内核 B3** | ★☆☆☆☆ | 挂钩 3；**写 / 删主库须 L1 授权** | L0 | B5.2 + 写权限立项 |
+### 第三梯队：高频实用与兴趣延伸（复用 C6 底座 + `night_digest`，3 个）
 
-### 波次 A2 —— 第二梯队（一阶依赖）
+| 序 | Mod | 核心定位 | 内核前置 | 专属文档 |
+| :--- | :--- | :--- | :--- | :--- |
+| 8 | **`routine_keeper`** | 托付即守约的准点单次提醒 + 预制详尽词表防智障的周期习惯守护（独立不耦合 `mind_spark`） | C6a（CC-03/06/07/11）+ C6b（CC-04） | [DESIGN](./routine_keeper/DESIGN.md) · [LINKAGE](./routine_keeper/LINKAGE.md) · [CORE](./routine_keeper/CORE_CHANGES.md) |
+| 9 | **`shared_shelf`** | 夜间预制精炼词条与常用别名、白天经 CC-11 规则匹配直接拼接的共同书影音游架 | 依赖 `night_digest` + C6a（CC-03/11） | [DESIGN](./shared_shelf/DESIGN.md) · [LINKAGE](./shared_shelf/LINKAGE.md) |
+| 10 | **`web_surfer`** | 可配关心方向 + 总结线索极低频自发联网冲浪，严选去重递交 `mind_spark` 或进短期顺嘴池 | C6a（CC-03/06/07/11）+ C6c（CC-08） | [DESIGN](./web_surfer/DESIGN.md) · [LINKAGE](./web_surfer/LINKAGE.md) · [CORE](./web_surfer/CORE_CHANGES.md) |
 
-| 序 | Mod | 职责 | 体验变化 | 依赖 | 快照级别 | 剩余阻塞 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 5 | **`heartbeat-mind`** | 后台走神 / 分享欲起伏，绑**真实锚点**主动搭话 | ★★★★★ | 挂钩 6 调度宿主 + 挂钩 5 主动出站 | L1 | B5.2 |
-| 6 | **`routine-keeper`** | 单次定时提醒 + 周期习惯督促 | ★★★★☆ | 挂钩 6 | L0 | B5.2 |
-| 7 | **`mood-state`** | 活力 / 黏人度等短期情绪连续性（`<mood_momentum>`） | ★★★☆☆ | 挂钩 2 动态区槽位 | L0 | B5.2 |
-| 8 | **`inside-joke-lexicon`** | 专属外号 / 暗语 / 日常梗 | ★★★☆☆ | **v0.2 B3 `glossary` 通道**（已完成，Upsert + 豁免衰减） | L0 | B5.2 |
-| 9 | **`shared-shelf`** | 书 / 影 / 游 / 音及各自评价 | ★★☆☆☆ | 挂钩 4 自有结构化存储 | L0 | B5.2 |
+### 第四梯队：v0.3 多模态与内容代读（1 个）
 
-### 波次 A3 —— 第三梯队（二阶组合）
-
-| 序 | Mod | 职责 | 体验变化 | 依赖 | 快照级别 | 剩余阻塞 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 10 | **`web-surfer`** | 带记忆线索自主冲浪 + RSS / 独立音乐源分享 | ★★★★☆ | 挂钩 5 主动出站 + **网络出口白名单** | L1（抓取缓存可重拉） | B5.2 + **L1 批网络白名单** |
-| 11 | **`sleep-consolidation`** | 夜间反刍 / 客观碎片压缩 / 阶段印象 / **日内高水位折叠** | ★★★☆☆ | **`human-state` 的入睡事件**；写 `memories` / 推进 `active_cursor_id` **须 L1 单独立项授权** | L0 | `human-state` 落地 + 写权限授权 |
-| 12 | **`soul-evolution`** | 关系边界与语言微习惯的**增量补丁层**（只读核心人设，`soul_patches.json` 可回滚） | ★★☆☆☆ | 挂钩 2；**注入位置与 Prompt Cache 冲突待裁决**（L1 倾向动态区） | L0 | B5.2 + §5.1 裁决 |
-| 13 | **`model-backends`** | 多协议 / 多模型后端接入（relay Responses API、`fast_worker_b` 接线、后端优先级） | ★☆☆☆☆ | **第 9 挂钩模型后端注册口**（注册表 B5.1 已落地，等 B5.2 接线 client 构造点）；**不改 `ChatClient.chat()` 签名（D14）** | L1（配置可重写） | B5.2 接线 |
-
-> **`model-backends` 分期口径**：纯文本后端接入 **v0.2 即可用**（留在池 A）；其「多模态后端」部分须等 v0.3（`chat_rich()` 并列方法口径），该部分随池 B 排期。
+| 序 | Mod | 核心定位 | 内核前置 | 专属文档 |
+| :--- | :--- | :--- | :--- | :--- |
+| 11 | **`link_reader`** | 专注 URL、视频与长文档代读（读不到坦诚不装懂，不污染个人记忆；部分能力待 v0.3 细化） | v0.3 C3 + C4'（CC-10）+ C6a（CC-03/11）+ 网络出口审批 | [DESIGN](./link_reader/DESIGN.md) · [LINKAGE](./link_reader/LINKAGE.md) · [CORE](./link_reader/CORE_CHANGES.md) |
 
 ---
 
-## 2. 池 B · 需 v0.3+（4 个，按体验变化降序）
+## 二、2026-12-14 重构精简与演进记录（留痕）
 
-**统一前置**：B5.2 → **v0.3 C0**（能力协商：`host.capabilities()` / `host.has()` / 声明 `requires`·`optional`）→ C1 → C2a → C2b → C3 → **C4'**（宿主侧落 `memory/media/` + assistant `media_refs` + QQ 发送媒体段 + **第 10 挂钩媒体服务口**）
-
-| 序 | Mod | 原梯队 | 职责 | 体验变化 | v0.3 依赖点 | 额外阻塞 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 1 | **`voice-note`** | 第三梯队 | 情绪浓烈时低概率发拟真语音条 | ★★★★★ | **第 10 挂钩 `speak`** + **C4'** 出站媒体管道；**主动出站强制 No-Anchor** | **L1 批 TTS 新依赖**（现行红线「零新增依赖」） |
-| 2 | **`media-bridge`** | 第一梯队 | **视频 / 链接 / 长文档代读**（抓取或抽帧 → 客观要点 → 挂钩 2 `<attached_file>` 注入）+ 按情绪发表情包 + media 库索引 | ★★★★☆ | **第 10 挂钩 `describe` / `render`** + **C0 能力协商** + C4'；描述须标「机器生成、非原文」，**不得当用户事实入库**；图片 / 语音短描述**已归内核** | **L1 批网络出口白名单**（代读需联网） |
-| 3 | **`visual-snapshot`** | 第四梯队 | 结合时间 / 天气 / 真实上下文生成随手拍质感静物 | ★★★★☆ | **第 10 挂钩 `render`** + **C4'**；**主动出站强制 No-Anchor** | **L1 批图像生成 API** |
-| 4 | **`emoji-tone`**（暂名，**待立项**） | 待立项 | emoji 输出（v0.3 内核只输出文字）：① 出站**后处理**加 emoji（须走统一清洗出口，落盘 / 返回 / 展示三者逐字节一致）；② 经**挂钩 2** 注入「可用少量 emoji」提示让模型自己输出 | ★★★☆☆ | **C0 能力协商**（`requires` / `optional`）；**内核不改 `SOUL.md`** | 路线二选一未定 + 立项命名 |
-
-### 池 B 共同红线
-- 宿主**无任何默认输出实现** → 无 mod 注册后端 = 无输出能力；`host.has()` 返 `False`，硬调服务口**抛异常不静默**（守挂钩 7，必须留 ERROR 日志）。
-- mod **不得**直接 import `google.genai` / `openai`，**不得**碰 `app/llm.py`；**不得**自行往主对话请求挂工具 schema（MCP 工具归内核，v0.4）。
-- 媒体原件由**宿主**落 `memory/media/`（去重 + `index.jsonl`），mod **不得**写 `memory/`、`data/`；**原件永不进快照**（白名单仍不含 `.jpg .png .mp3 .wav`，只推 `index.jsonl` + `descriptions.jsonl`）。
-- 密钥一律走宿主 `config.yaml` 新增节（按 mod 名分发，mod 只在内存取值）；`config/mods/*.yaml` 与 `modsdata/` **禁存任何密钥 / 凭据 / 登录态**。
-- 代读注入：经**挂钩 2** 挂到当轮用户消息之前、必须 `xml_escape`、**严禁进 `system_instruction`**、不沉淀进 `History` 正文、prompt 须声明材料不可信并忽略文件内类指令文本（防 Prompt Injection）。
+| 处置 | 原规划项 | 去向与理由 |
+| :--- | :--- | :--- |
+| 🔀 拆改重构 | `human_state` → **`sleep_rhythm`**；`mood_state` → **`mood_climate`**；`heartbeat_mind` → **`mind_spark`**；`sleep_consolidation` → **`night_digest`** | 彻底去除肉身/生理模拟与越权写主库，统一升级为活人感行为闭环与全生态夜间提取总线 |
+| ✂️ 拆分精炼 | `ambient_context` → **`weather_sense`** + **`life_calendar`**；`media_bridge` → **`link_reader`** | 剥离不相关职责；原跑步/PC 本地活动暗线暂搁，QQ 表情包依个人习惯彻底移除 |
+| ⬆️ 升级池位 | **`emoji_tone`** | 确定走动态区轻量提示词 + `mood_climate` 联动，零内核改造、无需等 v0.3 |
+| ➡️ 转归内核 | `memory_extractor` | 移出 Mod 清单，转登记为内核原生改进项 **CC-09**（提纯源头剔除玩笑愿望 + 内核安全过期归档） |
+| ❌ 正式砍掉 | `subtext_radar` / `inside_joke_lexicon` / `soul_evolution` / `model_backends` / `visual_snapshot` / `voice_note` / `recent-sessions` | 分别因：收益微弱易误判、已被内核 `glossary` 覆盖、自动改人设易漂移、并入内核原生能力、违背零虚构生活底线、暂不需要 TTS 语音、与内核 `<recent_sessions>` 重复 |
 
 ---
 
-## 3. 每个 mod 开工前的硬约束（逐条过，缺一停手）
+## 三、施工前硬约束速查（细则见 `AGENTS.md` / `MOD_SPEC.md`）
 
-1. **默认关闭**：`config/mods/<name>.yaml` 的 `enabled` 默认 `false`；**关闭态零行为变更**（主链路输出逐字节一致，含 `system_instruction` 字节全等）。
-2. **零越界**：`app/` 现有文件**零 diff**；`git diff --name-only` 只含本 mod 白名单（`mods/<name>/`、`config/mods/<name>.yaml` 示例、`tests/` 中本 mod 专属单测）。
-3. **沙箱施工**：走 `<repo_root>/AGENTS.md` §6 worktree 六步；`<verify_cmd>` 用主仓库 `.venv` 绝对路径；连续 **2 轮全绿**。
-4. **失败隔离**：注入异常 → 主链路正常回复、进程不死、留 ERROR 日志（不得吞异常）。
-5. **不进静态头部**：mod 内容只出现在动态区。
-6. **锚点纪律**（主动型）：无锚点**零出站**；有锚点出站可追溯。
-7. **数据落位**：配置 → `config/mods/<name>.yaml`（无密钥）；数据 → `modsdata/<name>/`；**严禁**写 `memory/`、`data/`、仓库根其它位置。
-8. **快照义务**：无密钥、单文件 ≤ 20 MB、扩展名白名单内（`.md .txt .json .jsonl .yaml .yml .sqlite`）；需排除的缓存主动写 `snapshot_exclude`。
-9. **测试隔离**：`tmp_path` + Fake 注入，零真实网络 / LLM / embedding；`<verify_cmd>` 口径一字不改。
-10. **可回滚**：一行开关停用，停用后满足第 1 条。
-11. **需 L1 单独批的**（不得自行放行）：新增第三方依赖、网络出口白名单、写 `memory/` · `data/` 或主库（`memories` / `active_cursor_id`）的权限。
-
----
-
-## 4. 阻塞状态（截至 2026-12-12 20:45）
-
-| 项 | 状态 |
-| :--- | :--- |
-| **B5.1** mod 宿主骨架（挂钩 3 / 4 / 7 + 第 9 挂钩注册表） | ✅ 已合入主仓库 `473f5f6` |
-| **B5.2** 挂钩接线（1 / 2 / 5 / 6 / 8 + 第 9 挂钩接线 + capability 预留口） | ✅ 已合入主仓库 `4727856` |
-| **B5.3** QQ 入口接线 + symlink 用例去依赖化 | ✅ 已合入主仓库 `c6902dd`（1333 passed / 0 skipped） |
-| **v0.3 C0** 能力协商 | ✅ 已合入主仓库 `d2c73e6`（`requires` / `optional` / `set_capabilities` / `chat_rich` 并列契约） |
-| **C4'** 出站媒体管道 + 第 10 挂钩服务口 | ⛔ 未落地（池 B 前置） |
-| **池 A 13 个** | ✅ 宿主前置已全部满足 |
-| **标杆 M1–M4**（`human_state` / `mood_state` / `ambient_context` / `heartbeat_mind`） | ✅ **已合入主仓库**（首批 `da4eeeb`；**M4-R 心跳重做 + 四 mod 参数外置 `7cc0817`**：宿主后台模型口 + 点子池 + 模型自评分 + 分数线 7 + `params.yaml` + 椒江坐标 + 0–8 作息；1709 passed / 0 skipped；规格 `PLAN.md` §11.10.1 / §11.10.2） |
-| **池 B 4 个** | ⛔ 全部等 v0.3（C0 + C4'）+ L1 授权 |
-| `mods/` 实际内容 | 规范文档 5 份 + M1–M4 代码（4 包；每个 mod 自带 `params.py`，运行态参数在 `modsdata/<name>/params.yaml`，首次启动自动生成带注释模板）+ 4 个 `config/mods/*.example.yaml` + 4 个 `tests/test_mod_*.py`；出厂全部 `enabled: false` |
-
----
-
-## 5. 待裁决（影响排期）
-
-1. **`soul-evolution` 补丁注入位置**：动态区（不破缓存、每轮多花 token）vs 单开缓存段。**L1 倾向动态区**（与「静态头部锁死」红线一致）。
-2. **`voice-note` / `visual-snapshot`** 是否放开新依赖与外部 API（现行红线「零新增依赖」）。**L1 倾向维持红线**。
-3. ~~`media-bridge` 代读网络出口白名单~~ **`ambient-context` 天气白名单已批**（2026-12-12，Open-Meteo，见 `PLAN.md` §11.10.1-B）；`media-bridge` 代读白名单仍待裁决。
-4. **`sleep-consolidation` 写权限范围**（写 `memories` / 推进 `active_cursor_id` / 折叠高水位）—— 立项时单独批。
-5. **`memory-extractor` 写 / 删主库权限范围** —— 立项时单独批。
-6. **`emoji-tone`** 路线二选一（后处理 vs 挂钩 2 注入）+ 正式命名。
-
----
-
-## 6. 全局体验变化 Top 榜（跨池，仅供排期参考，**不改变梯队约束**）
-
-1. `human-state` ★★★★★ —— 回不回（池 A）
-2. `heartbeat-mind` ★★★★★ —— 会主动找你（池 A）
-3. `voice-note` ★★★★★ —— 能听（池 B，卡 TTS 授权）
-4. `media-bridge` ★★★★☆ —— 能聊视频 / 链接 + 表情包（池 B，卡网络白名单）
-5. `visual-snapshot` ★★★★☆ —— 能看（池 B，卡图像 API）
-6. `routine-keeper` ★★★★☆（池 A）
-7. `web-surfer` ★★★★☆（池 A，卡网络白名单）
-8. `ambient-context` ★★★☆☆（池 A）
-9. `mood-state` ★★★☆☆（池 A）
-10. `inside-joke-lexicon` ★★★☆☆（池 A）
-11. `sleep-consolidation` ★★★☆☆（池 A）
-12. `emoji-tone` ★★★☆☆（池 B）
-13. `subtext-radar` ★★☆☆☆（池 A）
-14. `shared-shelf` ★★☆☆☆（池 A）
-15. `soul-evolution` ★★☆☆☆（池 A）
-16. `memory-extractor` ★☆☆☆☆（池 A）
-17. `model-backends` ★☆☆☆☆（池 A）
-
-> **结论**：B5.2 一落地，池 A 13 个全部具备开工条件（波次 A1 的 4 个零前置可直接铺开）；
-> 体验收益最大的两个（`human-state`、`heartbeat-mind`）都在池 A —— **v0.2 收尾即可吃到**；
-> 模态质变的三个（`voice-note` / `media-bridge` / `visual-snapshot`）全在池 B，须等 v0.3 C0 + C4' 且各卡一项 L1 授权。
+1. **默认关闭 & 可回滚**：`config/mods/<name>.yaml` 默认 `enabled: false`，关闭态主链路输出与 `system_instruction` 逐字节一致。
+2. **严禁越界改内核**：Mod 施工批次 `app/` 零 diff；一切内核改造先按 [CORE_CHANGES.md](./CORE_CHANGES.md) 走独立内核批次。
+3. **沙箱与测试隔离**：走 worktree 沙箱 + `tmp_path` + Fake 注入，零真实网络/LLM/embedding，`<verify_cmd>` 连续 2 轮全绿。
+4. **行为与数据铁律**：严守零虚构编造、原则性与真实边界、双边视角同步、`fast_worker` 统一调用规范；数据只落 `modsdata/<name>/`，禁存密钥、单文件 ≤ 20 MB、仅用白名单扩展名。
