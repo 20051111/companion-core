@@ -17,7 +17,7 @@
 | [MOD_SPEC.md](./MOD_SPEC.md) | **Mod 技术与行为标准**（行为设计总则、挂钩权威签名、`fast_worker` 统一调用规范、快照义务、验收标准） |
 | [README.md](./README.md) | 本入口索引与单 Mod 文档标准 |
 
-> 旧版验证宿主用的 4 个初代标杆代码已归档至 `mods/old/`，仅作历史参考。
+> 旧版验证宿主用的 4 个初代标杆代码（`human_state` / `mood_state` / `ambient_context` / `heartbeat_mind`）已于 2026-12-14 从仓库删除，可从 Git 历史追溯；本目录不再包含任何旧版代码。
 > **排期口径**：产品梯队看 `MODLIST.md`，实际先做谁与何时开工看 `DEV_ORDER.md`。
 
 ---

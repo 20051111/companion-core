@@ -2,7 +2,7 @@
 
 > **v1.0 重构定稿（2026-12-14，合并取代原 `ROADMAP.md`）。**  
 > **权威分工**：本文件是新一代 **11 个定稿 Mod** 的唯一总清单与产品梯队入口；**实际开发先后、宿主前置 Gate 与分阶段交付顺序以 [DEV_ORDER.md](./DEV_ORDER.md) 为准**。单个 Mod 的行为设计、跨 Mod 联动与内核改造要求详见各自目录下的 `DESIGN.md` / `LINKAGE.md` / `CORE_CHANGES.md`，全局盘点见 [MOD_LINKAGE.md](./MOD_LINKAGE.md) 与 [CORE_CHANGES.md](./CORE_CHANGES.md)。
-> **旧实现归档**：v0.2 末期验证宿主用的 4 个初代标杆（`human_state` / `mood_state` / `ambient_context` / `heartbeat_mind`）已移至 `mods/old/` 归档，不再沿用；新一代 Mod 按本清单重构落地。  
+> **旧实现已删除**：v0.2 末期验证宿主用的 4 个初代标杆（`human_state` / `mood_state` / `ambient_context` / `heartbeat_mind`）已于 2026-12-14 **从仓库删除**（源码 / 测试 / `config/mods/*.example.yaml` 声明模板均不再存在），**可从 Git 历史追溯**；新一代 Mod 按本清单重构落地。  
 > **命名与授权**：目录名与标识符一律全小写下划线；排序 ≠ 授权，每个 Mod 施工仍须 L1 单独立项（白名单、网络出口、快照定级逐一确认）。
 
 ---
