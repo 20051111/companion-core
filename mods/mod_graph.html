@@ -1,0 +1,595 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Mod Architecture</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600&family=Roboto:wght@400;500&display=swap" rel="stylesheet" />
+<style>
+  :root {
+    --bg: #0d0e12;
+    --grid-dot: rgba(255, 255, 255, 0.05);
+    --grid-line: rgba(255, 255, 255, 0.02);
+    --node-fill: #15171d;
+    --node-fill-core: #181a22;
+    --rail-fill: #13151a;
+    --node-stroke: rgba(255, 255, 255, 0.11);
+    --node-stroke-core: rgba(185, 124, 255, 0.25);
+    --text: #e6e8ee;
+    --ref: #5ca8ff;
+    --trig: #b97cff;
+    --in: #34d399;
+    --out: #f59e0b;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: var(--bg);
+    background-image:
+      radial-gradient(circle at 10% 50%, rgba(52, 211, 153, 0.055), transparent 28%),
+      radial-gradient(circle at 90% 50%, rgba(245, 158, 11, 0.055), transparent 28%),
+      radial-gradient(circle at 46% 42%, rgba(92, 168, 255, 0.055), transparent 40%),
+      radial-gradient(circle at 58% 58%, rgba(185, 124, 255, 0.06), transparent 42%),
+      linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px),
+      radial-gradient(var(--grid-dot) 1px, transparent 1px);
+    background-size: 100% 100%, 100% 100%, 100% 100%, 100% 100%, 64px 64px, 64px 64px, 16px 16px;
+    background-position: 0 0, 0 0, 0 0, 0 0, 0 0, 0 0, 8px 8px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+    font-family: "Google Sans", "Product Sans", "Plus Jakarta Sans", "Inter", "Roboto", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+
+  svg#graph {
+    width: 100vw;
+    height: 100vh;
+    display: block;
+  }
+
+  .edge {
+    fill: none;
+    stroke-linecap: round;
+    transition: opacity 0.26s ease, stroke-width 0.26s ease, filter 0.26s ease;
+  }
+
+  .edge.in {
+    stroke: var(--in);
+    stroke-width: 1.25;
+    opacity: 0.27;
+  }
+
+  .edge.out {
+    stroke: var(--out);
+    stroke-width: 1.25;
+    opacity: 0.27;
+  }
+
+  .edge.ref {
+    stroke: var(--ref);
+    stroke-width: 1.6;
+    stroke-dasharray: 5 4;
+    opacity: 0.56;
+  }
+
+  .edge.trig {
+    stroke: var(--trig);
+    stroke-width: 1.8;
+    opacity: 0.72;
+  }
+
+  .edge.dim {
+    opacity: 0.045;
+  }
+
+  .edge.active.in {
+    opacity: 0.96;
+    stroke-width: 2.1;
+    filter: url(#glow-in);
+  }
+
+  .edge.active.out {
+    opacity: 0.96;
+    stroke-width: 2.1;
+    filter: url(#glow-out);
+  }
+
+  .edge.active.ref {
+    opacity: 0.98;
+    stroke-width: 2.3;
+    filter: url(#glow-ref);
+  }
+
+  .edge.active.trig {
+    opacity: 0.98;
+    stroke-width: 2.45;
+    filter: url(#glow-trig);
+  }
+
+  .edge-dot {
+    transition: opacity 0.26s ease;
+    pointer-events: none;
+  }
+
+  .edge-dot.dim {
+    opacity: 0.05;
+  }
+
+  .node {
+    cursor: pointer;
+    transition: opacity 0.26s ease;
+  }
+
+  .node.dim {
+    opacity: 0.2;
+  }
+
+  .node-shape {
+    fill: var(--node-fill);
+    stroke: var(--node-stroke);
+    stroke-width: 1.15;
+    transition: stroke 0.24s ease, fill 0.24s ease, filter 0.24s ease;
+  }
+
+  .node.core .node-shape {
+    fill: var(--node-fill-core);
+    stroke: var(--node-stroke-core);
+    stroke-width: 1.3;
+  }
+
+  .node.rail-in .node-shape {
+    fill: var(--rail-fill);
+    stroke: rgba(52, 211, 153, 0.34);
+    stroke-width: 1.35;
+  }
+
+  .node.rail-out .node-shape {
+    fill: var(--rail-fill);
+    stroke: rgba(245, 158, 11, 0.34);
+    stroke-width: 1.35;
+  }
+
+  .node-inner {
+    fill: none;
+    stroke: rgba(255, 255, 255, 0.045);
+    stroke-width: 0.85;
+    pointer-events: none;
+  }
+
+  .node-tick {
+    fill: rgba(255, 255, 255, 0.16);
+    pointer-events: none;
+  }
+
+  .node.core .node-tick { fill: rgba(185, 124, 255, 0.48); }
+  .node.sensor .node-tick { fill: rgba(92, 168, 255, 0.48); }
+  .node.rail-in .node-tick { fill: rgba(52, 211, 153, 0.55); }
+  .node.rail-out .node-tick { fill: rgba(245, 158, 11, 0.55); }
+
+  .node:hover .node-shape,
+  .node.active .node-shape {
+    fill: #1e212a;
+    stroke: rgba(255, 255, 255, 0.45);
+    filter: url(#node-shadow-active);
+  }
+
+  .node.core:hover .node-shape,
+  .node.core.active .node-shape {
+    stroke: rgba(196, 152, 255, 0.78);
+  }
+
+  .node.sensor:hover .node-shape,
+  .node.sensor.active .node-shape {
+    stroke: rgba(110, 182, 255, 0.78);
+  }
+
+  .node.rail-in:hover .node-shape,
+  .node.rail-in.active .node-shape {
+    stroke: rgba(52, 211, 153, 0.82);
+  }
+
+  .node.rail-out:hover .node-shape,
+  .node.rail-out.active .node-shape {
+    stroke: rgba(245, 158, 11, 0.82);
+  }
+
+  .node-label {
+    fill: var(--text);
+    font-size: 14px;
+    font-weight: 500;
+    letter-spacing: 0.015em;
+    text-anchor: middle;
+    dominant-baseline: central;
+    pointer-events: none;
+  }
+
+  .node.core .node-label {
+    font-size: 14.5px;
+    font-weight: 600;
+    fill: #f4f5f9;
+  }
+
+  .node.rail-in .node-label,
+  .node.rail-out .node-label {
+    font-size: 14.5px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    fill: #f1f3f8;
+  }
+</style>
+</head>
+<body>
+<svg id="graph" viewBox="0 0 1920 1040" preserveAspectRatio="xMidYMid meet">
+  <defs>
+    <filter id="glow-ref" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="3.2" result="blur" />
+      <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+    </filter>
+    <filter id="glow-trig" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="3.6" result="blur" />
+      <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+    </filter>
+    <filter id="glow-in" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="3.0" result="blur" />
+      <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+    </filter>
+    <filter id="glow-out" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="3.0" result="blur" />
+      <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+    </filter>
+    <filter id="node-shadow" x="-25%" y="-35%" width="150%" height="170%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.48" />
+    </filter>
+    <filter id="node-shadow-active" x="-30%" y="-40%" width="160%" height="180%">
+      <feDropShadow dx="0" dy="6" stdDeviation="12" flood-color="#8b5cf6" flood-opacity="0.24" />
+    </filter>
+
+    <marker id="arrow-ref" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.6 L 8.6 5 L 1 8.4 L 2.7 5 Z" fill="#5ca8ff" />
+    </marker>
+    <marker id="arrow-trig" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.4" markerHeight="6.4" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.8 5 L 1 8.5 L 2.8 5 Z" fill="#b97cff" />
+    </marker>
+    <marker id="arrow-in" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="5.6" markerHeight="5.6" orient="auto-start-reverse">
+      <path d="M 1 1.7 L 8.6 5 L 1 8.3 L 2.7 5 Z" fill="#34d399" />
+    </marker>
+    <marker id="arrow-out" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="5.6" markerHeight="5.6" orient="auto-start-reverse">
+      <path d="M 1 1.7 L 8.6 5 L 1 8.3 L 2.7 5 Z" fill="#f59e0b" />
+    </marker>
+  </defs>
+
+  <g id="backdrop-rings" opacity="0.2">
+    <circle cx="960" cy="520" r="265" fill="none" stroke="rgba(255,255,255,0.06)" stroke-width="0.8" stroke-dasharray="3 9" />
+    <circle cx="960" cy="520" r="450" fill="none" stroke="rgba(255,255,255,0.045)" stroke-width="0.8" stroke-dasharray="2 12" />
+    <circle cx="960" cy="520" r="640" fill="none" stroke="rgba(255,255,255,0.03)" stroke-width="0.8" />
+  </g>
+
+  <g id="bus-edges-layer"></g>
+  <g id="mod-edges-layer"></g>
+  <g id="nodes-layer"></g>
+</svg>
+
+<script>
+(() => {
+  const NS = "http://www.w3.org/2000/svg";
+
+  function toTitle(id) {
+    return id.split("_").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
+  }
+
+  const nodes = [
+    // Kernel boundary rails (left = input/history read, right = prompt inject / proactive output)
+    { id: "core_input",     x: 112,  y: 520, w: 128, h: 740, kind: "rail-in" },
+    { id: "core_output",    x: 1808, y: 520, w: 128, h: 740, kind: "rail-out" },
+
+    // Left wing: external perception & feeds
+    { id: "weather_sense",  x: 455,  y: 175, w: 174, h: 52, kind: "sensor" },
+    { id: "life_calendar",  x: 445,  y: 395, w: 168, h: 52, kind: "sensor" },
+    { id: "link_reader",    x: 450,  y: 625, w: 164, h: 52, kind: "sensor" },
+    { id: "web_surfer",     x: 460,  y: 850, w: 162, h: 52, kind: "sensor" },
+
+    // Center core hubs
+    { id: "sleep_rhythm",   x: 920,  y: 210, w: 174, h: 58, kind: "core" },
+    { id: "mind_spark",     x: 875,  y: 485, w: 166, h: 58, kind: "core" },
+    { id: "mood_climate",   x: 1235, y: 485, w: 174, h: 58, kind: "core" },
+    { id: "night_digest",   x: 870,  y: 775, w: 172, h: 58, kind: "core" },
+
+    // Right wing: applied & expressive modules
+    { id: "routine_keeper", x: 1435, y: 200, w: 180, h: 52, kind: "module" },
+    { id: "emoji_tone",     x: 1470, y: 395, w: 158, h: 52, kind: "module" },
+    { id: "shared_shelf",   x: 1410, y: 785, w: 168, h: 52, kind: "module" }
+  ];
+
+  // Mod-to-mod relations (ref = blue dashed, trig = purple solid)
+  const modEdges = [
+    // References
+    { from: "mood_climate",  to: "sleep_rhythm",   kind: "ref",  bend:  56 },
+    { from: "mood_climate",  to: "mind_spark",     kind: "ref",  bend:  50 },
+    { from: "mood_climate",  to: "emoji_tone",     kind: "ref",  bend:  26 },
+    { from: "sleep_rhythm",  to: "mind_spark",     kind: "ref",  bend: -46 },
+    { from: "sleep_rhythm",  to: "routine_keeper", kind: "ref",  bend: -24 },
+    { from: "sleep_rhythm",  to: "emoji_tone",     kind: "ref",  bend:  56 },
+    { from: "life_calendar", to: "sleep_rhythm",   kind: "ref",  bend: -56 },
+    { from: "life_calendar", to: "routine_keeper", kind: "ref",  bend: -255 },
+    { from: "shared_shelf",  to: "web_surfer",     kind: "ref",  bend: -148 },
+    { from: "night_digest",  to: "web_surfer",     kind: "ref",  bend: -26 },
+    { from: "link_reader",   to: "night_digest",   kind: "ref",  bend: -28 },
+    { from: "link_reader",   to: "web_surfer",     kind: "ref",  bend:  36 },
+
+    // Triggers
+    { from: "sleep_rhythm",  to: "mood_climate",   kind: "trig", bend:  58 },
+    { from: "sleep_rhythm",  to: "mind_spark",     kind: "trig", bend:  46 },
+    { from: "sleep_rhythm",  to: "night_digest",   kind: "trig", bend:  285 },
+    { from: "mind_spark",    to: "mood_climate",   kind: "trig", bend:  52 },
+    { from: "weather_sense", to: "mind_spark",     kind: "trig", bend:  42 },
+    { from: "life_calendar", to: "mind_spark",     kind: "trig", bend:  18 },
+    { from: "web_surfer",    to: "mind_spark",     kind: "trig", bend: -32 },
+    { from: "night_digest",  to: "life_calendar",  kind: "trig", bend:  48 },
+    { from: "night_digest",  to: "shared_shelf",   kind: "trig", bend: -28 }
+  ];
+
+  // Kernel input side (Core Input -> Mods reading user messages / conversation logs)
+  // Emoji Tone does not read conversation logs directly, so it is intentionally omitted.
+  const inputLinks = [
+    { to: "weather_sense",  railY: 185, archY: 175, side: "left" },
+    { to: "sleep_rhythm",   railY: 240, archY: 74,  side: "top" },
+    { to: "routine_keeper", railY: 295, archY: 42,  side: "top" },
+    { to: "life_calendar",  railY: 395, archY: 395, side: "left" },
+    { to: "mind_spark",     railY: 495, archY: 510, side: "left" },
+    { to: "mood_climate",   railY: 550, archY: 565, side: "bottom" },
+    { to: "link_reader",    railY: 625, archY: 625, side: "left" },
+    { to: "night_digest",   railY: 715, archY: 735, side: "left" },
+    { to: "shared_shelf",   railY: 775, archY: 960, side: "bottom" },
+    { to: "web_surfer",     railY: 850, archY: 850, side: "left" }
+  ];
+
+  // Kernel output side (Mods injecting dynamic prompt blocks / proactive output -> Core Output)
+  const outputLinks = [
+    { from: "weather_sense",  railY: 175, archY: 38,  side: "top" },
+    { from: "sleep_rhythm",   railY: 225, archY: 82,  side: "top" },
+    { from: "routine_keeper", railY: 275, archY: 200, side: "right" },
+    { from: "emoji_tone",     railY: 395, archY: 395, side: "right" },
+    { from: "mood_climate",   railY: 485, archY: 485, side: "right" },
+    { from: "mind_spark",     railY: 545, archY: 605, side: "bottom" },
+    { from: "life_calendar",  railY: 605, archY: 650, side: "bottom" },
+    { from: "link_reader",    railY: 665, archY: 695, side: "bottom" },
+    { from: "shared_shelf",   railY: 765, archY: 785, side: "right" },
+    { from: "night_digest",   railY: 825, archY: 912, side: "bottom" },
+    { from: "web_surfer",     railY: 875, archY: 985, side: "bottom" }
+  ];
+
+  const nodeMap = new Map(nodes.map(n => [n.id, n]));
+  const busEdgesLayer = document.getElementById("bus-edges-layer");
+  const modEdgesLayer = document.getElementById("mod-edges-layer");
+  const nodesLayer = document.getElementById("nodes-layer");
+
+  function el(tag, attrs = {}) {
+    const node = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    return node;
+  }
+
+  function boundaryPoint(node, tx, ty, pad = 6) {
+    const dx = tx - node.x;
+    const dy = ty - node.y;
+    if (dx === 0 && dy === 0) return { x: node.x, y: node.y };
+    const hw = node.w / 2 + pad;
+    const hh = node.h / 2 + pad;
+    const sx = dx !== 0 ? hw / Math.abs(dx) : Infinity;
+    const sy = dy !== 0 ? hh / Math.abs(dy) : Infinity;
+    const t = Math.min(sx, sy);
+    return { x: node.x + dx * t, y: node.y + dy * t };
+  }
+
+  function anchorSide(node, side, pad = 6) {
+    if (side === "left")   return { x: node.x - node.w / 2 - pad, y: node.y };
+    if (side === "right")  return { x: node.x + node.w / 2 + pad, y: node.y };
+    if (side === "top")    return { x: node.x, y: node.y - node.h / 2 - pad };
+    if (side === "bottom") return { x: node.x, y: node.y + node.h / 2 + pad };
+    return { x: node.x, y: node.y };
+  }
+
+  function chamferPath(x, y, w, h, c) {
+    const l = x - w / 2, r = x + w / 2, t = y - h / 2, b = y + h / 2;
+    return [
+      `M ${l + c} ${t}`, `L ${r - c} ${t}`, `L ${r} ${t + c}`, `L ${r} ${b - c}`,
+      `L ${r - c} ${b}`, `L ${l + c} ${b}`, `L ${l} ${b - c}`, `L ${l} ${t + c}`, "Z"
+    ].join(" ");
+  }
+
+  function hexPillPath(x, y, w, h, tip) {
+    const l = x - w / 2, r = x + w / 2, t = y - h / 2, b = y + h / 2;
+    return [
+      `M ${l + tip} ${t}`, `L ${r - tip} ${t}`, `L ${r} ${y}`,
+      `L ${r - tip} ${b}`, `L ${l + tip} ${b}`, `L ${l} ${y}`, "Z"
+    ].join(" ");
+  }
+
+  const allEdgeRecords = [];
+
+  // 1. Render Core Input -> Mod curves (emerald green)
+  const railIn = nodeMap.get("core_input");
+  const railInRight = railIn.x + railIn.w / 2 + 4;
+  inputLinks.forEach((link) => {
+    const target = nodeMap.get(link.to);
+    const start = { x: railInRight, y: link.railY };
+    const end = anchorSide(target, link.side, 7);
+    let d;
+    if (link.side === "left") {
+      const c1x = start.x + (end.x - start.x) * 0.42;
+      const c2x = start.x + (end.x - start.x) * 0.62;
+      d = `M ${start.x.toFixed(1)} ${start.y.toFixed(1)} C ${c1x.toFixed(1)} ${link.archY.toFixed(1)}, ${c2x.toFixed(1)} ${end.y.toFixed(1)}, ${end.x.toFixed(1)} ${end.y.toFixed(1)}`;
+    } else {
+      const c1x = start.x + 150;
+      const c2x = end.x - 160;
+      d = `M ${start.x.toFixed(1)} ${start.y.toFixed(1)} C ${c1x.toFixed(1)} ${link.archY.toFixed(1)}, ${c2x.toFixed(1)} ${link.archY.toFixed(1)}, ${end.x.toFixed(1)} ${end.y.toFixed(1)}`;
+    }
+    const path = el("path", {
+      class: "edge in",
+      d,
+      "marker-end": "url(#arrow-in)"
+    });
+    const dot = el("circle", {
+      class: "edge-dot", cx: start.x.toFixed(1), cy: start.y.toFixed(1),
+      r: 2.4, fill: "#34d399", opacity: 0.6
+    });
+    busEdgesLayer.appendChild(path);
+    busEdgesLayer.appendChild(dot);
+    allEdgeRecords.push({ from: "core_input", to: link.to, path, dot });
+  });
+
+  // 2. Render Mod -> Core Output curves (warm amber)
+  const railOut = nodeMap.get("core_output");
+  const railOutLeft = railOut.x - railOut.w / 2 - 7;
+  outputLinks.forEach((link) => {
+    const source = nodeMap.get(link.from);
+    const start = anchorSide(source, link.side, 4);
+    const end = { x: railOutLeft, y: link.railY };
+    let d;
+    if (link.side === "right") {
+      const c1x = start.x + (end.x - start.x) * 0.38;
+      const c2x = start.x + (end.x - start.x) * 0.58;
+      d = `M ${start.x.toFixed(1)} ${start.y.toFixed(1)} C ${c1x.toFixed(1)} ${start.y.toFixed(1)}, ${c2x.toFixed(1)} ${link.archY.toFixed(1)}, ${end.x.toFixed(1)} ${end.y.toFixed(1)}`;
+    } else {
+      const c1x = start.x + 160;
+      const c2x = end.x - 150;
+      d = `M ${start.x.toFixed(1)} ${start.y.toFixed(1)} C ${c1x.toFixed(1)} ${link.archY.toFixed(1)}, ${c2x.toFixed(1)} ${link.archY.toFixed(1)}, ${end.x.toFixed(1)} ${end.y.toFixed(1)}`;
+    }
+    const path = el("path", {
+      class: "edge out",
+      d,
+      "marker-end": "url(#arrow-out)"
+    });
+    const dot = el("circle", {
+      class: "edge-dot", cx: start.x.toFixed(1), cy: start.y.toFixed(1),
+      r: 2.3, fill: "#f59e0b", opacity: 0.6
+    });
+    busEdgesLayer.appendChild(path);
+    busEdgesLayer.appendChild(dot);
+    allEdgeRecords.push({ from: link.from, to: "core_output", path, dot });
+  });
+
+  // 3. Render Mod-to-Mod curves (blue ref / purple trig)
+  modEdges.forEach((edge) => {
+    const a = nodeMap.get(edge.from);
+    const b = nodeMap.get(edge.to);
+    const mx = (a.x + b.x) / 2;
+    const my = (a.y + b.y) / 2;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len;
+    const ny = dx / len;
+    const cx = mx + nx * edge.bend;
+    const cy = my + ny * edge.bend;
+
+    const start = boundaryPoint(a, cx, cy, 4);
+    const end = boundaryPoint(b, cx, cy, 7);
+
+    const path = el("path", {
+      class: `edge ${edge.kind}`,
+      d: `M ${start.x.toFixed(1)} ${start.y.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${end.x.toFixed(1)} ${end.y.toFixed(1)}`,
+      "marker-end": edge.kind === "ref" ? "url(#arrow-ref)" : "url(#arrow-trig)"
+    });
+    const dot = el("circle", {
+      class: "edge-dot",
+      cx: start.x.toFixed(1),
+      cy: start.y.toFixed(1),
+      r: 2.3,
+      fill: edge.kind === "ref" ? "#5ca8ff" : "#b97cff",
+      opacity: edge.kind === "ref" ? 0.7 : 0.85
+    });
+    modEdgesLayer.appendChild(path);
+    modEdgesLayer.appendChild(dot);
+    allEdgeRecords.push({ from: edge.from, to: edge.to, path, dot });
+  });
+
+  // 4. Render all 2D geometric nodes
+  const nodeEls = new Map();
+  nodes.forEach((n) => {
+    const g = el("g", { class: `node ${n.kind}`, "data-id": n.id, filter: "url(#node-shadow)" });
+
+    let shape, inner;
+    if (n.kind === "rail-in" || n.kind === "rail-out") {
+      shape = el("path", { class: "node-shape", d: chamferPath(n.x, n.y, n.w, n.h, 18) });
+      inner = el("path", { class: "node-inner", d: chamferPath(n.x, n.y, n.w - 10, n.h - 10, 14) });
+    } else if (n.kind === "core") {
+      shape = el("path", { class: "node-shape", d: chamferPath(n.x, n.y, n.w, n.h, 13) });
+      inner = el("path", { class: "node-inner", d: chamferPath(n.x, n.y, n.w - 9, n.h - 9, 9) });
+    } else if (n.kind === "sensor") {
+      shape = el("path", { class: "node-shape", d: hexPillPath(n.x, n.y, n.w, n.h, 16) });
+      inner = el("path", { class: "node-inner", d: hexPillPath(n.x, n.y, n.w - 10, n.h - 9, 13) });
+    } else {
+      shape = el("rect", {
+        class: "node-shape",
+        x: n.x - n.w / 2, y: n.y - n.h / 2, width: n.w, height: n.h, rx: 12, ry: 12
+      });
+      inner = el("rect", {
+        class: "node-inner",
+        x: n.x - n.w / 2 + 4.5, y: n.y - n.h / 2 + 4.5, width: n.w - 9, height: n.h - 9, rx: 8.5, ry: 8.5
+      });
+    }
+
+    g.appendChild(shape);
+    g.appendChild(inner);
+
+    if (n.kind === "rail-in" || n.kind === "rail-out") {
+      g.appendChild(el("circle", { class: "node-tick", cx: n.x, cy: n.y - n.h / 2 + 22, r: 2.5 }));
+      g.appendChild(el("circle", { class: "node-tick", cx: n.x, cy: n.y + n.h / 2 - 22, r: 2.5 }));
+    } else {
+      const tickOffset = n.kind === "sensor" ? n.w / 2 - 12 : n.w / 2 - 9;
+      g.appendChild(el("circle", { class: "node-tick", cx: n.x - tickOffset, cy: n.y, r: 2 }));
+      g.appendChild(el("circle", { class: "node-tick", cx: n.x + tickOffset, cy: n.y, r: 2 }));
+    }
+
+    const label = el("text", { class: "node-label", x: n.x, y: n.y });
+    label.textContent = toTitle(n.id);
+    g.appendChild(label);
+
+    nodesLayer.appendChild(g);
+    nodeEls.set(n.id, g);
+
+    g.addEventListener("mouseenter", () => focusNode(n.id));
+    g.addEventListener("mouseleave", clearFocus);
+  });
+
+  function focusNode(id) {
+    const connected = new Set([id]);
+    allEdgeRecords.forEach(({ from, to, path, dot }) => {
+      const hit = from === id || to === id;
+      path.classList.toggle("active", hit);
+      path.classList.toggle("dim", !hit);
+      dot.classList.toggle("dim", !hit);
+      if (hit) {
+        connected.add(from);
+        connected.add(to);
+      }
+    });
+    nodeEls.forEach((g, nid) => {
+      g.classList.toggle("active", nid === id);
+      g.classList.toggle("dim", !connected.has(nid));
+    });
+  }
+
+  function clearFocus() {
+    allEdgeRecords.forEach(({ path, dot }) => {
+      path.classList.remove("active", "dim");
+      dot.classList.remove("dim");
+    });
+    nodeEls.forEach((g) => g.classList.remove("active", "dim"));
+  }
+})();
+</script>
+</body>
+</html>
