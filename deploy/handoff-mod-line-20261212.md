@@ -1,5 +1,10 @@
 # 断点日志 · Mod 开发线 · 2026-12-12 21:00
 
+> ## ⚠️ 已废弃 · 不可执行
+> **本文件描述的四个初代 mod（`human_state` / `mood_state` / `ambient_context` / `heartbeat_mind`）已于 2026-12-14 从仓库删除**，其源码、测试与 `config/mods/*.example.yaml` 声明模板均不再存在。
+> 文中所有 `cp config/mods/<name>.example.yaml …`、开关组合、`modsdata/<name>/…` 观测步骤**均不可执行**，仅作历史记录（代码可从 Git 历史追溯）。
+> 当前有效的 Mod 清单与开发顺序见 `mods/MODLIST.md` / `mods/DEV_ORDER.md`。
+
 > **给接手人**：读完这一页就能继续。所有结论都以主仓库当前状态为准（HEAD `dc3bd50`），不依赖任何会话记忆。
 > **层级自判**：新会话默认 L1。要继续施工就按 `~/.pi/agent/AGENTS.md` 三层流水线拉 L2；要实测就按 §5 手动开。
 

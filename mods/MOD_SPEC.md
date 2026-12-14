@@ -162,7 +162,7 @@
 | **模板生成** | 文件不存在 → mod 用默认值**原子写出一份带中文注释的模板**（每键上方一行 `# 说明（默认 X）`），并使用默认值。 |
 | **容错** | 只接受已知键；未知键 → 忽略 + 1 条 WARNING；类型 / 范围不符 → 该键回退默认 + 1 条 WARNING；文件损坏 → 全部回退默认；**任何情况不抛异常**。 |
 | **快照** | `.yaml` 在扩展名白名单内、体积极小、**禁密钥** → L0 必收，不写 `snapshot_exclude`。 |
-| **当前落地** | `heartbeat_mind`（11 键：`send_threshold`=7 / `min_ideas`=5 / `min_outbound_gap_sec`=21600 …）· `human_state`（5 键：睡眠 0–8 / 熬夜 0–6 / 静默 5400s）· `ambient_context`（7 键：`lat`=28.68 / `lon`=121.44 椒江 / 天气 TTL 900s …）· `mood_state`（16 键）。 |
+| **历史说明（已删除）** | 上述参数外置机制最初由四个初代标杆 mod 落地验证：`heartbeat_mind`（11 键：`send_threshold`=7 / `min_ideas`=5 / `min_outbound_gap_sec`=21600 …）· `human_state`（5 键：睡眠 0–8 / 熬夜 0–6 / 静默 5400s）· `ambient_context`（7 键：`lat`=28.68 / `lon`=121.44 椒江 / 天气 TTL 900s …）· `mood_state`（16 键）。**这四个 mod 已于 2026-12-14 删除，仓库中不再存在，代码与参数口径仅可从 Git 历史追溯**；机制本身（`modsdata/<name>/params.yaml`）对新一代 Mod 继续有效。 |
 
 ### 3.5 宿主侧限制与开关（mod 必须知道的硬约束）
 
