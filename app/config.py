@@ -47,6 +47,7 @@ class ModelsCfg:
     disable_thinking_kwargs: bool
     embedding: str
     main_chat_input: tuple[str, ...] = ("image", "audio")
+    main_chat_thinking_effort: str = "low"
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +116,7 @@ class LoggingCfg:
     format: str
     file: str
     turn_diagnostics: bool = False
+    reasoning_debug: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +141,8 @@ class OutputCfg:
     drop_cjk_inner_spaces: bool = False
     drop_trailing_reminder: bool = False
     strip_rich_media: bool = False
+    bubble_whitelist: bool = True
+    meta_guard: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,6 +285,8 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
                 raise ConfigError(f"{path}: must start with ws:// or wss://")
         if path == "models.main_chat_protocol" and value not in ("google", "openai"):
             raise ConfigError(f"{path}: must be 'google' or 'openai'")
+        if path == "models.main_chat_thinking_effort" and value not in ("none", "low", "medium", "high"):
+            raise ConfigError(f"{path}: must be 'none', 'low', 'medium' or 'high'")
         if path == "fallback.protocol" and value not in ("openai", "google"):
             raise ConfigError(f"{path}: must be 'openai' or 'google'")
         if path == "logging.level":

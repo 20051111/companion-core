@@ -18,7 +18,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from app.cli_chat import build_snapshot_service, format_evict, format_history, format_prompt, format_search, format_stats
 from app.commands import CommandRegistry, CommandSpec, build_default_registry
-from app.core import CoreError, split_bubbles
+from app.core import CoreError, is_meta_bubble, split_bubbles
 from app.llm import LLMError
 from app.rawlog import RawLogError
 from app.session import TurnCoordinator
@@ -410,8 +410,14 @@ class QQGateway:
             return
         qq = self._cfg.qq
         try:
+            # B6 last line of defence: the core already filtered guarded replies, but a bubble
+            # that still carries internal-narration markers must never reach the protocol side.
+            bubbles = [bubble for bubble in split_bubbles(raw) if not is_meta_bubble(bubble)]
+            if not bubbles:
+                logger.error("all outgoing bubbles were dropped by the meta guard; nothing sent")
+                return
             with self._ws_lock:
-                for index, bubble in enumerate(split_bubbles(raw)):
+                for index, bubble in enumerate(bubbles):
                     if index:
                         delay = min(qq.reply_delay_max, qq.reply_delay_base + qq.reply_delay_per_char * len(bubble))
                         delay *= 1 + (self._rng.random() - 0.5) * 0.4

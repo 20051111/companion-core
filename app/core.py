@@ -22,6 +22,14 @@ _PROMPT_TAGS = ("soul", "user_profile", "recalled_memories", "turn_context")
 _REMINDER_PREFIXES = ("早点", "快去", "赶紧", "多穿", "回来跟我说", "回来再", "说一声", "跟我汇报", "回来汇报")
 _CJK_INNER_SPACES = re.compile(r"(?<=[\u4e00-\u9fff])[ \u3000]+(?=[\u4e00-\u9fff])")
 
+_THINK_CLOSE = re.compile(r"</think\s*>", re.IGNORECASE)
+# Recognize malformed bubble markup too: it must not trigger the legacy fallback.
+_BUBBLE_TAG = re.compile(r"<(?:(?P<open>bubble>)|(?P<close>/bubble>)|\s*/?\s*bubble\b)", re.IGNORECASE)
+_META_BUBBLE = re.compile(
+    r"(?a:\b(?:turn_context|system_instruction)\b)|生成回复|待回复|让我看看历史|<\s*/?\s*think\b",
+    re.IGNORECASE,
+)
+
 # Rich-media stripping (output.strip_rich_media). Markdown images keep their alt text; HTML
 # media tags go away whole. Plain links, other HTML tags and Markdown tables are never matched.
 _HTML_TAG_BODY = r"(?:[^>\"']|\"[^\"]*\"|'[^']*')*"
@@ -97,6 +105,59 @@ def sanitize_reply(text: str, output_cfg: OutputCfg) -> str:
     return "|||".join(bubbles)
 
 
+def is_meta_bubble(text: str) -> bool:
+    """Check one outgoing bubble for high-specificity internal narration markers."""
+    return _META_BUBBLE.search(text) is not None
+
+
+def parse_guarded_reply(text: str, output_cfg: OutputCfg) -> str | None:
+    """Return safe reply text, or None when the turn was polluted and must be retried.
+
+    Only call in guarded mode; neither output debug switch can bypass these checks.
+    The result is already cleaned and ready for storage and legacy splitting.
+
+    ``None`` means the turn yielded no safe bubble at all (reasoning residue, malformed or
+    empty tags, or every bubble carrying internal-narration markers). In guarded mode that
+    is treated as pollution: the caller re-asks the turn once and sends nothing if it recurs.
+    """
+    tail_start = 0
+    for close in _THINK_CLOSE.finditer(text):
+        tail_start = close.end()
+    if tail_start:
+        text = text[tail_start:]
+        if not text.strip():
+            return None  # Nothing but reasoning residue survived the truncation.
+
+    bodies: list[str] = []
+    body_start: int | None = None
+    for tag in _BUBBLE_TAG.finditer(text):
+        if tag.group("open") and body_start is None:
+            body_start = tag.end()
+        elif tag.group("close") and body_start is not None:
+            bodies.append(text[body_start:tag.start()])
+            body_start = None
+        else:
+            return None  # Malformed, nested, or unmatched bubble markup.
+    if body_start is not None:
+        return None
+
+    if bodies:
+        # Padding keeps literal boundary pipes from merging into the separator.
+        text = " ||| ".join(bodies)
+    else:
+        logger.warning("Guarded reply has no bubble tags; using legacy bubble splitting")
+
+    cleaned = sanitize_reply(text, output_cfg)
+    bubbles = split_bubbles(cleaned)
+    safe = [bubble for bubble in bubbles if not is_meta_bubble(bubble)]
+    if not safe:
+        return None
+    if not bodies and len(safe) == len(bubbles):
+        return cleaned
+    separator = " ||| " if any(bubble.startswith("|") or bubble.endswith("|") for bubble in safe) else "|||"
+    return separator.join(safe)
+
+
 class CompanionCore:
     def __init__(
         self,
@@ -134,6 +195,10 @@ class CompanionCore:
         self._consecutive_main_failures = 0
         self._monotonic = monotonic if monotonic is not None else time.monotonic
         self._rich_request: tuple[dict, ...] = ()
+        # B6 (方案 A): the four output guards exist only while main-chat thinking is on.
+        # ``none`` keeps the legacy reply path byte-for-byte; the two output debug switches
+        # can never bypass the guards while this flag is true.
+        self._guarded = getattr(getattr(config, "models", None), "main_chat_thinking_effort", "none") != "none"
 
     def capabilities(self) -> frozenset[str]:
         """Main-model + fallback intersection consumed by ModHost (``requires`` / ``optional``)."""
@@ -240,14 +305,49 @@ class CompanionCore:
                 logger.error("Fallback switch notice could not be displayed")
         return self._chat_rich_fallback(ctx, fallback)
 
+    def _guarded_call(self, call: Callable[[], str]) -> str:
+        """Run one model call and, in guarded mode, extract the safe reply (retrying once).
+
+        A polluted turn is re-asked exactly once. The retry is a re-ask of the *same* turn,
+        so it must not perturb fallback accounting, and it never re-appends a user row.
+        """
+        reply = call()
+        if not self._guarded or not isinstance(reply, str):
+            # Non-string replies keep their existing RawLog error path.
+            return reply
+        safe = parse_guarded_reply(reply, self.config.output)
+        if safe is not None:
+            return safe
+        logger.warning("Guarded reply was fully polluted; retrying the turn once")
+        state = (self._consecutive_main_failures, self.fallback_active)
+        try:
+            retried = call()
+        finally:
+            self._consecutive_main_failures, self.fallback_active = state
+        safe = parse_guarded_reply(retried, self.config.output)
+        if safe is None:
+            logger.error("Guarded reply still polluted after one retry; nothing will be sent")
+            raise CoreError("reply rejected by output guard")
+        return safe
+
+    def _finalize_reply(self, reply: str) -> str:
+        """Clean a reply that reaches storage, guarding it first when markup is present."""
+        if self._guarded and (_BUBBLE_TAG.search(reply) or _THINK_CLOSE.search(reply)):
+            safe = parse_guarded_reply(reply, self.config.output)
+            if safe is None:
+                logger.error("Guarded reply was polluted at commit time; nothing will be stored")
+                raise CoreError("reply rejected by output guard")
+            return safe
+        return sanitize_reply(reply, self.config.output)
+
     def handle_turn(self, text: str, media: list | None = None) -> list[str]:
         try:
             self.raw_log.append("user", text, media_refs=media)
             prompt = self.context_builder.build(text)
-            reply = self._chat(prompt)
+            reply = self._guarded_call(lambda: self._chat(prompt))
             # Leave invalid return types to RawLog so its existing error path stays intact.
             if isinstance(reply, str):
-                reply = sanitize_reply(reply, self.config.output)
+                reply = self._finalize_reply(reply)
             self.raw_log.append("assistant", reply)
         except (RawLogError, ContextBuildError, RetrievalError, StoreError) as exc:
             raise CoreError(str(exc)) from exc
@@ -289,8 +389,8 @@ class CompanionCore:
             raise CoreError("turn cancelled")
         try:
             if self._rich_request:
-                return self._chat_rich(ctx)
-            return self._chat(ctx)
+                return self._guarded_call(lambda: self._chat_rich(ctx))
+            return self._guarded_call(lambda: self._chat(ctx))
         except LLMError as exc:
             raise CoreError(str(exc)) from exc
 
@@ -300,7 +400,7 @@ class CompanionCore:
         """写入清洗后的助手回复并同步补记延后的访问统计，不检查取消。"""
         self._last_prompt = ctx
         if isinstance(reply, str):
-            reply = sanitize_reply(reply, self.config.output)
+            reply = self._finalize_reply(reply)
         try:
             # C1 only exposes the landing slot: refs are forwarded untouched and validated
             # (including Base64 rejection) by RawLog before anything reaches the log file.

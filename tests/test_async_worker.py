@@ -46,6 +46,8 @@ def _warnings(caplog):
 def local_core(example_yaml_path, tmp_path, monkeypatch):
     cfg = load_config(example_yaml_path, repo_root=tmp_path)
     cfg = replace(cfg, purify_backend=replace(cfg.purify_backend, max_attempts=1))
+    # B6 (方案 A): pin the legacy reply path; guarded mode is covered by test_reply_boundary.py.
+    cfg = replace(cfg, models=replace(cfg.models, main_chat_thinking_effort="none"))
     profiles = Path(cfg.paths.memory_dir)
     profiles.mkdir()
     (profiles / "SOUL.md").write_text("静态角色", encoding="utf-8")

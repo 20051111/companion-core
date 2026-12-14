@@ -63,6 +63,8 @@ def _build_core(tmp_path, replies, *, client_type=RecordingClient, **client_kwar
     (profiles / "USER.md").write_text("静态档案", encoding="utf-8")
     template = Path(__file__).resolve().parents[1] / "config.example.yaml"
     cfg = load_config(template, repo_root=tmp_path)
+    # B6 (方案 A): pin the legacy reply path; guarded mode is covered by test_reply_boundary.py.
+    cfg = replace(cfg, models=replace(cfg.models, main_chat_thinking_effort="none"))
     raw_log = RawLog(profiles / "raw_logs.jsonl", clock=_clock)
     embedder = FakeEmbedder(8)
     client = client_type(replies, **client_kwargs)
