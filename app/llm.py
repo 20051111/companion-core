@@ -17,6 +17,14 @@ logger = logging.getLogger(__name__)
 NON_RETRYABLE_KINDS = frozenset({"auth", "quota", "region", "not_found"})
 
 
+class LLMError(Exception):
+    """聊天客户端层错误。"""
+
+    def __init__(self, message: str, *, kind: str = "") -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
 def _validate_media(media: Sequence[dict]) -> tuple[dict, ...]:
     if not isinstance(media, Sequence) or isinstance(media, (str, bytes, bytearray, memoryview)):
         raise LLMError("media must be a sequence of dictionaries")
@@ -49,14 +57,6 @@ def _data_uri(item: dict) -> str:
     import base64
 
     return "data:" + item["mime"] + ";base64," + base64.b64encode(item["data"]).decode("ascii")
-
-
-class LLMError(Exception):
-    """聊天客户端层错误。"""
-
-    def __init__(self, message: str, *, kind: str = "") -> None:
-        super().__init__(message)
-        self.kind = kind
 
 
 @runtime_checkable
