@@ -71,7 +71,31 @@ class ChatMessage:
     text: str
 
 
-class GeminiClient:
+_THINKING_BUDGETS = {"none": 0, "low": 1024, "medium": 4096, "high": 8192}
+
+
+class _MainChatOptions:
+    # None means unbound (e.g. a worker); "none" explicitly disables main-chat thinking.
+    _main_chat_effort: str | None = None
+    _reasoning_debug: bool = False
+
+    def configure_main_chat(self, *, thinking_effort: str, reasoning_debug: bool) -> None:
+        if not isinstance(thinking_effort, str) or thinking_effort not in _THINKING_BUDGETS:
+            raise ConfigError("models.main_chat_thinking_effort: expected none, low, medium or high")
+        if not isinstance(reasoning_debug, bool):
+            raise ConfigError("logging.reasoning_debug: expected a boolean")
+        self._main_chat_effort = thinking_effort
+        self._reasoning_debug = reasoning_debug
+
+    def _require_text(self, text: str | None) -> str:
+        if not isinstance(text, str):
+            # Let the guarded caller distinguish absent output from transport failures.
+            guarded = self._main_chat_effort not in (None, "none")
+            raise LLMError("empty response", kind="empty_response" if guarded else "")
+        return text
+
+
+class GeminiClient(_MainChatOptions):
     def __init__(
         self,
         *,
@@ -102,53 +126,31 @@ class GeminiClient:
         return self._capabilities
 
     def chat(self, *, system_instruction: str, history: list[dict], user_text: str) -> str:
-        try:
-            from google.genai import types as gt
+        return self.chat_rich(
+            system_instruction=system_instruction, history=history, user_text=user_text, media=(),
+        )
 
-            contents = [
-                gt.Content(
-                    role="model" if message["role"] == "assistant" else "user",
-                    parts=[gt.Part(text=message["text"])],
-                )
-                for message in history
-            ]
-            contents.append(gt.Content(role="user", parts=[gt.Part(text=user_text)]))
+    def _response_text(self, response: Any) -> str:
+        candidates = getattr(response, "candidates", None)
+        if candidates:
+            content = getattr(candidates[0], "content", None)
+            parts = getattr(content, "parts", None)
+        else:
+            parts = getattr(response, "parts", None)
+        if parts is None:
+            # Legacy SDK stubs expose only .text. Never use it after filtering parts.
+            return self._require_text(getattr(response, "text", None))
 
-            if self._client is None:
-                factory = self._client_factory
-                if factory is None:
-                    from google.genai import Client
-
-                    factory = Client
-                kwargs: dict[str, Any] = {"api_key": self.api_key}
-                if self.endpoint:
-                    kwargs["http_options"] = {"base_url": self.endpoint}
-                self._client = factory(**kwargs)
-
-            request = dict(
-                model=self.model,
-                contents=contents,
-                config=gt.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    thinking_config=gt.ThinkingConfig(thinking_budget=0, include_thoughts=False),
-                ),
-            )
-            for attempt in range(3):
-                try:
-                    response = self._client.models.generate_content(**request)
-                except Exception as exc:
-                    message = str(exc)
-                    if attempt == 2 or ("503" not in message and "UNAVAILABLE" not in message):
-                        raise
-                    self._sleep(2.0 ** attempt + self._random_uniform(0, 0.5))
-                else:
-                    break
-        except Exception as exc:
-            raise LLMError(f"gemini call failed: {exc}") from exc
-        text = response.text
-        if text is None:
-            raise LLMError("empty response")
-        return text
+        visible = []
+        for part in parts:
+            if getattr(part, "thought", False):
+                if self._reasoning_debug:
+                    logger.debug("Gemini thought: %s", getattr(part, "text", None))
+                continue
+            text = getattr(part, "text", None)
+            if isinstance(text, str):
+                visible.append(text)
+        return self._require_text("".join(visible) if visible else None)
 
     def chat_rich(
         self, *, system_instruction: str, history: list[dict], user_text: str,
@@ -188,7 +190,10 @@ class GeminiClient:
                 contents=contents,
                 config=gt.GenerateContentConfig(
                     system_instruction=system_instruction,
-                    thinking_config=gt.ThinkingConfig(thinking_budget=0, include_thoughts=False),
+                    thinking_config=gt.ThinkingConfig(
+                        thinking_budget=_THINKING_BUDGETS[self._main_chat_effort or "none"],
+                        include_thoughts=False,
+                    ),
                 ),
             )
             for attempt in range(3):
@@ -203,13 +208,10 @@ class GeminiClient:
                     break
         except Exception as exc:
             raise LLMError(f"gemini call failed: {exc}") from exc
-        text = response.text
-        if text is None:
-            raise LLMError("empty response")
-        return text
+        return self._response_text(response)
 
 
-class OpenAICompatClient:
+class OpenAICompatClient(_MainChatOptions):
     def __init__(
         self,
         *,
@@ -252,24 +254,20 @@ class OpenAICompatClient:
             self._client = factory(**kwargs)
         return self._client
 
+    def _thinking_kwargs(self) -> dict[str, Any]:
+        if self._main_chat_effort is None:
+            if self.thinking_effort is not None:
+                return {"reasoning_effort": self.thinking_effort}
+            if not self.disable_thinking_kwargs:
+                return {}
+        elif self._main_chat_effort != "none":
+            return {"reasoning_effort": self._main_chat_effort}
+        return {"reasoning_effort": "none", "extra_body": {"thinking": {"type": "disabled"}}}
+
     def chat(self, *, system_instruction: str, history: list[dict], user_text: str) -> str:
-        messages = [{"role": "system", "content": system_instruction}]
-        messages.extend({"role": message["role"], "content": message["text"]} for message in history)
-        messages.append({"role": "user", "content": user_text})
-        kwargs: dict[str, Any] = {"model": self.model, "messages": messages}
-        if self.thinking_effort is not None:
-            kwargs["reasoning_effort"] = self.thinking_effort
-        elif self.disable_thinking_kwargs:
-            kwargs["reasoning_effort"] = "none"
-            kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
-        try:
-            response = self._get_client().chat.completions.create(**kwargs)
-        except Exception as exc:
-            raise LLMError(f"openai-compat call failed: {exc}") from exc
-        text = response.choices[0].message.content
-        if text is None:
-            raise LLMError("empty response")
-        return text
+        return self.chat_rich(
+            system_instruction=system_instruction, history=history, user_text=user_text, media=(),
+        )
 
     def chat_rich(
         self, *, system_instruction: str, history: list[dict], user_text: str,
@@ -287,20 +285,18 @@ class OpenAICompatClient:
         else:
             content = user_text
         messages.append({"role": "user", "content": content})
-        kwargs: dict[str, Any] = {"model": self.model, "messages": messages}
-        if self.thinking_effort is not None:
-            kwargs["reasoning_effort"] = self.thinking_effort
-        elif self.disable_thinking_kwargs:
-            kwargs["reasoning_effort"] = "none"
-            kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
         try:
-            response = self._get_client().chat.completions.create(**kwargs)
+            response = self._get_client().chat.completions.create(
+                model=self.model, messages=messages, **self._thinking_kwargs(),
+            )
         except Exception as exc:
             raise LLMError(f"openai-compat call failed: {exc}") from exc
-        text = response.choices[0].message.content
-        if text is None:
-            raise LLMError("empty response")
-        return text
+        message = response.choices[0].message
+        if self._reasoning_debug:
+            reasoning = getattr(message, "reasoning_content", None)
+            if reasoning:
+                logger.debug("OpenAI reasoning_content: %s", reasoning)
+        return self._require_text(getattr(message, "content", None))
 
 
 def build_fallback_client(config: Config) -> ChatClient | None:

@@ -69,7 +69,7 @@ def test_template_has_exactly_90_leaves(example_yaml_path):
         "logging", "timezone", "qq", "output", "fallback", "async_worker", "mod_host", "media",
     }
     leaves = dict(_leaves(template))
-    assert len(leaves) == 100
+    assert len(leaves) == 104
     assert {path for path, value in leaves.items() if isinstance(value, list)} == {
         "retrieval.anchor_phrases.recall", "retrieval.anchor_phrases.decision", "pager.categories",
         "purify_backend.backoff_seconds", "qq.admin_user_ids", "qq.allow_group_ids",
@@ -81,7 +81,7 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
     template_leaves = dict(_leaves(_load_template_yaml(example_yaml_path)))
     declared = list(iter_leaf_fields())
     dataclass_leaves = dict(declared)
-    assert len(declared) == 100
+    assert len(declared) == 104
     assert template_leaves.keys() == dataclass_leaves.keys()
     assert list(dataclass_leaves) == list(template_leaves)
     for path, value in template_leaves.items():
@@ -131,6 +131,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "models.disable_thinking_kwargs": True,
         "models.embedding": "Qwen/Qwen3-Embedding-0.6B",
         "models.main_chat_input": ("image", "audio"),
+        "models.main_chat_thinking_effort": "low",
         "window.hard_limit_tokens": 35000,
         "window.evict_target_tokens": 15000,
         "window.token_estimator": "tiktoken",
@@ -174,6 +175,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "logging.format": "%(asctime)s %(levelname)s %(name)s %(message)s",
         "logging.file": "",
         "logging.turn_diagnostics": False,
+        "logging.reasoning_debug": False,
         "timezone": "Asia/Shanghai",
         "qq.enabled": False,
         "qq.admin_user_ids": (),
@@ -191,6 +193,8 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "output.drop_cjk_inner_spaces": False,
         "output.drop_trailing_reminder": False,
         "output.strip_rich_media": False,
+        "output.bubble_whitelist": True,
+        "output.meta_guard": True,
         **_B42_DEFAULTS,
         "mod_host.enabled": False,
         "mod_host.config_dir": str((repo_root / "config" / "mods").resolve()),
@@ -207,7 +211,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "media.max_audio_bytes": 10485760,
         "media.max_image_pixels": 40000000,
     }
-    assert len(expected) == 100
+    assert len(expected) == 104
     assert list(expected) == [path for path, _ in iter_leaf_fields()]
     for path, value in expected.items():
         assert _get(cfg, path) == value, path
@@ -946,7 +950,7 @@ def test_c1_strip_rich_media_requires_bool(_mutate, bad_value):
 def test_c0_template_and_schema_media_leaf_order(example_yaml_path):
     template_paths = [path for path, _ in _leaves(_load_template_yaml(example_yaml_path))]
     declared_paths = [path for path, _ in iter_leaf_fields()]
-    assert len(template_paths) == len(declared_paths) == 100
+    assert len(template_paths) == len(declared_paths) == 104
     assert template_paths == declared_paths
     assert declared_paths.index("models.main_chat_input") == declared_paths.index("models.embedding") + 1
     assert declared_paths.index("output.strip_rich_media") == declared_paths.index("output.drop_trailing_reminder") + 1
@@ -954,3 +958,128 @@ def test_c0_template_and_schema_media_leaf_order(example_yaml_path):
         "media.enabled", "media.input", "media.max_image_bytes", "media.max_audio_seconds", "media.history_turns",
         "media.max_items", "media.max_audio_bytes", "media.max_image_pixels",
     ]
+
+
+# ---------- B6 回复边界加固：新增四个带默认值叶子 ----------
+
+_B6_DEFAULTS = {
+    "models.main_chat_thinking_effort": "low",
+    "logging.reasoning_debug": False,
+    "output.bubble_whitelist": True,
+    "output.meta_guard": True,
+}
+
+_B6_PATHS = tuple(_B6_DEFAULTS)
+
+
+def test_b6_new_leaves_default_when_omitted(_mutate):
+    updates = tuple((path, _DELETE) for path in _B6_PATHS)
+    cfg = _mutate(_B6_PATHS[0], _DELETE, *updates[1:])
+    assert {path: _get(cfg, path) for path in _B6_PATHS} == _B6_DEFAULTS
+
+
+def test_b6_legacy_config_without_any_new_field_still_loads(_mutate):
+    from app.config import OutputCfg
+
+    cfg = _mutate(
+        "models.main_chat_thinking_effort", _DELETE,
+        ("logging.reasoning_debug", _DELETE), ("output", _DELETE),
+    )
+    assert cfg.models.main_chat_thinking_effort == "low"
+    assert cfg.logging.reasoning_debug is False
+    assert cfg.output == OutputCfg()
+    assert cfg.output.bubble_whitelist is cfg.output.meta_guard is True
+
+
+def test_b6_partial_output_section_keeps_guard_defaults(_mutate):
+    cfg = _mutate("output", {"strip_bubbles": True})
+    assert cfg.output.strip_bubbles is True
+    assert cfg.output.bubble_whitelist is cfg.output.meta_guard is True
+
+
+def test_b6_debug_switches_accept_explicit_false(_mutate):
+    cfg = _mutate(
+        "output.bubble_whitelist", False,
+        ("output.meta_guard", False), ("logging.reasoning_debug", True),
+    )
+    assert cfg.output.bubble_whitelist is False
+    assert cfg.output.meta_guard is False
+    assert cfg.logging.reasoning_debug is True
+
+
+@pytest.mark.parametrize("value", ["none", "low", "medium", "high"])
+def test_b6_thinking_effort_accepts_supported_tiers(_mutate, value):
+    assert _mutate("models.main_chat_thinking_effort", value).models.main_chat_thinking_effort == value
+
+
+@pytest.mark.parametrize("value", ["", "  ", "NONE", "off", "xhigh", "low ", "0"])
+def test_b6_thinking_effort_rejects_unsupported_tiers(_mutate, value):
+    with pytest.raises(
+        ConfigError,
+        match=r"^models\.main_chat_thinking_effort: must be 'none', 'low', 'medium' or 'high'$",
+    ):
+        _mutate("models.main_chat_thinking_effort", value)
+
+
+@pytest.mark.parametrize(("path", "wrong", "kind"), [
+    ("models.main_chat_thinking_effort", True, "a string"),
+    ("models.main_chat_thinking_effort", 1, "a string"),
+    ("models.main_chat_thinking_effort", None, "a string"),
+    ("models.main_chat_thinking_effort", ["low"], "a string"),
+    ("logging.reasoning_debug", "false", "a boolean"),
+    ("logging.reasoning_debug", 0, "a boolean"),
+    ("logging.reasoning_debug", None, "a boolean"),
+    ("output.bubble_whitelist", "false", "a boolean"),
+    ("output.bubble_whitelist", 1, "a boolean"),
+    ("output.meta_guard", "true", "a boolean"),
+    ("output.meta_guard", [], "a boolean"),
+])
+def test_b6_new_leaves_reject_wrong_types(_mutate, path, wrong, kind):
+    with pytest.raises(ConfigError, match=rf"^{re.escape(path)}: expected {kind}$"):
+        _mutate(path, wrong)
+
+
+def test_b6_unknown_fields_still_rejected(_mutate):
+    with pytest.raises(ConfigError, match=r"^models\.extra: unknown field$"):
+        _mutate("models.extra", 1)
+    with pytest.raises(ConfigError, match=r"^logging\.extra: unknown field$"):
+        _mutate("logging.extra", 1)
+    with pytest.raises(ConfigError, match=r"^output\.extra: unknown field$"):
+        _mutate("output.extra", 1)
+
+
+def test_b6_leaf_order_in_template_and_schema(example_yaml_path):
+    template_paths = [path for path, _ in _leaves(_load_template_yaml(example_yaml_path))]
+    declared_paths = [path for path, _ in iter_leaf_fields()]
+    assert template_paths == declared_paths
+    assert declared_paths.index("models.main_chat_thinking_effort") == (
+        declared_paths.index("models.main_chat_input") + 1
+    )
+    assert declared_paths.index("logging.reasoning_debug") == (
+        declared_paths.index("logging.turn_diagnostics") + 1
+    )
+    assert declared_paths.index("output.bubble_whitelist") == (
+        declared_paths.index("output.strip_rich_media") + 1
+    )
+    assert declared_paths.index("output.meta_guard") == declared_paths.index("output.bubble_whitelist") + 1
+
+
+def test_b6_existing_output_cleanup_defaults_unchanged(_mutate):
+    from app.config import OutputCfg
+
+    cfg = _mutate("output", _DELETE)
+    assert cfg.output == OutputCfg()
+    for name in (
+        "strip_bubbles", "collapse_inner_newlines", "drop_lone_pipes",
+        "drop_cjk_inner_spaces", "drop_trailing_reminder", "strip_rich_media",
+    ):
+        assert getattr(cfg.output, name) is False, name
+    assert cfg.output.bubble_whitelist is cfg.output.meta_guard is True
+
+
+def test_b6_template_documents_effort_driven_guardrails(example_yaml_path):
+    text = example_yaml_path.read_text(encoding="utf-8")
+    assert "main_chat_thinking_effort: low" in text
+    assert "bubble_whitelist: true" in text
+    assert "meta_guard: true" in text
+    assert "reasoning_debug: false" in text

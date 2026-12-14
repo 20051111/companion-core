@@ -139,6 +139,14 @@ def build_core(
         if backend:
             logger.warning("mod_host: backend %s is not registered; using default client", backend)
         client = _default_client_factory(cfg, capabilities=caps)
+    # B6: only the *main* chat client is bound to the thinking tier and the reasoning debug
+    # switch. Background workers (purify / fallback / mod backends) keep their explicit
+    # thinking-off contract, so they are never configured here.
+    if (configure_main_chat := getattr(client, "configure_main_chat", None)) is not None:
+        configure_main_chat(
+            thinking_effort=cfg.models.main_chat_thinking_effort,
+            reasoning_debug=cfg.logging.reasoning_debug,
+        )
     if cfg.purify_backend.kind == "agy_cli":
         purify_client = AgyCliClient(
             command=cfg.purify_backend.command, model=cfg.models.fast_worker_a,
@@ -172,6 +180,9 @@ def build_core(
             raw_log=raw_log, store=store, retriever=retriever, memory_dir=memory_dir,
             timezone_name=cfg.timezone, clock=_now,
             turn_diagnostics=cfg.logging.turn_diagnostics,
+            # B6 (方案 A): the bubble contract and the four output guards are bound to the
+            # thinking tier. ``none`` keeps the head byte-identical to the pre-B6 build.
+            bubble_contract=cfg.models.main_chat_thinking_effort != "none",
         )
         pager = MemoryPager(
             raw_log=raw_log, store=store, embedder=embedder, client=purify_client,

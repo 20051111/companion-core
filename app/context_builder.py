@@ -60,16 +60,29 @@ def format_local_time(ts: int, timezone_name: str) -> str:
     return f"{local:%Y-%m-%d %H:%M:%S} 星期{weekday}"
 
 
-def build_system_instruction(soul_text: str, user_profile_text: str) -> str:
+BUBBLE_CONTRACT = (
+    "\n\n<output_contract>\n"
+    "真正说出口的每条消息，各自独立包在 <bubble>...</bubble> 标签内。"
+    "标签之外的任何文字都是内部草稿，不会被发送。\n"
+    "</output_contract>"
+)
+
+
+def build_system_instruction(soul_text: str, user_profile_text: str, *, bubble_contract: bool = False) -> str:
     """Build the immutable prompt-cache head from the two profile documents.
 
     Both documents are trusted static files owned by the user, so they are spliced
     verbatim: ``SOUL.md`` and ``USER.md`` may legitimately contain XML tags such as
     ``<protocol>`` or ``<examples>``, which must reach the model unescaped.
+
+    ``bubble_contract`` appends the B6 output contract. It is static text (no timestamp,
+    no dynamic state), so the prompt-cache head stays stable; with the default ``False``
+    the head is byte-identical to the pre-B6 build.
     """
     if not isinstance(soul_text, str) or not isinstance(user_profile_text, str):
         raise TypeError("profile texts must be strings")
-    return f"<soul>\n{soul_text}\n</soul>\n<user_profile>\n{user_profile_text}\n</user_profile>"
+    head = f"<soul>\n{soul_text}\n</soul>\n<user_profile>\n{user_profile_text}\n</user_profile>"
+    return head + BUBBLE_CONTRACT if bubble_contract else head
 
 
 # Silence longer than this between a user message and its predecessor is spelled out in the
@@ -187,6 +200,7 @@ class ContextBuilder:
         timezone_name: str,
         clock: Callable[[], int],
         turn_diagnostics: bool = False,
+        bubble_contract: bool = False,
     ) -> None:
         self._raw_log = raw_log
         self._store = store
@@ -200,7 +214,7 @@ class ContextBuilder:
             profile = (self._memory_dir / "USER.md").read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
             raise ContextBuildError(f"cannot read prompt profile: {exc}") from exc
-        self._system_instruction = build_system_instruction(soul, profile)
+        self._system_instruction = build_system_instruction(soul, profile, bubble_contract=bubble_contract)
 
     @property
     def system_instruction(self) -> str:

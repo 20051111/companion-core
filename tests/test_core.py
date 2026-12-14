@@ -66,11 +66,15 @@ def _strip_history_item(item: dict) -> dict:
 @pytest.fixture
 def make_core(tmp_path, example_yaml_path):
     with ExitStack() as stack:
-        def build(name="core", *, replies=("ok|||fine",), purify_replies=("[]",), full_window=False, **core_kwargs):
+        def build(name="core", *, replies=("ok|||fine",), purify_replies=("[]",), full_window=False,
+                  thinking_effort="none", **core_kwargs):
             root = tmp_path / name
             profiles = root / "profiles"
             _write_profiles(profiles)
             cfg = load_config(example_yaml_path, repo_root=root)
+            # B6 (方案 A): "none" pins the legacy reply path these tests were written against;
+            # guarded-mode tests opt in explicitly with thinking_effort="low".
+            cfg = replace(cfg, models=replace(cfg.models, main_chat_thinking_effort=thinking_effort))
             raw_log = RawLog(profiles / "raw_logs.jsonl", clock=_clock)
             if full_window:
                 for index, role in enumerate(("user", "assistant", "user", "assistant")):
@@ -84,6 +88,7 @@ def make_core(tmp_path, example_yaml_path):
             context_builder = ContextBuilder(
                 raw_log=raw_log, store=store, retriever=retriever, memory_dir=profiles,
                 timezone_name=cfg.timezone, clock=_clock,
+                bubble_contract=thinking_effort != "none",
             )
             pager = MemoryPager(
                 raw_log=raw_log, store=store, embedder=embedder, client=purify_client,
@@ -2054,3 +2059,66 @@ def test_handle_turn_ignores_pending_rich_request(make_core):
     assert len(core.client.call_log) == 1 and not core.client.rich_calls
     assert core._rich_request is _RICH_IMAGE_REQUEST
     assert [row["media_refs"] for row in _read_jsonl(core.raw_log)] == [["fixture.png"], []]
+
+
+# ---------- B6：护栏随 Thinking 联动（方案 A） ----------
+
+
+def test_b6_none_effort_keeps_legacy_bytes_even_with_debug_switches_on(make_core):
+    raw = "草稿<bubble>你好</bubble>"
+    core = make_core(replies=(raw,), thinking_effort="none")
+    core.config = replace(core.config, output=replace(core.config.output, bubble_whitelist=True, meta_guard=True))
+    core.pager = SimpleNamespace(evict=lambda: None)
+
+    assert core._guarded is False
+    assert core.handle_turn("hi") == [raw]
+    assert _read_jsonl(core.raw_log)[-1]["text"] == raw
+    assert "<output_contract>" not in core.context_builder.system_instruction
+
+
+def test_b6_guarded_mode_enforces_guard_even_when_switches_are_off(make_core):
+    core = make_core(replies=("草稿<bubble>你好</bubble>",), thinking_effort="low")
+    core.config = replace(core.config, output=replace(core.config.output, bubble_whitelist=False, meta_guard=False))
+    core.pager = SimpleNamespace(evict=lambda: None)
+
+    assert core._guarded is True
+    assert core.handle_turn("hi") == ["你好"]
+    assert _read_jsonl(core.raw_log)[-1]["text"] == "你好"
+    assert "<output_contract>" in core.context_builder.system_instruction
+
+
+def test_b6_guarded_retry_once_keeps_one_user_row_and_fallback_state(make_core):
+    core = make_core(
+        replies=("<bubble>turn_context 内部核查</bubble>", "<bubble>干净的回复</bubble>"),
+        thinking_effort="low",
+    )
+    core.pager = SimpleNamespace(evict=lambda: None)
+
+    assert core.handle_turn("hi") == ["干净的回复"]
+    rows = _read_jsonl(core.raw_log)
+    assert [row["role"] for row in rows] == ["user", "assistant"]
+    assert rows[-1]["text"] == "干净的回复"
+    assert core.client.calls == 2
+    assert core._consecutive_main_failures == 0 and core.fallback_active == 0
+
+
+def test_b6_guarded_polluted_twice_stores_nothing(make_core, caplog):
+    core = make_core(
+        replies=("<bubble>生成回复 草稿</bubble>", "<bubble>让我看看历史</bubble>"),
+        thinking_effort="low",
+    )
+    core.pager = SimpleNamespace(evict=lambda: None)
+
+    with pytest.raises(CoreError):
+        core.handle_turn("hi")
+    assert [row["role"] for row in _read_jsonl(core.raw_log)] == ["user"]
+    assert core.client.calls == 2
+    assert any(record.levelno >= logging.ERROR for record in caplog.records)
+
+
+def test_b6_commit_guards_direct_commit(make_core):
+    core = make_core(replies=("unused",), thinking_effort="low")
+    ctx = core.prepare("hi")
+    assert ctx is not None
+    assert core.commit(ctx, "草稿<bubble>你好</bubble>") == "你好"
+    assert _read_jsonl(core.raw_log)[-1]["text"] == "你好"

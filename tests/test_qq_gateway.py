@@ -936,3 +936,22 @@ def test_qq_mod_outbound_is_routed_and_media_is_rejected(
     assert len(_records_app_session(caplog, "Outbound message rejected")) == 1
     assert [m.text for m in media_core.history() if m.role == "user"] == ["next"]
     assert _replies(media_ws) == ["ok"]
+
+
+def test_b6_on_reply_drops_meta_bubbles_before_sending(make_core, attach):
+    core = make_core(replies=("unused",))
+    gateway, ws, _sleep = attach(core)
+    gateway._routing_target = ("private", 42)
+
+    gateway._on_reply("正常气泡|||turn_context 内部核查|||第二个正常气泡")
+    assert _replies(ws) == ["正常气泡", "第二个正常气泡"]
+
+
+def test_b6_on_reply_sends_nothing_when_every_bubble_is_meta(make_core, attach, caplog):
+    core = make_core(replies=("unused",))
+    gateway, ws, _sleep = attach(core)
+    gateway._routing_target = ("private", 42)
+
+    gateway._on_reply("生成回复 草稿|||让我看看历史")
+    assert ws.sent == []
+    assert any(record.levelno >= logging.ERROR for record in caplog.records)

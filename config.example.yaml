@@ -36,9 +36,10 @@ models:
   fast_worker_a_effort: high     # agy CLI 的 --effort 值，按所用模型填写，例如 high
   fast_worker_b: ""             # 高频嗅探/灾备（MiniMax-M4）真实 model id —— S6 实测回填
   main_chat_protocol: google   # 主对话协议：google（原生 SDK，默认，支持全模态）| openai（任意 OpenAI 兼容 /chat/completions，此时 endpoints.gemini 必填）
-  disable_thinking_kwargs: true # openai 协议下是否传 reasoning_effort="none" + extra_body.thinking.disabled；严格服务商拒绝未知字段时改 false
+  disable_thinking_kwargs: true # 后台 Worker 专用：openai 协议下是否显式传 reasoning_effort="none" + extra_body.thinking.disabled；后台 Worker 必须显式关闭思考，严格服务商拒绝未知字段时改 false（主对话不再由此字段驱动）
   embedding: Qwen/Qwen3-Embedding-0.6B # 本地 CPU，非量化 FP32 / 1024 维；兼容 fastembed 0.9.1，中文余弦区分度优于 e5-large
   main_chat_input: [image, audio] # 主模型声明的输入模态（image | audio）；空列表关闭全部直读；media.enabled=false 时无效
+  main_chat_thinking_effort: low # 主对话 Thinking 档位：none（关闭思考，四层防泄露护栏整体旁路，走旧回复链路）| low | medium | high；非 none 时护栏由代码强制生效。仅作请求参数，严禁进提示词 / system_instruction；后台 Worker 始终显式关闭思考
 
 # ---------- 活跃窗口与换页阈值（生产值） ----------
 # 调试期可整体调低（例：1500 / 600），便于 5~8 轮实测换页与召回。
@@ -116,6 +117,7 @@ logging:
   format: "%(asctime)s %(levelname)s %(name)s %(message)s"
   file: ""                      # 留空 = 仅输出到 stderr
   turn_diagnostics: false      # 回合诊断日志（B4.1 已接入生产入口：ContextBuilder 构造点）；true 时每轮恰 1 条 JSON
+  reasoning_debug: false       # B6：true 时把 reasoning_content / thought 仅写入调试日志；绝不拼入正文流、raw_logs、快照
 
 # ---------- 时区（D11：仅影响 [YYYY-MM-DD] 日期戳与当前时间展示） ----------
 timezone: Asia/Shanghai
@@ -141,6 +143,8 @@ output:
   drop_cjk_inner_spaces: false
   drop_trailing_reminder: false
   strip_rich_media: false    # true = 剥离 Markdown 图片与 HTML img/audio/video 标签（保留 alt）；默认关闭时回复逐字节不变
+  bubble_whitelist: true     # B6 调试开关：仅在护栏已生效（models.main_chat_thinking_effort != none）前提下做细粒度调试；显式 false 也不得旁路 <bubble> 白名单提取
+  meta_guard: true           # B6 调试开关：仅在护栏已生效前提下做细粒度调试；显式 false 也不得旁路发送前元叙事熔断
 
 # ---------- 主链路兜底（默认关闭） ----------
 fallback:

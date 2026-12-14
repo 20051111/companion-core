@@ -1,6 +1,7 @@
 import ast
 import inspect
 import json
+import logging
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -984,9 +985,125 @@ def test_openai_rich_preserves_text_request_fields_and_orders_images(fake_config
     assert isinstance(images[0]["data"], bytearray) and isinstance(images[1]["data"], memoryview)
 
 
-def test_rich_media_is_not_logged_or_written_to_rawlog(fake_config, tmp_path, caplog):
-    import logging
+def _invoke_chat(client, rich, args):
+    if rich:
+        return client.chat_rich(**args, media=(_rich_image(),))
+    return client.chat(**args)
 
+
+@pytest.mark.parametrize("rich", [False, True])
+@pytest.mark.parametrize(("effort", "budget"), [("none", 0), ("low", 1024), ("medium", 4096), ("high", 8192)])
+def test_gemini_main_chat_request(rich, effort, budget):
+    sdk = _RecordingSDK()
+    client = GeminiClient(api_key="k", model="m", client_factory=lambda **_: sdk)
+    client.configure_main_chat(thinking_effort=effort, reasoning_debug=True)
+    assert _invoke_chat(client, rich, _call_args()) == "ok"
+    assert sdk.config.system_instruction == "S"
+    assert sdk.config.thinking_config.thinking_budget == budget
+    assert sdk.config.thinking_config.include_thoughts is False
+    assert [c.parts[0].text for c in sdk.contents] == ["a", "c"]
+
+
+@pytest.mark.parametrize("rich", [False, True])
+@pytest.mark.parametrize("effort", ["none", "low", "medium", "high"])
+def test_openai_main_chat_request(rich, effort):
+    requests = []
+
+    def create(**kwargs):
+        requests.append(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    client = OpenAICompatClient(
+        api_key="k", model="m", client_factory=lambda **_: sdk, disable_thinking_kwargs=False,
+    )
+    client.configure_main_chat(thinking_effort=effort, reasoning_debug=False)
+    assert _invoke_chat(client, rich, _call_args()) == "ok"
+    [request] = requests
+    messages = request.pop("messages")
+    assert messages[:2] == [{"role": "system", "content": "S"}, {"role": "user", "content": "a"}]
+    expected = {"model": "m", "reasoning_effort": effort}
+    if effort == "none":
+        expected["extra_body"] = {"thinking": {"type": "disabled"}}
+    assert request == expected
+    assert client.thinking_effort is None and client.disable_thinking_kwargs is False
+
+
+@pytest.mark.parametrize("cls", [GeminiClient, OpenAICompatClient])
+@pytest.mark.parametrize("rich", [False, True])
+def test_configuring_main_chat_leaves_unbound_worker_disabled(cls, rich):
+    sdk = _RecordingSDK()
+    worker = cls(api_key="k", model="worker", client_factory=lambda **_: sdk)
+    main = cls(api_key="k", model="main")
+    main.configure_main_chat(thinking_effort="high", reasoning_debug=True)
+    assert _invoke_chat(worker, rich, _call_args()) == "ok"
+    if cls is GeminiClient:
+        assert sdk.config.thinking_config.thinking_budget == 0
+        assert sdk.config.thinking_config.include_thoughts is False
+    else:
+        assert sdk.reasoning_effort == "none"
+        assert sdk.extra_body == {"thinking": {"type": "disabled"}}
+
+
+@pytest.mark.parametrize("cls", [GeminiClient, OpenAICompatClient])
+def test_main_chat_binding_is_optional_and_validated(cls):
+    assert not hasattr(ChatClient, "configure_main_chat")
+    assert not hasattr(FakeClient, "configure_main_chat")
+    client = cls(api_key="k", model="m")
+    with pytest.raises(ConfigError, match="main_chat_thinking_effort"):
+        client.configure_main_chat(thinking_effort="typo", reasoning_debug=False)
+    with pytest.raises(ConfigError, match="reasoning_debug"):
+        client.configure_main_chat(thinking_effort="low", reasoning_debug="false")
+
+
+@pytest.mark.parametrize("cls", [GeminiClient, OpenAICompatClient])
+@pytest.mark.parametrize("rich", [False, True])
+@pytest.mark.parametrize("debug", [False, True])
+@pytest.mark.parametrize("thought_only", [False, True])
+def test_response_reasoning_is_debug_only(cls, rich, debug, thought_only, caplog):
+    secret = "private-thought-marker"
+    visible = " 回复\n原样 "
+    if cls is GeminiClient:
+        parts = [SimpleNamespace(thought=True, text=secret)]
+        if not thought_only:
+            parts.insert(0, SimpleNamespace(text=" 回复\n"))
+            parts.append(SimpleNamespace(thought=False, text="原样 "))
+        candidate = SimpleNamespace(content=SimpleNamespace(parts=parts))
+        response = SimpleNamespace(candidates=[candidate], text="unsafe aggregate: " + secret)
+        sdk = SimpleNamespace(models=SimpleNamespace(generate_content=lambda **_: response))
+    else:
+        message = SimpleNamespace(content=None if thought_only else visible, reasoning_content=secret)
+        response = SimpleNamespace(choices=[SimpleNamespace(message=message)])
+        sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **_: response)))
+
+    client = cls(api_key="k", model="m", client_factory=lambda **_: sdk)
+    client.configure_main_chat(thinking_effort="low", reasoning_debug=debug)
+    args = _call_args()
+    with caplog.at_level(logging.DEBUG, logger="app.llm"):
+        if thought_only:
+            with pytest.raises(LLMError, match="^empty response$") as caught:
+                _invoke_chat(client, rich, args)
+            assert caught.value.kind == "empty_response"
+        else:
+            assert _invoke_chat(client, rich, args) == visible
+    assert args == _call_args()
+    assert "unsafe aggregate" not in caplog.text
+    levels = [record.levelno for record in caplog.records if secret in record.getMessage()]
+    assert levels == ([logging.DEBUG] if debug else [])
+
+
+@pytest.mark.parametrize("parts", [[], [SimpleNamespace(thought=True, text="internal")]])
+def test_gemini_direct_parts_never_fall_back_to_aggregate_text(parts):
+    response = SimpleNamespace(parts=parts, text="internal")
+    sdk = SimpleNamespace(models=SimpleNamespace(generate_content=lambda **_: response))
+    client = GeminiClient(api_key="k", model="m", client_factory=lambda **_: sdk)
+    client.configure_main_chat(thinking_effort="none", reasoning_debug=False)
+    with pytest.raises(LLMError, match="^empty response$") as caught:
+        client.chat(**_call_args())
+    assert caught.value.kind == ""
+
+
+def test_rich_media_is_not_logged_or_written_to_rawlog(fake_config, tmp_path, caplog):
     from app.rawlog import RawLog, RawLogError
 
     with caplog.at_level(logging.DEBUG):
