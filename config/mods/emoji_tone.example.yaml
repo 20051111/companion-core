@@ -1,0 +1,17 @@
+# emoji_tone 声明模板（示例）。
+# 使用方法：复制为同目录下的 `emoji_tone.yaml`（模板入库、本地正式声明被 .gitignore 忽略）。
+#
+# 本文件只放身份与开关；宿主对声明字段做严格校验，未知字段或类型错误会整份拒绝加载，
+# 因此这里不得添加任何业务参数、能力依赖或缓存排除项。
+#
+# 开启前提（三项都必须显式打开，缺一即关闭态、零行为变更）：
+#   1) 宿主总开关 `mod_host.enabled`（config.yaml，默认 false）；
+#   2) 动态区注入开关 `mod_host.inject_enabled`（config.yaml，默认 false）；
+#   3) 本 Mod 的 `enabled: true`。
+#
+# 业务参数（基础频率档位、单条 emoji 上限、风格偏好、禁用 emoji 黑名单等）不在本声明内，
+# 统一外置到 `modsdata/emoji_tone/params.yaml`（缺失时由 Mod 原子生成带中文注释的模板）；
+# 参数只在进程启动时读取，不热重载，修改后须重启生效。
+
+enabled: false          # 出厂默认 false；关闭态不注入任何动态块
+module: mods.emoji_tone # 解析后必须落在 <repo_root>/mods/emoji_tone/ 内
