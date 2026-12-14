@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import builtins
 import hashlib
+import io
 import json
 import logging
+import os
 import re
+import struct
+import sys
 import urllib.error
 import urllib.request
-from contextlib import nullcontext
+import zlib
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -21,6 +29,7 @@ from app import memory_pager
 from app.config import load_config
 from app.embedder import FakeEmbedder
 from app.llm import FakeClient, LLMError
+from app.media import MediaLibrary
 from app.memory_pager import (
     Boundary,
     EvictResult,
@@ -28,6 +37,7 @@ from app.memory_pager import (
     PagerError,
     TokenEstimator,
     boundary_score,
+    estimate_media_tokens,
     estimate_tokens,
 )
 from app.rawlog import RawLog, RawMessage
@@ -1923,3 +1933,604 @@ def test_build_core_wires_agy_cli_pager_has_alert_callback(build_core_with_purif
     with core.store:
         assert core.pager._alert_callback is not None
         assert callable(core.pager._alert_callback)
+
+
+# ---------- v0.3 C1：媒体 token 入账（唯一实现在 app/memory_pager.py） ----------
+
+from app import media as app_media
+
+def _png_bytes(width=3, height=2):
+    def chunk(name, payload):
+        return struct.pack('>I', len(payload)) + name + payload + struct.pack('>I', zlib.crc32(name + payload))
+
+    ihdr = struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0)
+    pixels = bytes((width * 3 + 1) * height) if width * height <= 100 else b'\0'
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', zlib.compress(pixels))
+            + chunk(b'IEND', b''))
+
+
+def _wav_bytes():
+    frames = bytes(4000)  # 0.25 s of 8 kHz 16-bit mono PCM.
+    body = b'WAVEfmt ' + struct.pack('<IHHIIHH', 16, 1, 1, 8000, 16000, 2, 16) + b'data' + struct.pack('<I', len(frames)) + frames
+    # RIFF size counts everything after the size field itself, i.e. the whole body.
+    return b'RIFF' + struct.pack('<I', len(body)) + body
+
+
+@pytest.fixture
+def fake_av(monkeypatch):
+    stream = SimpleNamespace(duration=None, time_base=None)
+    container = SimpleNamespace(streams=SimpleNamespace(audio=[stream], video=[]), calls=[])
+
+    @contextmanager
+    def open_buffer(buffer, *, mode, format, options):
+        assert isinstance(buffer, io.BytesIO) and mode == 'r'
+        assert options['protocol_whitelist'] == 'none'
+        container.calls.append(format)
+        # 16-bit mono PCM: report the true frame count of the `data` chunk so a
+        # 4000-byte payload is 0.25 s at 8 kHz (header bytes are not samples).
+        payload = buffer.getvalue()
+        start = payload.index(b'data', 12) + 4
+        stream.duration = struct.unpack('<I', payload[start:start + 4])[0] // 2
+        stream.time_base = Fraction(1, 8000)
+        yield container  # No decode, demux, or network-capable interface.
+
+    monkeypatch.setitem(sys.modules, 'av', SimpleNamespace(open=open_buffer, time_base=1000000))
+    return container
+
+
+def _tile_image(width, height):
+    return {'kind': 'image', 'width': width, 'height': height, 'duration_seconds': None}
+
+
+def _audio(seconds):
+    return {'kind': 'audio', 'width': None, 'height': None, 'duration_seconds': seconds}
+
+
+@pytest.mark.parametrize("record, expected", [
+    (_tile_image(1, 1), 258),
+    (_tile_image(768, 768), 258),
+    (_tile_image(769, 769), 258 * 4),
+    (_tile_image(1536, 1536), 258 * 4),
+    (_tile_image(1537, 1), 258 * 3),  # 1537 = 2 full tiles + a partial one -> 3 tiles
+    (_tile_image(100, 769), 258 * 2),
+    (_audio(1.0), 32),
+    (_audio(1.01), 33),
+    (_audio(0.004), 1),
+    (_audio(0.03125), 1),
+    (_audio(0.03126), 2),
+    (_audio(2.5), 80),
+    ({'kind': 'image'}, 0),
+    (_tile_image(None, None), 0),
+    (_tile_image(0, 768), 0),
+    (_tile_image(-5, 10), 0),
+    (_tile_image(768, 0), 0),
+    (_tile_image(0.5, 0.5), 258),  # fractional but positive: still one tile
+    (_tile_image(float('inf'), 5), 0),
+    (_tile_image(float('nan'), 5), 0),
+    (_tile_image('wide', 5), 0),
+    ({'kind': 'audio'}, 0),
+    (_audio(None), 0),
+    (_audio(-1.5), 0),
+    (_audio(0), 0),
+    (_audio(True), 32),  # bool is an int subclass: True reads as 1.0 s
+    (_audio(float('inf')), 0),
+    (_audio(float('nan')), 0),
+    (_audio('1.0'), 0),
+    ({'kind': 'video', 'width': 1920, 'height': 1080, 'duration_seconds': 9.9}, 0),
+    # bool is an int subclass: the estimator reads it as 1, never as "missing".
+    ({'kind': 'image', 'width': True, 'height': True}, 258),
+    ({'width': 768, 'height': 768}, 0),
+    ({}, 0),
+    (None, 0),
+    ('image', 0),
+    (42, 0),
+])
+def test_estimate_media_tokens_formula(record, expected):
+    assert estimate_media_tokens(record) == expected
+
+
+def test_estimate_media_tokens_is_the_only_media_estimator_and_offline(tmp_path, monkeypatch):
+    for name in ('context_builder.py', 'core.py', 'cli_chat.py', 'media.py'):
+        source = (Path('app') / name).read_text(encoding='utf-8')
+        assert 'def estimate_media_tokens' not in source
+        assert 'def estimate_tokens' not in source
+    source = Path('app/memory_pager.py').read_text(encoding='utf-8')
+    assert source.count('def estimate_media_tokens') == 1
+    # Pure metadata arithmetic: any filesystem attempt is a failure.
+    def blocked(*args, **kwargs):
+        pytest.fail('estimate_media_tokens must stay pure')
+
+    monkeypatch.setattr(memory_pager.os, 'open', blocked)
+    assert estimate_media_tokens(_tile_image(800, 800)) == 258 * 4
+    assert estimate_media_tokens(SimpleNamespace(kind='audio', width=None, height=None, duration_seconds=2.5)) == 80
+
+
+def _media_pager(tmp_path, example_yaml_path, library, *, enabled=True, responses=None, **kwargs):
+    cfg, now, raw, store, embedder, client, pager = _pager(
+        tmp_path, example_yaml_path, responses=responses if responses is not None else [_valid_facts()], **kwargs,
+    )
+    cfg = replace(cfg, media=replace(cfg.media, enabled=enabled))
+    pager = MemoryPager(
+        raw_log=raw, store=store, embedder=embedder, client=client, config=cfg,
+        clock=lambda: now[0], purify_instruction=PURIFY_INSTR, sleep=lambda _: None,
+        probe=lambda: False, media_library=library,
+    )
+    return cfg, now, raw, store, pager
+
+
+def _messages(*specs):
+    messages, msg_id, ts = [], 0, 1765121400
+    for role, text, refs in specs:
+        msg_id += 1
+        ts += 60
+        messages.append(RawMessage(msg_id, ts, role, text, tuple(refs)))
+    return messages
+
+
+def test_media_library_wiring_requires_enabled_config(tmp_path, example_yaml_path):
+    library = SimpleNamespace()
+    cfg, _, _, _, pager = _media_pager(tmp_path, example_yaml_path, library, enabled=False)
+    assert cfg.media.enabled is False and pager._media_library is None
+    cfg, _, _, store, pager = _media_pager(tmp_path / 'on', example_yaml_path, library, enabled=True)
+    assert pager._media_library is library
+    store.close()
+    # No config.media attribute at all (legacy config object): nothing is kept.
+    legacy = replace(cfg, media=None)
+    pager = MemoryPager(
+        raw_log=RawLog(tmp_path / 'legacy.jsonl'), store=Store(tmp_path / 'legacy.db', categories=cfg.pager.categories),
+        embedder=FakeEmbedder(dim=8), client=FakeClient(['[]']), config=legacy, clock=lambda: 0,
+        purify_instruction=PURIFY_INSTR, media_library=library,
+    )
+    assert pager._media_library is None
+    pager._store.close()
+
+
+def test_pager_charges_only_user_media_by_index_metadata(tmp_path, example_yaml_path, fake_av):
+    library = MediaLibrary(tmp_path / 'memory', clock=lambda: 0)
+    image = library.import_bytes(_png_bytes())
+    audio = library.import_bytes(_wav_bytes())
+    assert (image.kind, image.width, image.height) == ('image', 3, 2)
+    assert (audio.kind, audio.duration_seconds) == ('audio', 0.25)  # ceil(0.25 * 32) = 8
+    assert image.path != audio.path
+    index = Path(library.index_path)
+    index_before = index.read_bytes()
+    # Snapshot the media library itself: the pager's own store/log files are created
+    # afterwards and are not part of what accounting may or may not touch.
+    media_root = Path(library.root)
+    files_before = sorted(
+        (p.relative_to(media_root).as_posix(), p.read_bytes()) for p in media_root.rglob('*') if p.is_file()
+    )
+    cfg, _, _, store, pager = _media_pager(tmp_path, example_yaml_path, library)
+    lookups = []
+    original = library.lookup_many
+
+    def spy(refs):
+        lookups.append(list(refs))
+        return original(refs)
+
+    library.lookup_many = spy
+    messages = [
+        RawMessage(1, 100, 'user', 'first', (image.path,)),
+        RawMessage(2, 200, 'assistant', 'reply', (image.path, audio.path)),  # assistant refs never count
+        RawMessage(3, 300, 'user', 'again', (image.path, audio.path)),  # image already charged, audio new
+        RawMessage(4, 400, 'user', 'last', (image.path,)),
+    ]
+    text = [pager._estimator(message.text) for message in messages]
+    assert pager._media_tokens(messages) == [258, 0, 8, 0]
+    assert pager._message_tokens(messages) == [text[0] + 258, text[1], text[2] + 8, text[3]]
+    assert sum(pager._message_tokens(messages)) == sum(text) + 258 + 8
+    # Exactly one batch lookup per accounting call, carrying only user refs (duplicates included).
+    expected_refs = [image.path, image.path, audio.path, image.path]
+    assert len(lookups) == 3 and all(entry == expected_refs for entry in lookups)
+    assert fake_av.calls == ['wav']  # one probe at import time; accounting never re-decodes
+    assert index.read_bytes() == index_before  # append-only index untouched by accounting
+    assert sorted(
+        (p.relative_to(media_root).as_posix(), p.read_bytes()) for p in media_root.rglob('*') if p.is_file()
+    ) == files_before
+    store.close()
+
+
+def test_pager_media_lookup_miss_and_failure_count_zero(tmp_path, example_yaml_path, caplog):
+    missing = 'media/2099-01-01/' + '0' * 64 + '.png'
+    messages = _messages(('user', 'with media', [missing]), ('assistant', 'reply', []), ('user', 'again', [missing]))
+    estimator = TokenEstimator(token_estimator='tiktoken', tiktoken_encoding='cl100k_base')
+    text = [estimator(m.text) for m in messages]
+
+    # 1) The real index has no such record: a miss weighs zero.
+    library = MediaLibrary(tmp_path / 'memory', clock=lambda: 0)
+    assert library.lookup_many([missing]) == {}
+    cfg, _, _, store, pager = _media_pager(tmp_path, example_yaml_path, library)
+    assert pager._media_tokens(messages) == [0, 0, 0]
+    assert pager._message_tokens(messages) == text
+    store.close()
+
+    # 2) lookup raising anything at all: zero, never propagated, no path leaked into logs.
+    def lookup_boom(refs):
+        raise OSError('index corrupted ' + missing)
+
+    cfg, _, _, store, pager = _media_pager(
+        tmp_path / 'b', example_yaml_path, SimpleNamespace(lookup_many=lookup_boom),
+    )
+    with caplog.at_level(logging.DEBUG):
+        assert pager._media_tokens(messages) == [0, 0, 0]
+        assert pager._message_tokens(messages) == text
+        assert pager.window_tokens() == 0  # empty raw log: still no exception
+        assert pager.find_boundary(messages) is not None
+        assert pager.evict().reason == 'below_threshold'
+    assert missing not in caplog.text and '.png' not in caplog.text
+    assert pager._media_tokens(messages) == [0, 0, 0]  # repeated failures stay harmless
+    store.close()
+
+    # 3) Non-dict payloads, records without a path, and junk records are harmless.
+    payloads = iter([[object()], None, {'x': 7}, {missing: SimpleNamespace()}, {missing: object()}])
+    cfg, _, _, store, pager = _media_pager(
+        tmp_path / 'c', example_yaml_path, SimpleNamespace(lookup_many=lambda refs: next(payloads)),
+    )
+    for _ in range(4):
+        assert pager._media_tokens(_messages(('user', 'u', ['x']), ('assistant', 'a', ['x']))) == [0, 0]
+    # A record whose only sin is a missing attribute: 0, not an exception.
+    assert pager._media_tokens(_messages(('user', 'u', [missing]))) == [0]
+    store.close()
+
+
+def test_pager_without_user_media_never_calls_lookup(tmp_path, example_yaml_path):
+    library = SimpleNamespace(lookup_many=lambda refs: pytest.fail('no user media refs: lookup must not be called'))
+    cfg, now, raw, store, pager = _media_pager(tmp_path, example_yaml_path, library)
+    _append_turns(raw, now, 3, text_size=40)
+    raw.append('assistant', 'assistant-only refs', ['media/2099-01-01/' + '0' * 64 + '.png'])
+    baseline = sum(pager._estimator(m.text) for m in raw.read_all())
+    assert pager._media_library is library
+    assert pager._media_tokens(raw.read_all()) == [0] * 7
+    assert pager.window_tokens() == baseline
+    assert pager.find_boundary(raw.read_all()) is not None
+    store.close()
+
+
+def test_pager_media_disabled_is_zero_io_and_baseline_identical(tmp_path, example_yaml_path, caplog):
+    cfg, now, raw, store, _, _, pager = _pager(tmp_path, example_yaml_path, responses=[_valid_facts()])
+    _append_turns(raw, now, 4, text_size=80)
+    raw.append('user', 'with media', ['media/2099-01-01/' + '0' * 64 + '.png'])
+    now[0] += 60
+    raw.append('assistant', 'reply')
+    window = raw.read_all()
+    baseline = sum(pager._estimator(m.text) for m in window)
+    baseline_cut = pager.find_boundary(window)
+    assert baseline_cut is not None and cfg.media.enabled is False
+
+    # Media enabled in config but no library injected: still no media accounting.
+    enabled = replace(cfg, media=replace(cfg.media, enabled=True))
+    no_library = MemoryPager(
+        raw_log=raw, store=store, embedder=FakeEmbedder(dim=8), client=FakeClient(['[]']), config=enabled,
+        clock=lambda: now[0], purify_instruction=PURIFY_INSTR, sleep=lambda _: None,
+        probe=lambda: False, media_library=None,
+    )
+    # Disabled config with a library that explodes on any touch: the library is dropped at wiring.
+    lethal = SimpleNamespace(
+        lookup_many=lambda refs: pytest.fail('disabled media must not consult the index'),
+    )
+    # The same non-empty raw log as the baseline: an empty log would compare 0 against
+    # the baseline and prove nothing.
+    disabled = replace(cfg, media=replace(cfg.media, enabled=False))
+    pager2 = MemoryPager(
+        raw_log=raw, store=store, embedder=FakeEmbedder(dim=8), client=FakeClient(['[]']), config=disabled,
+        clock=lambda: now[0], purify_instruction=PURIFY_INSTR, sleep=lambda _: None,
+        probe=lambda: False, media_library=lethal,
+    )
+    for subject in (pager, no_library, pager2):
+        assert subject._media_library is None
+        assert subject.window_tokens() == baseline
+        assert subject.find_boundary(window) == baseline_cut
+    assert pager2.evict().reason == (
+        'below_threshold' if baseline < cfg.window.hard_limit_tokens else 'ok'
+    )
+    assert 'index' not in caplog.text and '.png' not in caplog.text
+    store.close()
+
+
+def test_pager_accounting_never_opens_media_files(tmp_path, example_yaml_path, fake_av, monkeypatch):
+    library = MediaLibrary(tmp_path / 'memory', clock=lambda: 0)
+    record = library.import_bytes(_png_bytes())
+    cfg, _, _, store, pager = _media_pager(tmp_path, example_yaml_path, library)
+    messages = _messages(('user', 'look', [record.path]), ('assistant', 'reply', []))
+    # Spy at the media module's own open helper: it is the single funnel for both
+    # the index and every media object, on every platform (os.open/builtins.open
+    # are bypassed on Windows, where the library pins handles via ctypes).
+    opened = []
+    real_open_at = app_media._open_at
+
+    @contextmanager
+    def spy_open_at(path, directory, mode):
+        opened.append(str(path))
+        with real_open_at(path, directory, mode) as handle:
+            yield handle
+
+    monkeypatch.setattr(app_media, '_open_at', spy_open_at)
+    for name in ('read', 'read_bytes', 'import_bytes', 'import_file'):
+        monkeypatch.setattr(
+            library, name,
+            lambda *args, **kwargs: pytest.fail(f'accounting must not call MediaLibrary.{name}'),
+        )
+    fake_av.calls.clear()
+    assert pager._media_tokens(messages) == [258, 0]
+    # Only the index may be read; the media object and the decoder are never touched.
+    assert opened and all(path.endswith('index.jsonl') for path in opened)
+    assert not [path for path in opened if record.sha256 in path]
+    assert fake_av.calls == []
+    store.close()
+
+
+def _media_record(sha, *, width=768, height=768):
+    """One indexed image record: 768x768 is exactly one tile -> 258 tokens."""
+    return SimpleNamespace(kind='image', width=width, height=height, duration_seconds=None,
+                           sha256=sha, path=f'media/1970-01-01/{sha}.png')
+
+
+def test_pager_media_same_medium_different_refs_charged_once(tmp_path, example_yaml_path):
+    sha = 'a' * 64
+    ref_a, ref_b = f'media/1970-01-01/{sha}.png', f'media/1970-01-01/{"b" * 64}.png'
+    table = {ref_a: _media_record(sha), ref_b: _media_record(sha)}
+    lookups = []
+
+    def lookup_many(refs):
+        lookups.append(list(refs))
+        return {ref: table[ref] for ref in refs if ref in table}
+
+    cfg, _, _, store, pager = _media_pager(tmp_path, example_yaml_path, SimpleNamespace(lookup_many=lookup_many))
+    messages = _messages(
+        ('user', 'first', [ref_a]),
+        ('assistant', 'reply', [ref_a]),      # assistant refs are never charged
+        ('user', 'again', [ref_b]),           # same sha256 through another ref: already charged
+        ('user', 'last', [ref_a, ref_b]),     # both refs already charged
+    )
+    assert pager._media_tokens(messages) == [258, 0, 0, 0]
+    expected_refs = [ref_a, ref_b, ref_a, ref_b]  # user refs only, duplicates included
+    assert lookups and all(entry == expected_refs for entry in lookups)
+    text = [pager._estimator(message.text) for message in messages]
+    assert pager._message_tokens(messages) == [text[0] + 258, text[1], text[2], text[3]]
+    store.close()
+
+
+def test_pager_media_without_identity_is_charged_per_reference(tmp_path, example_yaml_path):
+    # A record with neither sha256 nor path cannot be de-duplicated, so every
+    # user reference is charged (documented in MemoryPager._media_weights).
+    record = SimpleNamespace(kind='audio', width=None, height=None, duration_seconds=1.0)
+    cfg, _, _, store, pager = _media_pager(
+        tmp_path, example_yaml_path, SimpleNamespace(lookup_many=lambda refs: {ref: record for ref in refs}),
+    )
+    messages = _messages(('user', 'first', ['media/x.png']), ('user', 'second', ['media/x.png']))
+    assert pager._media_tokens(messages) == [32, 32]
+    store.close()
+
+
+def test_media_weight_changes_should_evict_boundary_and_evict(tmp_path, example_yaml_path):
+    sha = 'c' * 64
+    ref_early, ref_late = f'media/1970-01-01/{sha}.png', f'media/1970-01-01/{"d" * 64}.png'
+    record = _media_record(sha)
+    table = {ref_early: record, ref_late: record}
+    lookups = []
+
+    def lookup_many(refs):
+        lookups.append(list(refs))
+        return {ref: table[ref] for ref in refs if ref in table}
+
+    # cut=2 (after "assistant zero") is a strong boundary: a saturated gap and
+    # unrelated text. cut=4 (after "assistant one") is a weak one: no gap, identical text.
+    unit = np.eye(8, dtype=np.float32)
+    vectors = {"assistant zero": unit[0], "user one": unit[1],
+               "assistant one": unit[0], "user two": unit[0]}
+    cfg, now, raw, store, pager = _media_pager(
+        tmp_path, example_yaml_path, SimpleNamespace(lookup_many=lookup_many),
+        hard=400, target=150, responses=[_valid_facts()], vectors=vectors,
+    )
+    client = pager._client
+    now[0] = 1000
+    raw.append('user', 'user zero', [ref_early])
+    now[0] = 1001
+    raw.append('assistant', 'assistant zero')
+    now[0] += 10 * cfg.pager.boundary_gap_cap_seconds
+    raw.append('user', 'user one')
+    now[0] += 60
+    raw.append('assistant', 'assistant one')
+    raw.append('user', 'user two', [ref_late])  # same ts as the previous message: dt = 0
+    now[0] += 60
+    raw.append('assistant', 'assistant two')
+
+    window = raw.read_all()
+    assert [message.role for message in window] == ['user', 'assistant'] * 3
+    text = [pager._estimator(message.text) for message in window]
+    # Charged once per active window, on the first user reference.
+    assert pager._media_tokens(window) == [258, 0, 0, 0, 0, 0]
+    assert lookups[0] == [ref_early, ref_late]
+    assert pager.window_tokens() == sum(text) + 258
+
+    # The medium is referenced again after both cuts, so the retained weight keeps
+    # charging it. Pin the hard limit one token above the weight kept by cut=4.
+    kept_cut4 = text[4] + text[5] + 258
+    cfg_low = replace(cfg, window=replace(
+        cfg.window, hard_limit_tokens=kept_cut4 + 1, evict_target_tokens=150,
+    ))
+    pager._config = cfg_low
+    plain_store = Store(tmp_path / 'plain.db', categories=cfg.pager.categories, clock=lambda: now[0])
+    plain = MemoryPager(  # media disabled -> text-only accounting
+        raw_log=raw, store=plain_store, embedder=FakeEmbedder(dim=8, vectors=vectors),
+        client=FakeClient(['[]']), config=cfg_low, clock=lambda: now[0], purify_instruction=PURIFY_INSTR,
+        sleep=lambda _: None, probe=lambda: False, media_library=None,
+    )
+    assert plain.window_tokens() == sum(text) < cfg_low.window.hard_limit_tokens <= pager.window_tokens()
+    assert not plain.should_evict() and pager.should_evict()
+    assert plain.evict().reason == 'below_threshold'
+
+    weighted_cut = pager.find_boundary(window)
+    plain_cut = plain.find_boundary(window)
+    assert plain_cut is not None and weighted_cut is not None
+    # Text-only: both candidates fit, so the stronger boundary wins.
+    assert plain_cut.cut_index == 2
+    # Weighted: cut=2 would retain the re-referenced medium on top of the suffix
+    # text and no longer fits under the hard limit, so only cut=4 stays feasible.
+    assert weighted_cut.cut_index == 4
+    assert weighted_cut.cut_msg_id == window[3].msg_id
+
+    result = pager.evict()
+    assert not result.skipped and result.reason == 'ok' and result.cut == weighted_cut
+    assert result.evicted_count == 4 and client.calls == 1
+    assert store.get_active_cursor() == window[3].msg_id
+
+    # Cursor advanced: the window is re-metered and the medium is charged again there.
+    remaining = raw.active_window(store.get_active_cursor())
+    assert [message.text for message in remaining] == ['user two', 'assistant two']
+    assert pager._media_tokens(remaining) == [258, 0]
+    assert pager.window_tokens() == kept_cut4 < cfg_low.window.hard_limit_tokens
+    assert plain._message_tokens(remaining) == [text[4], text[5]]
+    plain_store.close()
+    store.close()
+
+
+# ---------- v0.3 C1 Stage 2：候选断点的保留权重 = 移动游标后的实际窗口权重 ----------
+
+
+def _media_audio_record(sha, seconds):
+    """One indexed audio record; 1.0 s -> ceil(1.0 * 32) = 32 tokens."""
+    return SimpleNamespace(kind='audio', width=None, height=None, duration_seconds=seconds,
+                           sha256=sha, path=f'media/1970-01-01/{sha}.wav')
+
+
+def _suffix_first_media_window(raw, now, cfg, shared_ref, suffix_ref):
+    """Six messages with exactly two candidate cuts and media split across them.
+
+    * ``shared_ref`` is first charged at index 0 (inside the prefix of cut=2) and
+      referenced again at index 2, so it must stay charged after cut=2.
+    * ``suffix_ref`` has its *first* user reference at index 4, i.e. only inside
+      the kept suffix of both cuts; it must be charged exactly once there.
+    * Assistant refs (indexes 1 and 3) are never charged.
+    """
+    now[0] = 1000
+    raw.append('user', 'user zero', [shared_ref])
+    now[0] += 60
+    raw.append('assistant', 'assistant zero', [shared_ref, suffix_ref])
+    now[0] += 10 * cfg.pager.boundary_gap_cap_seconds  # saturated gap: cut=2 scores high
+    raw.append('user', 'user one', [shared_ref])
+    now[0] += 60
+    raw.append('assistant', 'assistant one', [suffix_ref])
+    raw.append('user', 'user two', [suffix_ref, suffix_ref])  # same ts as above: dt = 0 -> cut=4 scores 0
+    now[0] += 60
+    raw.append('assistant', 'assistant two')
+    return raw.read_all()
+
+
+def _suffix_first_media_setup(tmp_path, example_yaml_path):
+    shared_sha, suffix_sha = 'a' * 64, 'b' * 64
+    shared_ref = f'media/1970-01-01/{shared_sha}.png'
+    suffix_ref = f'media/1970-01-01/{suffix_sha}.wav'
+    table = {shared_ref: _media_record(shared_sha), suffix_ref: _media_audio_record(suffix_sha, 1.0)}
+    lookups = []
+
+    def lookup_many(refs):
+        lookups.append(list(refs))
+        return {ref: table[ref] for ref in refs if ref in table}
+
+    unit = np.eye(8, dtype=np.float32)
+    cfg, now, raw, store, pager = _media_pager(
+        tmp_path, example_yaml_path, SimpleNamespace(lookup_many=lookup_many),
+        hard=400, target=150, responses=[_valid_facts()],
+        vectors={'assistant zero': unit[0], 'user one': unit[1],
+                 'assistant one': unit[2], 'user two': unit[2]},
+    )
+    window = _suffix_first_media_window(raw, now, cfg, shared_ref, suffix_ref)
+    return cfg, raw, store, pager, window, lookups, shared_ref, suffix_ref
+
+
+def test_find_boundary_charges_suffix_first_media_once(tmp_path, example_yaml_path, caplog):
+    """A medium whose first reference lives only in the kept suffix is charged once.
+
+    Regression: computing the retained weight as "window total minus evicted
+    prefix" and then re-adding every medium still referenced by the suffix
+    double-charges a medium that is *first* referenced in that suffix.
+    """
+    cfg, raw, store, pager, window, lookups, shared_ref, suffix_ref = _suffix_first_media_setup(
+        tmp_path, example_yaml_path)
+    text = [pager._estimator(message.text) for message in window]
+    # Charged once per active window, on the first user reference.
+    assert pager._media_tokens(window) == [258, 0, 0, 0, 32, 0]
+    candidates = [
+        index + 1 for index in range(len(window) - 1)
+        if window[index].role == 'assistant' and window[index + 1].role == 'user'
+    ]
+    assert candidates == [2, 4]  # two candidates: wrong accounting can pick the wrong one
+
+    kept_cut2 = sum(text[2:]) + 258 + 32   # shared re-charged at index 2, suffix-only charged once
+    kept_cut4 = sum(text[4:]) + 32
+    double_charged_cut2 = kept_cut2 + 32   # the bug: suffix-only medium added on top of the base
+    hard_limit = kept_cut2 + 1
+    # Correct weight strictly below the hard limit; the double-charged weight is not.
+    assert kept_cut4 < kept_cut2 < hard_limit <= double_charged_cut2
+    pager._config = replace(cfg, window=replace(cfg.window, hard_limit_tokens=hard_limit))
+
+    lookups.clear()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=memory_pager.__name__):
+        boundary = pager.find_boundary(window)
+    assert boundary is not None
+    # cut=2 stays feasible and outscores cut=4 (saturated gap + orthogonal vectors).
+    assert boundary.cut_index == 2 and boundary.cut_msg_id == window[1].msg_id
+    assert 'buffer band exhausted' not in caplog.text
+    # One batched index lookup for the whole candidate scan: no per-candidate re-reads.
+    assert lookups == [[shared_ref, shared_ref, suffix_ref, suffix_ref]]
+
+    # Moving the cursor to the chosen cut re-meters the kept window exactly as assumed.
+    store.set_active_cursor(boundary.cut_msg_id)
+    kept = raw.active_window(store.get_active_cursor())
+    assert [message.msg_id for message in kept] == [message.msg_id for message in window[2:]]
+    assert pager._media_tokens(kept) == [258, 0, 32, 0]
+    assert pager.window_tokens() == kept_cut2 < hard_limit
+    store.close()
+
+
+@pytest.mark.parametrize("cut_index", [2, 4], ids=["shared-plus-suffix-only", "suffix-only"])
+def test_find_boundary_retained_weight_equals_post_cursor_window(
+    tmp_path, example_yaml_path, caplog, cut_index,
+):
+    """Feasibility of each candidate must match the weight of the window it leaves."""
+    cfg, raw, store, pager, window, lookups, shared_ref, suffix_ref = _suffix_first_media_setup(
+        tmp_path, example_yaml_path)
+    other = 4 if cut_index == 2 else 2
+    text = [pager._estimator(message.text) for message in window]
+    expected_retained = (sum(text[2:]) + 258 + 32) if cut_index == 2 else (sum(text[4:]) + 32)
+    retained = sum(pager._message_tokens(window[cut_index:]))
+    other_retained = sum(pager._message_tokens(window[other:]))
+    # Each medium once: shared after cut=2, suffix-only after either cut.
+    assert retained == expected_retained
+    assert other_retained == (
+        (sum(text[4:]) + 32) if cut_index == 2 else (sum(text[2:]) + 258 + 32)
+    )
+
+    # (a) Hard limit one token above the retained weight: the cut must stay feasible.
+    pager._config = replace(cfg, window=replace(cfg.window, hard_limit_tokens=retained + 1))
+    lookups.clear()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=memory_pager.__name__):
+        feasible = pager.find_boundary(window)
+    assert len(lookups) == 1  # a single find_boundary reads the index exactly once
+    assert feasible is not None and feasible.cut_index == cut_index
+    assert 'buffer band exhausted' not in caplog.text
+
+    # (b) Hard limit exactly at the retained weight: the cut must be treated as infeasible.
+    pager._config = replace(cfg, window=replace(cfg.window, hard_limit_tokens=retained))
+    lookups.clear()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=memory_pager.__name__):
+        strict = pager.find_boundary(window)
+    assert len(lookups) == 1
+    if other_retained < retained:
+        assert strict is not None and strict.cut_index == other
+        assert 'buffer band exhausted' not in caplog.text
+    else:
+        assert 'buffer band exhausted' in caplog.text
+
+    # (c) The retained weight the decision used equals the window after moving the cursor.
+    store.set_active_cursor(window[cut_index - 1].msg_id)
+    kept = raw.active_window(store.get_active_cursor())
+    assert [message.msg_id for message in kept] == [message.msg_id for message in window[cut_index:]]
+    assert pager._media_tokens(kept) == ([258, 0, 32, 0] if cut_index == 2 else [32, 0])
+    assert pager.window_tokens() == retained
+    store.close()
+

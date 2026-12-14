@@ -30,6 +30,7 @@ from app.context_builder import ContextBuildError, ContextBuilder, format_local_
 from app.core import CompanionCore, CoreError, split_bubbles
 from app.embedder import Embedder, FastEmbedEmbedder
 from app.llm import AgyCliClient, ChatClient, GeminiClient, LLMError, OpenAICompatClient, build_fallback_client
+from app.media import MediaLibrary
 from app.memory_pager import EvictResult, MemoryPager, PURIFY_DRAIN_INTERVAL_SECONDS
 from app.mod_host import ModHost
 from app.rawlog import RawLog, RawLogError, RawMessage
@@ -156,6 +157,13 @@ def build_core(
         embedder = FastEmbedEmbedder(cfg.models.embedding)
 
     memory_dir = Path(cfg.paths.memory_dir)
+    # Built only while media is enabled, and without any filesystem access: a disabled config
+    # never constructs or probes the library, so startup stays identical to a media-free build.
+    media_library = MediaLibrary(
+        memory_dir, clock=_now,
+        max_image_bytes=cfg.media.max_image_bytes, max_audio_bytes=cfg.media.max_audio_bytes,
+        max_image_pixels=cfg.media.max_image_pixels, max_audio_seconds=cfg.media.max_audio_seconds,
+    ) if cfg.media.enabled else None
     raw_log = RawLog(memory_dir / "raw_logs.jsonl", clock=_now)
     store = Store(cfg.paths.db_path, categories=cfg.pager.categories, clock=_now)
     try:
@@ -168,7 +176,7 @@ def build_core(
         pager = MemoryPager(
             raw_log=raw_log, store=store, embedder=embedder, client=purify_client,
             config=cfg, clock=_now, purify_instruction=PURIFY_INSTRUCTION,
-            alert_callback=_alert, probe=None,
+            alert_callback=_alert, probe=None, media_library=media_library,
         )
         hooks_on = cfg.mod_host.enabled
         gate = mod_host.gate_decision if hooks_on and cfg.mod_host.gate_enabled else None

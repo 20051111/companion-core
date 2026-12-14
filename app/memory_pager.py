@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -82,6 +83,63 @@ def estimate_tokens(text: str, *, token_estimator: str, tiktoken_encoding: str) 
         raise
     except Exception as exc:
         raise PagerError(f"cannot estimate tokens: {exc}") from exc
+
+
+_MEDIA_TILE_PIXELS = 768
+_MEDIA_TILE_TOKENS = 258
+_MEDIA_AUDIO_TOKENS_PER_SECOND = 32
+
+
+def estimate_media_tokens(record: Any) -> int:
+    """Estimate the paging weight of one indexed media record; never opens media.
+
+    Images cost 258 tokens per 768x768 tile (a partial tile counts as one); audio
+    costs 32 tokens per second rounded up. Any other kind, missing field or
+    non-finite/non-numeric value weighs zero. Index metadata only: this is a page
+    rotation weight, not an exact billing figure.
+    """
+    kind = _media_field(record, "kind")
+    if kind == "image":
+        width = _media_number(_media_field(record, "width"))
+        height = _media_number(_media_field(record, "height"))
+        if width is None or height is None:
+            return 0
+        tiles = max(1, math.ceil(width / _MEDIA_TILE_PIXELS)) * max(1, math.ceil(height / _MEDIA_TILE_PIXELS))
+        return _MEDIA_TILE_TOKENS * tiles
+    if kind == "audio":
+        seconds = _media_number(_media_field(record, "duration_seconds"))
+        if seconds is None:
+            return 0
+        return math.ceil(seconds * _MEDIA_AUDIO_TOKENS_PER_SECOND)
+    return 0
+
+
+def _media_field(record: Any, name: str) -> Any:
+    """Read one index field by attribute first, then by key; missing is ``None``."""
+    try:
+        return getattr(record, name)
+    except AttributeError:
+        pass
+    try:
+        return record[name]
+    except (TypeError, KeyError, IndexError):
+        return None
+
+
+def _media_number(value: Any) -> float | None:
+    """Accept only real int/float (bool counts as 1) as a positive finite number, else ``None``.
+
+    Strings, ``None`` and every other type are never coerced: a value that is not
+    already numeric weighs zero rather than being parsed into a number.
+    """
+    if isinstance(value, bool):
+        return 1.0
+    if not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return number
 
 
 class TokenEstimator:
@@ -176,6 +234,7 @@ class MemoryPager:
         probe: Callable[[], bool] | None = None,
         sleep: Callable[[float], None] | None = None,
         redline: Callable[[str], str | None] | None = None,
+        media_library: Any | None = None,
     ) -> None:
         self._raw_log = raw_log
         self._store = store
@@ -197,31 +256,197 @@ class MemoryPager:
             token_estimator=config.window.token_estimator,
             tiktoken_encoding=config.window.tiktoken_encoding,
         )
+        # Disabled media keeps the pager byte-identical to a media-free build:
+        # the library is dropped here so no code path below can touch the index.
+        media_config = getattr(config, "media", None)
+        enabled = media_config is not None and getattr(media_config, "enabled", False) is True
+        self._media_library = media_library if enabled and media_library is not None else None
 
     def set_redline(self, checker: Callable[[str], str | None] | None) -> None:
         self._redline = checker
 
     def window_tokens(self) -> int:
         cursor = self._store.get_active_cursor()
-        return sum(self._estimator(message.text) for message in self._raw_log.active_window(cursor))
+        return sum(self._message_tokens(self._raw_log.active_window(cursor)))
 
     def should_evict(self) -> bool:
         return self.window_tokens() >= self._config.window.hard_limit_tokens
 
     def _message_tokens(self, messages: Sequence[RawMessage]) -> list[int]:
-        return [self._estimator(message.text) for message in messages]
+        """Text tokens plus the media weight charged to each message.
+
+        With no user media, or media disabled, this equals the text-only counts.
+        """
+        media_tokens = self._media_tokens(messages)
+        return [
+            self._estimator(message.text) + media_tokens[index]
+            for index, message in enumerate(messages)
+        ]
+
+    def _media_tokens(self, messages: Sequence[RawMessage]) -> list[int]:
+        """Media weight per message from index metadata only.
+
+        Only ``user`` media_refs are charged. The same indexed media is charged
+        once per active window, on the first message that references it. Lookup
+        misses and lookup failures weigh zero and never propagate.
+        """
+        counts = [0] * len(messages)
+        for index, weight in self._media_weights(messages, self._media_records_by_ref(messages))[0]:
+            counts[index] += weight
+        return counts
+
+    def _resolved_message_tokens(
+        self, messages: Sequence[RawMessage],
+    ) -> tuple[list[int], dict[str, tuple[str | None, int]]]:
+        """Per-message tokens plus the resolved media map, from one index lookup."""
+        media_by_ref = self._media_records_by_ref(messages)
+        counts = [0] * len(messages)
+        for index, weight in self._media_weights(messages, media_by_ref)[0]:
+            counts[index] += weight
+        token_counts = [
+            self._estimator(message.text) + counts[index]
+            for index, message in enumerate(messages)
+        ]
+        return token_counts, media_by_ref
+
+    @staticmethod
+    def _media_weights(
+        messages: Sequence[RawMessage], media_by_ref: dict[str, tuple[str | None, int]],
+    ) -> tuple[list[tuple[int, int]], list[tuple[str | None, int]]]:
+        """Spread resolved media weight over the user messages that reference it.
+
+        ``media_by_ref`` comes from ``_media_records_by_ref``. The first view is
+        a list of ``(message index, tokens)`` in window order, each message
+        charged only for the media it is the first to reference in the window;
+        the second is ``(identity, tokens)`` per charged reference in that same
+        order. A medium without a usable identity cannot be de-duplicated and
+        is charged on every reference.
+        """
+        charged: set[str] = set()
+        per_message: list[tuple[int, int]] = []
+        per_ref: list[tuple[str | None, int]] = []
+        for index, message in enumerate(messages):
+            if message.role != "user" or not message.media_refs:
+                continue
+            total = 0
+            for ref in message.media_refs:
+                entry = media_by_ref.get(ref)
+                if entry is None:
+                    continue
+                identity, weight = entry
+                if identity is not None:
+                    if identity in charged:
+                        continue
+                    charged.add(identity)
+                total += weight
+                per_ref.append((identity, weight))
+            if total:
+                per_message.append((index, total))
+        return per_message, per_ref
+
+    @staticmethod
+    def _media_identity(record: Any) -> str | None:
+        """Stable identity of an indexed record: full sha256, else canonical path.
+
+        ``None`` marks a record without a usable identity; such a weight is
+        charged on every reference because it cannot be de-duplicated.
+        """
+        try:
+            digest = record.sha256
+        except AttributeError:
+            digest = None
+        if isinstance(digest, str) and digest:
+            return digest
+        try:
+            path = record.path
+        except AttributeError:
+            path = None
+        return path if isinstance(path, str) and path else None
+
+    def _media_records_by_ref(self, messages: Sequence[RawMessage]) -> dict[str, tuple[str | None, int]]:
+        """Map every user ref in ``messages`` to ``(identity, weight)`` via one index lookup.
+
+        Refs the index does not know, and every ref when the lookup fails or
+        media is disabled, are simply absent. Nothing here opens media; the
+        result is derived from the same batch lookup the per-message charging
+        uses so the pager never reads the index twice per window.
+        """
+        library = self._media_library
+        if library is None:
+            return {}
+        refs: list[str] = []
+        for message in messages:
+            if message.role == "user" and message.media_refs:
+                refs.extend(message.media_refs)
+        if not refs:
+            return {}
+        try:
+            records = library.lookup_many(refs)
+        except Exception:
+            return {}
+        resolved: dict[str, tuple[str | None, int]] = {}
+        for ref in refs:
+            if ref in resolved:
+                continue
+            record = records.get(ref) if isinstance(records, dict) else None
+            if record is None:
+                continue
+            try:
+                weight = estimate_media_tokens(record)
+            except Exception:
+                continue
+            if weight > 0:
+                resolved[ref] = (self._media_identity(record), weight)
+        return resolved
 
     def find_boundary(self, messages: list[RawMessage]) -> Boundary | None:
         """Score feasible cuts near the target, or cut the most tokens within the band."""
         if not messages:
             return None
 
-        token_counts = self._message_tokens(messages)
+        # Media is charged once per active window, on its first user reference.
+        # A cut drops the prefix, but a medium referenced again in the kept
+        # suffix must stay charged there. The kept window is therefore
+        # re-weighed per candidate from the records resolved once above, never
+        # as "total minus prefix", which would let a shared medium vanish with
+        # the prefix and understate the retained weight.
+        token_counts, media_by_ref = self._resolved_message_tokens(messages)
         prefix_tokens: list[int] = []
         total = 0
         for count in token_counts:
             total += count
             prefix_tokens.append(total)
+
+        def remaining_weight(cut: int) -> int:
+            """Weight of the kept window ``messages[cut:]`` as charged after the cut.
+
+            Exactly what ``window_tokens`` will report once the cursor moves to
+            ``cut``: the text of the kept messages plus the media the kept window
+            charges, i.e. every resolved medium referenced by a user message at
+            or after the cut, each counted once. The window before the cut
+            already charged the media that first appears in the kept suffix, so
+            the prefix sums are not reused here; a medium shared across the cut
+            stays in the kept weight instead of vanishing with the prefix, and
+            one that only appears in the kept suffix is not charged twice.
+            """
+            kept = 0
+            seen: set[str] = set()
+            for index in range(cut, len(messages)):
+                message = messages[index]
+                kept += self._estimator(message.text)
+                if message.role != "user":
+                    continue
+                for ref in message.media_refs:
+                    entry = media_by_ref.get(ref)
+                    if entry is None:
+                        continue
+                    identity, weight = entry
+                    if identity is not None:
+                        if identity in seen:
+                            continue
+                        seen.add(identity)
+                    kept += weight
+            return kept
 
         # A candidate is the position after an assistant immediately followed by
         # a user.  Keeping the position in this form makes the cut prefix clear.
@@ -244,7 +469,12 @@ class MemoryPager:
             return None
 
         limit = self._config.window.hard_limit_tokens
-        feasible = [cut for cut in band if total - prefix_tokens[cut - 1] < limit]
+        # The prefix is measured as charged in this window; the kept suffix is
+        # measured as it will be charged after the cut (media still referenced
+        # from the suffix stays charged there).
+        feasible = [
+            cut for cut in band if remaining_weight(cut) < limit
+        ]
         if not feasible:
             # The leftmost cut viewed from the newest end leaves the shortest suffix.
             feasible = [min(band, key=lambda cut: len(messages) - cut)]
