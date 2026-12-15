@@ -46,6 +46,12 @@ QQ_FACE_PLACEHOLDER = '[QQ表情]'
 # text only; it never claims that the audio was heard. Same rule as the C2a constants above:
 # import this definition instead of hardcoding a variant.
 AUDIO_UNAVAILABLE_PLACEHOLDER = '[语音：未随本轮发送]'
+# C2b: audio formats a multimodal main model reads directly from the original bytes. Anything
+# else that still passes the gate (e.g. AMR) must be transcoded in memory to WAV before it is
+# sent; the decision is made from the indexed mime only, never from the file name.
+DIRECT_READ_AUDIO_MIMES = frozenset({
+    'audio/wav', 'audio/mpeg', 'audio/aac', 'audio/ogg', 'audio/flac', 'audio/aiff',
+})
 
 
 class MediaRejectionReason(StrEnum):
@@ -894,6 +900,24 @@ class MediaLibrary:
         if match:
             _require((match[2], match[3]) == (digest, info.ext), 'media hash or format mismatch')
         return MediaRecord(**asdict(info), ts=0, sha256=digest, path=relative, source='local'), data
+
+    def is_archived(self, ref: str | Path) -> bool:
+        """Whether ``ref`` points at an archived original, by string shape alone.
+
+        Pure string work: no index read, no file IO. It mirrors the archive rejections of
+        ``_read`` so a caller can attribute a degraded voice segment without opening anything.
+        """
+        try:
+            relative = self._reference(ref)
+        except MediaError:
+            return False
+        lowered = relative.lower()
+        leaf = lowered.rsplit('/', 1)[-1]
+        return bool(
+            _ARCHIVE_PATH.fullmatch(lowered)
+            or _ARCHIVE_SHORT_NAME.fullmatch(leaf)
+            or _ARCHIVE_DIGEST_LEAF.fullmatch(leaf)
+        )
 
     def read(self, ref: str | Path) -> MediaRecord:
         """Inspect a library file without consulting or mutating the index."""
