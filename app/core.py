@@ -12,6 +12,7 @@ from app.config import Config, OutputCfg
 from app.context_builder import BuiltContext, ContextBuildError, ContextBuilder
 from app.llm import ChatClient, LLMError
 from app.memory_pager import EvictResult, MemoryPager, PagerError, estimate_tokens
+from app.media import MediaLibrary, is_local_media_ref
 from app.rawlog import RawLog, RawLogError, RawMessage
 from app.retrieval import Hit, RetrievalError, Retriever
 from app.store import Store, StoreError
@@ -175,6 +176,7 @@ class CompanionCore:
         monotonic: Callable[[], float] | None = None,
         gate: Callable[[Any], bool] | None = None,
         inject: Callable[[Any], tuple[str, ...]] | None = None,
+        media_library: MediaLibrary | None = None,
     ) -> None:
         self.gate = gate
         self.inject = inject
@@ -187,6 +189,9 @@ class CompanionCore:
         self.client = client
         self.pager = pager
         self.purify_client = purify_client
+        # C2a: injected by the assembler, only built while media is enabled. Stored by reference
+        # here; constructing the core never touches the library or the filesystem.
+        self._media_library = media_library
         self._now = clock if clock is not None else (lambda: int(time.time()))
         self._last_prompt: BuiltContext | None = None
         self.fallback_client = fallback_client
@@ -195,10 +200,18 @@ class CompanionCore:
         self._consecutive_main_failures = 0
         self._monotonic = monotonic if monotonic is not None else time.monotonic
         self._rich_request: tuple[dict, ...] = ()
+        # C2a: the public ``prepare`` keeps its original five-parameter C0 contract and is never
+        # shadowed on the instance. A turn that needs the C2a-only arguments (this batch's live
+        # msg_ids, the history placeholder switch) calls ``_prepare_turn`` explicitly.
         # B6 (方案 A): the four output guards exist only while main-chat thinking is on.
         # ``none`` keeps the legacy reply path byte-for-byte; the two output debug switches
         # can never bypass the guards while this flag is true.
         self._guarded = getattr(getattr(config, "models", None), "main_chat_thinking_effort", "none") != "none"
+
+    @property
+    def media_library(self) -> MediaLibrary | None:
+        """The media library shared with the pager, or ``None`` if not supplied."""
+        return self._media_library
 
     def capabilities(self) -> frozenset[str]:
         """Main-model + fallback intersection consumed by ModHost (``requires`` / ``optional``)."""
@@ -342,7 +355,7 @@ class CompanionCore:
 
     def handle_turn(self, text: str, media: list | None = None) -> list[str]:
         try:
-            self.raw_log.append("user", text, media_refs=media)
+            self.ingest_user(text, media)
             prompt = self.context_builder.build(text)
             reply = self._guarded_call(lambda: self._chat(prompt))
             # Leave invalid return types to RawLog so its existing error path stays intact.
@@ -361,19 +374,45 @@ class CompanionCore:
         return split_bubbles(reply)
 
     def ingest_user(self, text: str, media: list | None = None) -> RawMessage:
-        """立即追加一行用户日志，不可取消。"""
+        """立即追加用户日志；启用媒体时，在不可撤销的追加前剔除不安全引用。"""
+        if isinstance(media, list) and media and getattr(getattr(self.config, "media", None), "enabled", False):
+            safe_refs = [ref for ref in media if is_local_media_ref(ref)]
+            if len(safe_refs) != len(media):
+                logger.warning("Unsafe user media references stripped (%d item(s))", len(media) - len(safe_refs))
+            media = safe_refs
         return self.raw_log.append("user", text, media_refs=media)
 
     def prepare(
         self, joined_query: str, *, mark_accessed: bool = False, cancel: threading.Event | None = None,
         last_msg_id: int | None = None,
     ) -> BuiltContext | None:
-        """为一批消息拼装提示词，取消已置位时返回 None。"""
+        """为一批消息拼装提示词，取消已置位时返回 None（C0 公开契约，签名不变）。"""
+        return self._prepare_turn(
+            joined_query, mark_accessed=mark_accessed, cancel=cancel, last_msg_id=last_msg_id,
+        )
+
+    def _prepare_turn(
+        self, joined_query: str, *, mark_accessed: bool = False, cancel: threading.Event | None = None,
+        last_msg_id: int | None = None, turn_msg_ids: tuple[int, ...] = (),
+        media_placeholder: bool | None = None,
+    ) -> BuiltContext | None:
+        """协调器专用的准备路径：只在本轮确有需要时才向 build 转发 C2a 参数。
+
+        启用媒体时，``turn_msg_ids`` 标识本批用户行，只有其余带 media_refs 的历史/pending
+        用户行追加占位符。``media_placeholder`` 覆盖构造期的开关，不依赖直读所需的媒体库。
+        两者为空/None 时一律不转发，build 收到的参数与 C0 基线完全相同。
+        """
         blocks, self.injected_blocks = self.injected_blocks, ()
         if cancel is not None and cancel.is_set():
             return None
+        extra: dict[str, Any] = {}
+        if blocks:
+            extra["injected_blocks"] = blocks
+        if turn_msg_ids:
+            extra["turn_msg_ids"] = tuple(turn_msg_ids)
+        if media_placeholder is not None:
+            extra["media_placeholder"] = bool(media_placeholder)
         try:
-            extra = {"injected_blocks": blocks} if blocks else {}
             ctx = self.context_builder.build(
                 joined_query, mark_accessed=mark_accessed, last_msg_id=last_msg_id, **extra,
             )

@@ -26,6 +26,7 @@ from app.context_builder import (
 )
 from app.embedder import FakeEmbedder, FastEmbedEmbedder
 from app.llm import FakeClient, GeminiClient, OpenAICompatClient
+from app.media import HISTORY_MEDIA_PLACEHOLDER
 from app.rawlog import RawLog
 from app.retrieval import Hit, Retriever
 from app.store import Store
@@ -1015,3 +1016,48 @@ def test_injected_blocks_are_separate_escaped_and_before_the_latest_user(builder
     assert injected.user_text == baseline.user_text.removesuffix(escape(text)) + expected + escape(text)
     assert injected.system_instruction.encode("utf-8") == baseline.system_instruction.encode("utf-8")
     assert injected.history == baseline.history
+
+
+# ---------------------------------------------------------------------------
+# v0.3 C2a: history media is a shared placeholder, never re-sent as bytes.
+# ---------------------------------------------------------------------------
+
+
+def test_media_placeholder_marks_history_rows_but_not_the_live_turn(builder_args):
+    raw_log = builder_args["raw_log"]
+    first = raw_log.append("user", "看图", media_refs=["media/2020-01-01/a.png"])
+    raw_log.append("assistant", "收到")
+    live = raw_log.append("user", "再看看", media_refs=["media/2020-01-01/b.png"])
+    builder = ContextBuilder(**(builder_args | {"media_placeholder": True}))
+    before = raw_log.path.read_bytes()
+
+    ctx = builder.build("再看看", turn_msg_ids=(live.msg_id,))
+
+    # The historical row is rendered as the shared placeholder; assistant rows never carry one.
+    assert ctx.history == [
+        {"role": "user", "text": user_stamp(first.ts) + f"看图 {HISTORY_MEDIA_PLACEHOLDER}"},
+        {"role": "assistant", "text": "收到"},
+    ]
+    # The live row of this turn keeps its own path: it is direct-read, not a placeholder.
+    assert ctx.user_text.endswith("再看看")
+    assert HISTORY_MEDIA_PLACEHOLDER not in ctx.user_text
+    assert raw_log.path.read_bytes() == before  # raw_logs stay append-only and untouched.
+    assert builder.system_instruction == ContextBuilder(**builder_args).system_instruction
+
+
+def test_media_placeholder_is_off_by_default_and_comes_from_one_shared_constant(builder_args):
+    raw_log = builder_args["raw_log"]
+    raw_log.append("user", "看图", media_refs=["media/2020-01-01/a.png"])
+    raw_log.append("assistant", "收到")
+
+    plain = ContextBuilder(**builder_args).build("下一句")
+    marked = ContextBuilder(**(builder_args | {"media_placeholder": True})).build("下一句")
+
+    assert HISTORY_MEDIA_PLACEHOLDER not in plain.history[0]["text"]
+    assert marked.history[0]["text"] == plain.history[0]["text"] + f" {HISTORY_MEDIA_PLACEHOLDER}"
+    assert marked.history[1] == plain.history[1]
+    assert marked.user_text == plain.user_text
+    assert marked.system_instruction.encode("utf-8") == plain.system_instruction.encode("utf-8")
+    # The placeholder text has exactly one definition: context_builder imports it, never repeats it.
+    assert context_builder.HISTORY_MEDIA_PLACEHOLDER is HISTORY_MEDIA_PLACEHOLDER
+    assert "历史消息附件未随上下文重发" not in Path(context_builder.__file__).read_text(encoding="utf-8")

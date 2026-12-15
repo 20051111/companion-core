@@ -1,5 +1,6 @@
 """Frontend-independent turn batching and cooperative cancellation."""
 
+import hashlib
 import logging
 import re
 import threading
@@ -8,6 +9,7 @@ from collections.abc import Callable
 from typing import Any
 
 from app.core import CompanionCore, CoreError
+from app.media import MediaCandidate, MediaLibrary, MediaRejectionReason, gate_media
 from app.mod_host import PENDING_INBOX_KEY, OutboundMessage, TurnInfo
 from app.rawlog import RawLogError
 
@@ -54,8 +56,16 @@ class TurnCoordinator:
         host: Any | None = None,
         lifecycle: Callable[[str, tuple[object, ...]], None] | None = None,
         now: Callable[[], int] | None = None,
+        media_library: MediaLibrary | None = None,
     ) -> None:
         self._core = core
+        # C2a: the library shared with the pager. Stored by reference only; constructing the
+        # coordinator never touches the index or the filesystem. An explicit injection wins,
+        # otherwise the core's own library is inherited. Missing library disables direct reads
+        # only; history placeholders depend solely on the media config.
+        self._media_library = (
+            media_library if media_library is not None else getattr(core, "media_library", None)
+        )
         self._base_window = base_window
         self._on_user_message = on_user_message
         self._on_reply = on_reply
@@ -95,6 +105,9 @@ class TurnCoordinator:
     def submit(self, text: str, media: list[str] | None = None) -> None:
         with self._log_lock:
             message = self._core.ingest_user(text, media)
+            if self._media_enabled():
+                # Queue the logged snapshot, never the caller's mutable, unfiltered list.
+                media = list(message.media_refs)
         self._notify(self._on_user_message, "on_user_message", text)
         with self._lock:
             if self._state == "IN_FLIGHT" and self._cancel is not None and not self._legacy:
@@ -243,15 +256,97 @@ class TurnCoordinator:
             finally:
                 self._finish_batch()
 
+    def _media_enabled(self) -> bool:
+        """Whether the config enables media: a pure attribute read, never any IO."""
+        return bool(getattr(getattr(self._core.config, "media", None), "enabled", False))
+
+    @staticmethod
+    def _local_reference(library: MediaLibrary, ref: object) -> object:
+        """Rewrite a legacy ``<memory dir name>/media/...`` ref into the library's own form.
+
+        The library only understands ``media/...``, absolute paths inside its root and the
+        ``memory/media/...`` prefix, so a gateway that wrote refs under the real memory directory
+        name must keep working. Pure string work: no filesystem access, and raw_logs are never
+        rewritten — only the ref handed to the gate is normalized.
+        """
+        if not isinstance(ref, str) or not ref:
+            return ref
+        name = getattr(getattr(library, "memory_dir", None), "name", "")
+        if not name or name == "memory":
+            return ref
+        text = ref.replace("\\", "/")
+        prefix = f"{name}/media/"
+        return "media/" + text[len(prefix):] if text.startswith(prefix) else ref
+
+    def _media_gate(self, batch: list[tuple[str, list[str] | None, int]]) -> tuple[dict, ...]:
+        """Gate the current batch's media and return the C0 rich-request elements.
+
+        Returns ``()`` while media is disabled or no library is wired: no gate, lookup,
+        index read or file IO happens in that state and no warning is logged. Only the rows of
+        *this* batch are candidates; pending rows merged into the turn are history and never
+        re-sent. A rejected or non-image item is stripped and the turn proceeds as plain text
+        with one warning that carries counts and reason codes only — never a path, URL or bytes.
+
+        Every ref retained at ingestion is declared as an image candidate (C2a only ever
+        direct-reads images). No file is inspected beforehand: no index lookup, no pre-read, no kind
+        guessing from the file name. ``gate_media`` alone decides, in its own order
+        (config declaration → main-model capability → real file check), so a config or
+        capability rejection can never touch the filesystem. Its per-candidate WARNING is
+        switched off here because the turn emits a single aggregate warning instead.
+        """
+        core = self._core
+        library = self._media_library
+        if library is None or not self._media_enabled():
+            return ()
+        refs = [self._local_reference(library, ref) for _, media, _ in batch for ref in media or ()]
+        if not refs:
+            return ()
+        candidates = [MediaCandidate("image", ref) for ref in refs]
+        try:
+            result = gate_media(
+                candidates, config=core.config,
+                main_input_capabilities=core.main_input_capabilities, library=library,
+                log_rejections=False,
+            )
+        except Exception:
+            # A media failure must never take the main chain down; fall back to plain text.
+            logger.warning("Turn media could not be prepared (%d item(s) stripped)", len(candidates))
+            return ()
+        elements = []
+        stripped = 0
+        for item in result.accepted:
+            record = item.record
+            if record.kind != "image":
+                # llm._validate_media only accepts images; anything else is stripped.
+                stripped += 1
+                continue
+            try:
+                data = library.read_bytes(record.path)
+            except Exception:
+                stripped += 1  # Accepted by the gate but unreadable now: strip, do not raise.
+                continue
+            if hashlib.sha256(data).hexdigest() != record.sha256:
+                stripped += 1  # The file changed after the gate validated it: never send it.
+                continue
+            elements.append({"kind": "image", "data": data, "mime": record.mime})
+        if result.rejected or stripped:
+            reasons = sorted({item.reason.value for item in result.rejected})
+            logger.warning(
+                "Turn media stripped (%d rejected, %d non-image; reasons: %s)",
+                len(result.rejected), stripped, ",".join(reasons) or "none",
+            )
+        return tuple(elements)
+
     def _process_batch(
         self, batch: list[tuple[str, list[str] | None, int]], cancel: threading.Event,
     ) -> None:
         joined = "\n".join(text for text, _, _ in batch)
         last_msg_id = batch[-1][2]
+        turn_msg_ids = tuple(msg_id for _, _, msg_id in batch)
         turn = None
         blocks: tuple[str, ...] = ()
         if self._gate is not None or self._inject is not None or self._lifecycle is not None:
-            turn = TurnInfo(msg_ids=tuple(msg_id for _, _, msg_id in batch), text=joined, now=self._now())
+            turn = TurnInfo(msg_ids=turn_msg_ids, text=joined, now=self._now())
             self._notify_lifecycle("on_turn_start", turn)
             if self._gate is not None:
                 try:
@@ -281,17 +376,32 @@ class TurnCoordinator:
 
         if blocks:
             self._core.injected_blocks = blocks
-        ctx = self._core.prepare(
-            joined, mark_accessed=False, cancel=cancel, last_msg_id=last_msg_id,
-        )
+        if self._media_enabled():
+            # Only this batch is live. History and pending rows keep their placeholders
+            # even when _media_gate has no library and can only return a text-only request.
+            ctx = self._core._prepare_turn(
+                joined, mark_accessed=False, cancel=cancel, last_msg_id=last_msg_id,
+                turn_msg_ids=turn_msg_ids, media_placeholder=True,
+            )
+        else:
+            # Closed state: the public C0 contract only, no C2a argument forwarded, so the built
+            # prompt stays byte-identical to the pre-C2a turn.
+            ctx = self._core.prepare(
+                joined, mark_accessed=False, cancel=cancel, last_msg_id=last_msg_id,
+            )
         if ctx is None:
             return
+        self._core._rich_request = self._media_gate(batch)
         try:
-            reply = self._core.generate(ctx, cancel=cancel)
-        except CoreError:
-            if cancel.is_set():
-                return
-            raise
+            try:
+                reply = self._core.generate(ctx, cancel=cancel)
+            except CoreError:
+                if cancel.is_set():
+                    return
+                raise
+        finally:
+            # Never leak this turn's bytes into the next one, whatever happened above.
+            self._core._rich_request = ()
 
         with self._lock:
             # Passing this check is the commit point, ordered against submit/abort.

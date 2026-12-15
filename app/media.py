@@ -35,6 +35,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _INPUT_CAPABILITIES = {'image': MEDIA_IN_IMAGE, 'audio': MEDIA_IN_AUDIO}
 
+# C2a placeholder texts (v0.3). These are the ONLY definitions: every module must import them
+# instead of hardcoding a variant. History rows that carry media are rendered as this text and
+# never re-sent as bytes; QQ <face> segments are system emoticon IDs, not image files, so they
+# are folded into the user text as this marker without inventing any emoticon semantics.
+HISTORY_MEDIA_PLACEHOLDER = '[图片/媒体：历史消息附件未随上下文重发]'
+QQ_FACE_PLACEHOLDER = '[QQ表情]'
+
 
 class MediaRejectionReason(StrEnum):
     DISABLED = 'disabled'
@@ -426,6 +433,35 @@ def _local_path(value: str | Path) -> Path:
     return path
 
 
+# A log reference must not carry URI escapes, parameter assignments, credentials
+# or encoded content. The only allowed colon is a local Windows drive separator.
+_UNSAFE_REF = re.compile(
+    r'[\x00-\x1f\x7f\ud800-\udfff<>"|*:=]|%[0-9a-f]{2}|rkey|base64(?:[,;/\s]|$)'
+    r'|(?:bearer|token|api[_-]?key|password)\s+\S|sk-[a-z0-9_-]{20,}|ghp_[a-z0-9]{20,}',
+    re.IGNORECASE,
+)
+
+
+def is_local_media_ref(value: object) -> bool:
+    """Check log safety lexically; the gate still enforces library containment and file validity."""
+    if not isinstance(value, str) or not value or not value.isprintable():
+        return False
+    raw = value.replace('\\', '/')
+    # Validate drive-absolute paths even on POSIX, without accepting drive-relative or UNC paths.
+    if re.match(r'[A-Za-z]:/(?!/)', raw):
+        raw = raw[3:]
+    if _UNSAFE_REF.search(raw) or raw.endswith(('/', '/.')):
+        return False
+    # Unmarked, unpadded Base64 blobs can otherwise pass as long extensionless names.
+    if re.fullmatch(r'[A-Za-z0-9+/]{80,}', raw):
+        return False
+    try:
+        path = _local_path(raw)
+    except MediaError:
+        return False
+    return bool(path.name) and path.name.lower() != 'index.jsonl'
+
+
 def _plain(info: os.stat_result) -> None:
     attributes = getattr(info, 'st_file_attributes', 0) or 0
     _require(not stat.S_ISLNK(info.st_mode) and not attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT,
@@ -786,13 +822,20 @@ class MediaLibrary:
 
 
 def gate_media(candidates: Sequence[MediaCandidate] | None, *, config: Config,
-               main_input_capabilities: Callable[[], Iterable[str]], library: MediaLibrary) -> MediaGateResult:
+               main_input_capabilities: Callable[[], Iterable[str]], library: MediaLibrary,
+               log_rejections: bool = True) -> MediaGateResult:
     """Validate declared local refs without importing, sending, or logging their contents.
 
     Pass the main model's capability query (e.g. ``core.main_input_capabilities``),
     not its evaluated result or the ModHost/fallback intersection. The first
     ``max_items`` positions are eligible, even if an earlier candidate is rejected.
     Results in each tuple keep input order and carry zero-based input positions.
+
+    ``log_rejections`` only switches the per-candidate rejection WARNING of this function on
+    (the default, used by every direct C1 caller) or off. A caller that aggregates the same
+    information into one warning of its own — the turn coordinator does — passes ``False``;
+    validation, ordering and the returned reasons are identical either way, and no other
+    logger or log level is touched.
     """
     if not candidates:
         return MediaGateResult()
@@ -836,6 +879,7 @@ def gate_media(candidates: Sequence[MediaCandidate] | None, *, config: Config,
                     accepted.append(MediaAcceptance(index, record))
                     continue
         rejected.append(MediaRejection(index, reason))
-        logger.warning('Media candidate %d rejected (%s)', index, reason.value)
+        if log_rejections:
+            logger.warning('Media candidate %d rejected (%s)', index, reason.value)
 
     return MediaGateResult(tuple(accepted), tuple(rejected))

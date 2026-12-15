@@ -25,7 +25,7 @@ from app.core import CompanionCore, CoreError, configure, handle_turn, sanitize_
 from app.embedder import FakeEmbedder
 from app.llm import FakeClient, GeminiClient, LLMError, OpenAICompatClient
 from app.memory_pager import MemoryPager, estimate_tokens
-from app.rawlog import RawLog, RawMessage
+from app.rawlog import RawLog, RawLogError, RawMessage
 from app.retrieval import Retriever
 from app.store import Store
 
@@ -615,6 +615,54 @@ def test_media_refs_passthrough(make_core):
     lines = _read_jsonl(core.raw_log)
     assert [line["media_refs"] for line in lines[::2]] == [refs, [], []]
     assert [line["media_refs"] for line in lines[1::2]] == [[], [], []]
+
+
+@pytest.mark.parametrize("entrypoint", ["handle_turn", "ingest_user"])
+@pytest.mark.parametrize("mixed", [False, True], ids=["all-invalid", "mixed"])
+def test_enabled_user_entrypoints_filter_refs_before_append(make_core, caplog, entrypoint, mixed):
+    core = make_core()
+    core.config = replace(core.config, media=replace(core.config.media, enabled=True))
+    safe = ["profiles/media/2020-01-01/abcdef012345.png", r"D:\sandbox\media\图.png"] if mixed else []
+    unsafe = ["https://example.invalid/image.png?rkey=SECRET-URL", "rkey=SECRET-KEY",
+              "base64,cHJpdmF0ZQ==", "data:image/png;base64,c2VjcmV0"]
+    refs = [unsafe[0], *safe[:1], *unsafe[1:], *safe[1:]]
+    caplog.set_level(logging.DEBUG, logger="app")
+    if entrypoint == "handle_turn":
+        assert core.handle_turn("用户正文", media=refs) == ["ok", "fine"]
+        assert core.client.calls == 1 and not core.client.rich_calls
+        assert core.client.call_log[0][2].splitlines()[-1] == "用户正文"
+        assert [row["media_refs"] for row in _read_jsonl(core.raw_log)] == [safe, []]
+    else:
+        message = core.ingest_user("用户正文", media=refs)
+        assert message.media_refs == tuple(safe)
+        assert core.raw_log.read_all() == [message] and core.client.calls == 0
+
+    raw = core.raw_log.path.read_bytes()
+    user = json.loads(raw.splitlines()[0])
+    assert (user["role"], user["text"], user["media_refs"]) == ("user", "用户正文", safe)
+    warning, = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert not warning.exc_info
+    for forbidden in (*unsafe, "example.invalid", "SECRET-", "rkey=", "base64,", "cHJpdmF0ZQ", "c2VjcmV0"):
+        assert forbidden.encode() not in raw
+        assert forbidden not in caplog.text
+    assert all(value not in caplog.text for value in ("用户正文", *safe))
+
+
+@pytest.mark.parametrize(("refs", "error"), [
+    (["data:image/png;base64,AAAA"], "Base64 data is not allowed in raw logs"),
+    ([""], "media_refs must contain non-empty strings"),
+    ([None], "media_refs must contain non-empty strings"),
+    ("fixture.png", "media_refs must be a list of strings"),
+])
+def test_disabled_user_entrypoints_preserve_rawlog_validation(make_core, refs, error):
+    core = make_core()
+    assert not core.config.media.enabled
+    with pytest.raises(RawLogError, match=f"^{error}$"):
+        core.ingest_user("图", media=refs)
+    with pytest.raises(CoreError, match=f"^{error}$") as caught:
+        core.handle_turn("图", media=refs)
+    assert isinstance(caught.value.__cause__, RawLogError)
+    assert not core.raw_log.read_all() and core.client.calls == 0
 
 
 def test_single_llm_call_per_turn(make_core):

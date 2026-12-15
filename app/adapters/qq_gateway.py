@@ -20,6 +20,7 @@ from app.cli_chat import build_snapshot_service, format_evict, format_history, f
 from app.commands import CommandRegistry, CommandSpec, build_default_registry
 from app.core import CoreError, is_meta_bubble, split_bubbles
 from app.llm import LLMError
+from app.media import QQ_FACE_PLACEHOLDER, MediaLibrary, sniff_media
 from app.rawlog import RawLogError
 from app.session import TurnCoordinator
 from app.snapshot import SnapshotService
@@ -44,12 +45,17 @@ class QQGateway:
         ws_factory=None,
         downloader=None,
         snapshot_service: SnapshotService | None = None,
+        media_library: MediaLibrary | None = None,
     ) -> None:
         self._core = core
         self._cfg = cfg
         self._sleep = sleep
         self._rng = rng if rng is not None else random.Random()
         self._downloader = downloader if downloader is not None else self._default_downloader
+        # C2a: QQ images are imported into the content-addressed library only while media is
+        # enabled. A disabled config keeps the legacy URL-extension path, its ref shape and
+        # the raw_logs byte sequence; nothing here touches the filesystem at construction.
+        self._media_library = self._resolve_media_library(core, cfg, media_library)
         self._stopped = False
         self._stop_event = threading.Event()
         self._stop_schedule_lock = threading.Lock()
@@ -87,6 +93,7 @@ class QQGateway:
             inject=getattr(core, "inject", None),
             host=getattr(core, "mod_host", None),
             lifecycle=getattr(core, "lifecycle", None),
+            media_library=self._media_library,
         )
         # The existing QQ entry point need not know about individual commands.
         if snapshot_service is None:
@@ -98,6 +105,27 @@ class QQGateway:
     @property
     def config(self):
         return self._core.config
+
+    @property
+    def media_library(self) -> MediaLibrary | None:
+        """The library QQ images are imported into, or ``None`` while media is disabled."""
+        return self._media_library
+
+    @staticmethod
+    def _resolve_media_library(core, cfg, injected: MediaLibrary | None) -> MediaLibrary | None:
+        if not cfg.media.enabled:
+            return None
+        if injected is not None:
+            return injected
+        exposed = getattr(core, "media_library", None)
+        if not isinstance(exposed, MediaLibrary):
+            # Built without IO, using the same limits as the core assembler.
+            exposed = MediaLibrary(
+                cfg.paths.memory_dir,
+                max_image_bytes=cfg.media.max_image_bytes, max_audio_bytes=cfg.media.max_audio_bytes,
+                max_image_pixels=cfg.media.max_image_pixels, max_audio_seconds=cfg.media.max_audio_seconds,
+            )
+        return exposed
 
     @property
     def coordinator(self) -> TurnCoordinator:
@@ -135,6 +163,12 @@ class QQGateway:
             data = self._downloader(url)
             if not isinstance(data, bytes):
                 raise TypeError("downloader must return bytes")
+            library = self._media_library
+            if library is not None:
+                # MediaLibrary also accepts audio; reject it before importing a QQ image segment.
+                if sniff_media(data).kind != "image":
+                    raise ValueError("QQ image payload must be an image")
+                return library.import_bytes(data, source="qq").path
             memory_dir = Path(self._cfg.paths.memory_dir)
             date = datetime.now(ZoneInfo(self._cfg.timezone)).strftime("%Y-%m-%d")
             digest = hashlib.sha256(data).hexdigest()[:12]
@@ -144,7 +178,8 @@ class QQGateway:
                 destination.write_bytes(data)
             return destination.relative_to(memory_dir.parent).as_posix()
         except Exception:
-            logger.warning("failed to save QQ image", exc_info=True)
+            # Downloader errors may contain the URL, its credentials, or an encoded payload.
+            logger.warning("failed to save QQ image")
             return None
 
     @staticmethod
@@ -164,24 +199,37 @@ class QQGateway:
             return message
         return ""
 
-    def _handle_media(self, message) -> list[str]:
+    def _handle_media(self, message) -> tuple[list[str], str]:
+        """Return ``(media refs, face placeholder text)`` for one incoming message.
+
+        Image segments are downloaded and stored (library while media is enabled, legacy
+        path otherwise). With media enabled, a ``face`` segment becomes the shared text
+        placeholder: it is a QQ system emoticon ID, not an image file. With media disabled,
+        face segments are ignored as before.
+        """
         media: list[str] = []
+        faces: list[str] = []
         if not isinstance(message, list):
-            return media
+            return media, ""
         for segment in message:
-            if not isinstance(segment, dict) or segment.get("type") != "image":
+            if not isinstance(segment, dict):
                 continue
+            kind = segment.get("type")
             data = segment.get("data")
-            if not isinstance(data, dict):
+            if kind == "face":
+                if self._media_library is not None and isinstance(data, dict) and "id" in data:
+                    faces.append(QQ_FACE_PLACEHOLDER)
+                continue
+            if kind != "image" or not isinstance(data, dict):
                 continue
             url = data.get("url")
-            if not url:
-                logger.info("QQ image has no URL; file=%s", data.get("file"))
+            if not isinstance(url, str) or not url:
+                logger.info("QQ image has no URL")
                 continue
             saved = self._save_image(url)
             if saved is not None:
                 media.append(saved)
-        return media
+        return media, "".join(faces)
 
     @staticmethod
     def _contains_encoded(value: str) -> bool:
@@ -253,10 +301,12 @@ class QQGateway:
             return
 
         text = self._message_text(message).strip()
-        media = self._handle_media(message)
+        media, faces = self._handle_media(message)
         if self._contains_encoded(text):
             logger.warning("rejecting encoded QQ message text")
             text = ""
+        # Face markers are plain text, so an enabled face-only message is still submitted.
+        text += faces
         clean_media = []
         for item in media:
             if self._contains_encoded(item):
