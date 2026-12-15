@@ -1102,15 +1102,18 @@ def test_rejected_media_falls_back_to_plain_text_with_safe_warning(session, capl
     assert core._rich_request == ()
 
 
-def test_non_image_accepted_media_is_stripped_not_sent(session, caplog, monkeypatch):
+def test_non_image_accepted_media_is_stripped_when_audio_is_not_declared(session, caplog, monkeypatch):
     import app.session as session_module
     from dataclasses import asdict
     from app.media import MediaAcceptance, MediaGateResult, MediaRecord
 
     core, coordinator = session(media=True)
+    # C2a parity: while the audio modality is not declared, the coordinator still declares every
+    # ref as an image candidate, so an audio record that some gate accepted anyway is stripped.
+    core.config = replace(
+        core.config, models=replace(core.config.models, main_chat_input=("image",)),
+    )
     record = _import_image(core, coordinator)
-    # An audio record accepted by the gate (image is the only kind the coordinator can declare,
-    # so forge the gate result) must be stripped: llm._validate_media only accepts images.
     fields = {**asdict(record), "kind": "audio", "mime": "audio/wav", "duration_seconds": 1.0,
               "width": None, "height": None}
     audio = MediaRecord(**fields)

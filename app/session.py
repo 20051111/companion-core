@@ -8,8 +8,12 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from app.capabilities import MEDIA_IN_AUDIO, declared_capabilities
 from app.core import CompanionCore, CoreError
-from app.media import MediaCandidate, MediaLibrary, MediaRejectionReason, gate_media
+from app.media import (
+    AUDIO_UNAVAILABLE_PLACEHOLDER, DIRECT_READ_AUDIO_MIMES, MediaCandidate, MediaError,
+    MediaLibrary, MediaRejectionReason, audio_to_wav, gate_media,
+)
 from app.mod_host import PENDING_INBOX_KEY, OutboundMessage, TurnInfo
 from app.rawlog import RawLogError
 
@@ -290,30 +294,46 @@ class TurnCoordinator:
         prefix = f"{name}/media/"
         return "media/" + text[len(prefix):] if text.startswith(prefix) else ref
 
-    def _media_gate(self, batch: list[tuple[str, list[str] | None, int]]) -> tuple[dict, ...]:
-        """Gate the current batch's media and return the C0 rich-request elements.
+    def _media_gate(self, batch: list[tuple[str, list[str] | None, int]]) -> tuple[tuple[dict, ...], str]:
+        """Gate the current batch's media and return ``(rich elements, audio note)``.
 
-        Returns ``()`` while media is disabled or no library is wired: no gate, lookup,
+        Returns ``((), "")`` while media is disabled or no library is wired: no gate, lookup,
         index read or file IO happens in that state and no warning is logged. Only the rows of
         *this* batch are candidates; pending rows merged into the turn are history and never
-        re-sent. A rejected or non-image item is stripped and the turn proceeds as plain text
+        re-sent. A rejected or unusable item is stripped and the turn proceeds as plain text
         with one warning that carries counts and reason codes only — never a path, URL or bytes.
 
-        Every ref retained at ingestion is declared as an image candidate (C2a only ever
-        direct-reads images). No file is inspected beforehand: no index lookup, no pre-read, no kind
-        guessing from the file name. ``gate_media`` alone decides, in its own order
-        (config declaration → main-model capability → real file check), so a config or
-        capability rejection can never touch the filesystem. Its per-candidate WARNING is
-        switched off here because the turn emits a single aggregate warning instead.
+        C2a parity: while the audio modality is **not** declared, every ref is still declared as
+        an image candidate and nothing is inspected beforehand — no index lookup, no pre-read, no
+        kind guessing from the file name — so a config or capability rejection can never touch
+        the filesystem.
+
+        C2b: once audio is declared (``media.input ∩ models.main_chat_input``), the kind comes
+        from the index metadata only (``lookup_many``, no payload IO) and an archived original
+        is recognised by its string shape. Audio that the gate accepts is sent as its original
+        bytes when its indexed mime is directly readable, otherwise it is transcoded to WAV in
+        memory; anything that cannot be sent degrades and the shared
+        ``AUDIO_UNAVAILABLE_PLACEHOLDER`` is returned as a request-only note (never ``raw_logs``,
+        never a second placeholder). ``gate_media`` still decides in its own order
+        (config declaration → main-model capability → real file check); its per-candidate
+        WARNING is switched off here because the turn emits a single aggregate warning instead.
         """
         core = self._core
         library = self._media_library
         if library is None or not self._media_enabled():
-            return ()
+            return (), ""
         refs = [self._local_reference(library, ref) for _, media, _ in batch for ref in media or ()]
         if not refs:
-            return ()
-        candidates = [MediaCandidate("image", ref) for ref in refs]
+            return (), ""
+        audio_declared = MEDIA_IN_AUDIO in declared_capabilities(core.config)
+        known = library.lookup_many(refs) if audio_declared else {}
+        candidates = []
+        for ref in refs:
+            record = known.get(ref)
+            is_audio = audio_declared and (
+                (record is not None and record.kind == "audio") or library.is_archived(ref)
+            )
+            candidates.append(MediaCandidate("audio" if is_audio else "image", ref))
         try:
             result = gate_media(
                 candidates, config=core.config,
@@ -323,13 +343,37 @@ class TurnCoordinator:
         except Exception:
             # A media failure must never take the main chain down; fall back to plain text.
             logger.warning("Turn media could not be prepared (%d item(s) stripped)", len(candidates))
-            return ()
+            degraded = any(candidate.kind == "audio" for candidate in candidates)
+            return (), AUDIO_UNAVAILABLE_PLACEHOLDER if degraded else ""
+        audio_degraded = any(
+            candidates[item.index].kind == "audio" for item in result.rejected
+        )
         elements = []
         stripped = 0
         for item in result.accepted:
             record = item.record
+            if record.kind == "audio":
+                if not audio_declared:
+                    # C2a parity: audio is not declared, so it is stripped exactly as before.
+                    stripped += 1
+                    continue
+                try:
+                    data = library.read_bytes(record.path)
+                    if hashlib.sha256(data).hexdigest() != record.sha256:
+                        raise MediaError("media changed after the gate validated it")
+                    if record.mime in DIRECT_READ_AUDIO_MIMES:
+                        elements.append({"kind": "audio", "data": data, "mime": record.mime})
+                    else:
+                        elements.append({
+                            "kind": "audio", "data": audio_to_wav(data), "mime": "audio/wav",
+                        })
+                except Exception:
+                    # Unreadable, changed or undecodable audio: strip, never raise, tell the model.
+                    stripped += 1
+                    audio_degraded = True
+                continue
             if record.kind != "image":
-                # llm._validate_media only accepts images; anything else is stripped.
+                # llm._validate_media only sends images and audio; anything else is stripped.
                 stripped += 1
                 continue
             try:
@@ -347,7 +391,7 @@ class TurnCoordinator:
                 "Turn media stripped (%d rejected, %d non-image; reasons: %s)",
                 len(result.rejected), stripped, ",".join(reasons) or "none",
             )
-        return tuple(elements)
+        return tuple(elements), AUDIO_UNAVAILABLE_PLACEHOLDER if audio_degraded else ""
 
     def _process_batch(
         self, batch: list[tuple[str, list[str] | None, int]], cancel: threading.Event,
@@ -390,12 +434,15 @@ class TurnCoordinator:
 
         if blocks:
             self._core.injected_blocks = blocks
+        # C2b: the gate runs before the context is built so a degraded voice segment can reach
+        # the request text through media_note. It never depends on the built context.
+        elements, gate_note = self._media_gate(batch)
         if self._media_enabled():
             # C2b: request-only notes of this batch (deduplicated, order preserved). They are
             # consumed here so a later turn can never inherit them.
             with self._lock:
                 notes = [self._notes.pop(msg_id, "") for msg_id in note_ids]
-            media_note = " ".join(dict.fromkeys(note for note in notes if note))
+            media_note = " ".join(dict.fromkeys(note for note in (*notes, gate_note) if note))
             # Only this batch is live. History and pending rows keep their placeholders
             # even when _media_gate has no library and can only return a text-only request.
             ctx = self._core._prepare_turn(
@@ -410,7 +457,7 @@ class TurnCoordinator:
             )
         if ctx is None:
             return
-        self._core._rich_request = self._media_gate(batch)
+        self._core._rich_request = elements
         try:
             try:
                 reply = self._core.generate(ctx, cancel=cancel)
