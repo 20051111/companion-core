@@ -292,10 +292,12 @@ class ContextBuilder:
     def build(
         self, user_text: str, *, mark_accessed: bool = True, last_msg_id: int | None = None,
         injected_blocks: tuple[str, ...] = (), turn_msg_ids: tuple[int, ...] = (),
-        media_placeholder: bool | None = None,
+        media_placeholder: bool | None = None, media_note: str = "",
     ) -> BuiltContext:
         if not isinstance(user_text, str):
             raise ContextBuildError("user_text must be a string")
+        if not isinstance(media_note, str):
+            raise ContextBuildError("media_note must be a string")
         now = self._clock()
         cursor = self._store.get_active_cursor()
         window = self._raw_log.active_window(cursor)
@@ -326,6 +328,13 @@ class ContextBuilder:
 
         history, window_user_text = self._history(window, frozenset(turn_msg_ids), media_placeholder)
         final_user_text = user_text if window_user_text is None else window_user_text
+        # C2b: a per-turn note about media that was degraded or stripped (e.g. audio that could
+        # not be sent) must reach the model. It rides on the *request* text only: it is appended
+        # after the final user text (both branches above) and escaped with it below, so it never
+        # enters the static prompt-cache head, never enters a history row, and never rewrites
+        # raw_logs (append-only). The default empty value keeps the built prompt byte-identical.
+        if media_note:
+            final_user_text = f"{final_user_text} {media_note}"
         injected = ""
         if injected_blocks:
             injected = "".join(
