@@ -521,8 +521,8 @@ def test_message_queued_during_reply_keeps_its_destination(make_core, attach, mo
     gateway, ws, _ = attach(core, sleep=pause)
     barrier, submit = gateway.coordinator.barrier, gateway.coordinator.submit
 
-    def record_intake(text, media):
-        submit(text, media)
+    def record_intake(text, media, media_note=""):
+        submit(text, media, media_note=media_note)
         intake.set()
 
     def record_switch():

@@ -76,6 +76,10 @@ class TurnCoordinator:
         self._lifecycle = lifecycle
         self._now = now if now is not None else (lambda: int(time.time()))
         self._pending: dict[int, tuple[str, list[str] | None]] = {}
+        # C2b: request-only media notes (e.g. a degraded voice segment) keyed by the logged
+        # message ID. They never enter raw_logs; they are forwarded to the context builder
+        # through ``media_note`` and dropped once the turn that owns them has been prepared.
+        self._notes: dict[int, str] = {}
         self._pending_max = 0  # Watermark is the FIRST unreplied user ID, not the latest ID.
         self._buffer: list[tuple[str, list[str] | None, int]] = []
         self._lock = threading.Lock()
@@ -102,7 +106,13 @@ class TurnCoordinator:
             except Exception:
                 logger.exception("Turn coordinator %s callback failed", name)
 
-    def submit(self, text: str, media: list[str] | None = None) -> None:
+    def submit(self, text: str, media: list[str] | None = None, media_note: str = "") -> None:
+        """Queue one user message.
+
+        ``media_note`` (C2b) is a request-only remark about media that could not be sent in
+        this turn. It is never logged: it reaches the model through the context builder's
+        ``media_note`` channel only, and only while media is enabled.
+        """
         with self._log_lock:
             message = self._core.ingest_user(text, media)
             if self._media_enabled():
@@ -113,6 +123,8 @@ class TurnCoordinator:
             if self._state == "IN_FLIGHT" and self._cancel is not None and not self._legacy:
                 self._cancel.set()
             self._buffer.append((text, media, message.msg_id))
+            if media_note and self._media_enabled():
+                self._notes[message.msg_id] = media_note
             self._deadline = time.monotonic() + (0.0 if self._legacy else compute_window(text, self._base_window))
             if self._state == "IDLE":
                 self._state = "DEBOUNCING"
@@ -343,6 +355,7 @@ class TurnCoordinator:
         joined = "\n".join(text for text, _, _ in batch)
         last_msg_id = batch[-1][2]
         turn_msg_ids = tuple(msg_id for _, _, msg_id in batch)
+        note_ids = turn_msg_ids
         turn = None
         blocks: tuple[str, ...] = ()
         if self._gate is not None or self._inject is not None or self._lifecycle is not None:
@@ -367,6 +380,7 @@ class TurnCoordinator:
                 pending_ids = tuple(sorted(self._pending))
                 joined = "\n".join([*(self._pending[msg_id][0] for msg_id in pending_ids), joined])
                 prompt_turn = TurnInfo(msg_ids=(*pending_ids, *turn.msg_ids), text=joined, now=turn.now)
+                note_ids = (*pending_ids, *turn_msg_ids)
                 self._clear_pending()
             if self._inject is not None:
                 try:
@@ -377,11 +391,16 @@ class TurnCoordinator:
         if blocks:
             self._core.injected_blocks = blocks
         if self._media_enabled():
+            # C2b: request-only notes of this batch (deduplicated, order preserved). They are
+            # consumed here so a later turn can never inherit them.
+            with self._lock:
+                notes = [self._notes.pop(msg_id, "") for msg_id in note_ids]
+            media_note = " ".join(dict.fromkeys(note for note in notes if note))
             # Only this batch is live. History and pending rows keep their placeholders
             # even when _media_gate has no library and can only return a text-only request.
             ctx = self._core._prepare_turn(
                 joined, mark_accessed=False, cancel=cancel, last_msg_id=last_msg_id,
-                turn_msg_ids=turn_msg_ids, media_placeholder=True,
+                turn_msg_ids=turn_msg_ids, media_placeholder=True, media_note=media_note,
             )
         else:
             # Closed state: the public C0 contract only, no C2a argument forwarded, so the built

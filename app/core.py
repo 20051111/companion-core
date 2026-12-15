@@ -394,13 +394,14 @@ class CompanionCore:
     def _prepare_turn(
         self, joined_query: str, *, mark_accessed: bool = False, cancel: threading.Event | None = None,
         last_msg_id: int | None = None, turn_msg_ids: tuple[int, ...] = (),
-        media_placeholder: bool | None = None,
+        media_placeholder: bool | None = None, media_note: str = "",
     ) -> BuiltContext | None:
         """协调器专用的准备路径：只在本轮确有需要时才向 build 转发 C2a 参数。
 
         启用媒体时，``turn_msg_ids`` 标识本批用户行，只有其余带 media_refs 的历史/pending
         用户行追加占位符。``media_placeholder`` 覆盖构造期的开关，不依赖直读所需的媒体库。
-        两者为空/None 时一律不转发，build 收到的参数与 C0 基线完全相同。
+        ``media_note``（C2b）是本轮媒体被降级/剥离时给模型的请求内说明，只在非空时转发。
+        三者为空/None 时一律不转发，build 收到的参数与 C0 基线完全相同。
         """
         blocks, self.injected_blocks = self.injected_blocks, ()
         if cancel is not None and cancel.is_set():
@@ -412,6 +413,8 @@ class CompanionCore:
             extra["turn_msg_ids"] = tuple(turn_msg_ids)
         if media_placeholder is not None:
             extra["media_placeholder"] = bool(media_placeholder)
+        if media_note:
+            extra["media_note"] = media_note
         try:
             ctx = self.context_builder.build(
                 joined_query, mark_accessed=mark_accessed, last_msg_id=last_msg_id, **extra,

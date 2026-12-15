@@ -20,7 +20,7 @@ from app.cli_chat import build_snapshot_service, format_evict, format_history, f
 from app.commands import CommandRegistry, CommandSpec, build_default_registry
 from app.core import CoreError, is_meta_bubble, split_bubbles
 from app.llm import LLMError
-from app.media import QQ_FACE_PLACEHOLDER, MediaLibrary, sniff_media
+from app.media import AUDIO_UNAVAILABLE_PLACEHOLDER, QQ_FACE_PLACEHOLDER, MediaLibrary, sniff_media
 from app.rawlog import RawLogError
 from app.session import TurnCoordinator
 from app.snapshot import SnapshotService
@@ -182,6 +182,30 @@ class QQGateway:
             logger.warning("failed to save QQ image")
             return None
 
+    def _save_record(self, url: str) -> str | None:
+        """Download one QQ voice segment and store the untouched original via MediaLibrary.
+
+        C2b: the size is taken from the HTTP response bytes only — the segment's ``file_size``
+        and every other remote field are untrusted and never consulted. The format is decided by
+        magic inside ``MediaLibrary.import_qq_record``, which returns a canonical ``source="qq"``
+        reference for compliant audio and an unreadable, non-billable ``.bin`` reference for
+        SILK / unknown magic / over-limit / undecodable payloads. Nothing is written here: no
+        file, no description, no index row, and no URL, rkey or payload ever reaches the refs,
+        the index or the logs.
+        """
+        library = self._media_library
+        if library is None:
+            return None
+        try:
+            data = self._downloader(url)
+            if not isinstance(data, bytes):
+                raise TypeError("downloader must return bytes")
+            return library.import_qq_record(data)
+        except Exception:
+            # Downloader/library errors may contain the URL, its credentials, or an encoded payload.
+            logger.warning("failed to save QQ record")
+            return None
+
     @staticmethod
     def _message_text(message) -> str:
         if isinstance(message, list):
@@ -199,18 +223,29 @@ class QQGateway:
             return message
         return ""
 
-    def _handle_media(self, message) -> tuple[list[str], str]:
-        """Return ``(media refs, face placeholder text)`` for one incoming message.
+    def _handle_media(self, message) -> tuple[list[str], str, bool]:
+        """Return ``(media refs, face placeholder text, record degraded)`` for one message.
 
         Image segments are downloaded and stored (library while media is enabled, legacy
         path otherwise). With media enabled, a ``face`` segment becomes the shared text
         placeholder: it is a QQ system emoticon ID, not an image file. With media disabled,
         face segments are ignored as before.
+
+        C2b: with media enabled a ``record`` (voice) segment is downloaded and handed to
+        ``MediaLibrary.import_qq_record``, which stores the untouched original and decides
+        readability by magic. With media disabled the segment is ignored entirely.
+
+        A ``record`` segment that yields no ref while media is enabled sets the third element:
+        the turn must still be submitted and the shared ``AUDIO_UNAVAILABLE_PLACEHOLDER`` must
+        reach the model through the coordinator's ``media_note`` channel — never through
+        ``raw_logs`` and never as a second placeholder. Exactly one desensitized WARNING is
+        logged for it (inside ``_save_record`` for a failed download, here for a missing URL).
         """
         media: list[str] = []
         faces: list[str] = []
+        record_degraded = False
         if not isinstance(message, list):
-            return media, ""
+            return media, "", record_degraded
         for segment in message:
             if not isinstance(segment, dict):
                 continue
@@ -219,6 +254,24 @@ class QQGateway:
             if kind == "face":
                 if self._media_library is not None and isinstance(data, dict) and "id" in data:
                     faces.append(QQ_FACE_PLACEHOLDER)
+                continue
+            if kind == "record":
+                # C2b: a QQ voice segment is handled only while media is enabled. The closed
+                # state ignores it entirely: no download, no file, no ref and no log line.
+                if self._media_library is None:
+                    continue
+                url = data.get("url") if isinstance(data, dict) else None
+                if not isinstance(url, str) or not url:
+                    # Degraded voice: no ref, but the turn still runs and the model is told.
+                    logger.warning("QQ record has no usable URL")
+                    record_degraded = True
+                    continue
+                saved = self._save_record(url)
+                if saved is not None:
+                    media.append(saved)
+                else:
+                    # _save_record already logged exactly one desensitized WARNING.
+                    record_degraded = True
                 continue
             if kind != "image" or not isinstance(data, dict):
                 continue
@@ -229,7 +282,7 @@ class QQGateway:
             saved = self._save_image(url)
             if saved is not None:
                 media.append(saved)
-        return media, "".join(faces)
+        return media, "".join(faces), record_degraded
 
     @staticmethod
     def _contains_encoded(value: str) -> bool:
@@ -301,7 +354,7 @@ class QQGateway:
             return
 
         text = self._message_text(message).strip()
-        media, faces = self._handle_media(message)
+        media, faces, record_degraded = self._handle_media(message)
         if self._contains_encoded(text):
             logger.warning("rejecting encoded QQ message text")
             text = ""
@@ -314,7 +367,7 @@ class QQGateway:
             else:
                 clean_media.append(item)
         media = clean_media
-        if text == "" and not media:
+        if text == "" and not media and not record_degraded:
             return
 
         target = (message_type, target_id)
@@ -332,7 +385,12 @@ class QQGateway:
             self._coordinator.barrier()
         with self._pending_lock:
             self._pending_target = self._routing_target = target
-        self._coordinator.submit(text, media if media else None)
+        # C2b: a degraded voice segment never enters raw_logs; the shared placeholder rides on
+        # the request-only media_note channel so the model knows the audio was not sent.
+        self._coordinator.submit(
+            text, media if media else None,
+            media_note=AUDIO_UNAVAILABLE_PLACEHOLDER if record_degraded else "",
+        )
 
     def _handle_command(self, target: tuple[str, int], text: str) -> str:
         command, *arguments = text.split(maxsplit=1)

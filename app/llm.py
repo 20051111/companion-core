@@ -25,6 +25,19 @@ class LLMError(Exception):
         self.kind = kind
 
 
+_SUPPORTED_MEDIA_KINDS = frozenset({"image", "audio"})
+
+# OpenAI-compatible ``input_audio.format`` values, derived from the declared mime only.
+_AUDIO_MIME_FORMATS = {
+    "audio/wav": "wav",
+    "audio/mpeg": "mp3",
+    "audio/aac": "aac",
+    "audio/ogg": "ogg",
+    "audio/flac": "flac",
+    "audio/aiff": "aiff",
+}
+
+
 def _validate_media(media: Sequence[dict]) -> tuple[dict, ...]:
     if not isinstance(media, Sequence) or isinstance(media, (str, bytes, bytearray, memoryview)):
         raise LLMError("media must be a sequence of dictionaries")
@@ -36,7 +49,7 @@ def _validate_media(media: Sequence[dict]) -> tuple[dict, ...]:
         kind = item.get("kind")
         if not isinstance(kind, str):
             raise LLMError("media kind must be a string")
-        if kind != "image":
+        if kind not in _SUPPORTED_MEDIA_KINDS:
             raise LLMError(f"unsupported media kind: {kind}")
         if "data" not in item or "mime" not in item:
             raise LLMError("media item must contain kind, data, and mime")
@@ -44,8 +57,12 @@ def _validate_media(media: Sequence[dict]) -> tuple[dict, ...]:
         if not isinstance(data, (bytes, bytearray, memoryview)):
             raise LLMError("media data must be bytes")
         mime = item["mime"]
-        if not isinstance(mime, str) or not mime or not mime.startswith("image/"):
-            raise LLMError("media mime must be a non-empty image MIME type")
+        if kind == "image":
+            if not isinstance(mime, str) or not mime or not mime.startswith("image/"):
+                raise LLMError("media mime must be a non-empty image MIME type")
+        elif not isinstance(mime, str) or not mime.startswith("audio/"):
+            # An "audio" item without an audio/* mime is not a supported media kind at all.
+            raise LLMError(f"unsupported media kind: {kind}")
         if not isinstance(data, bytes):
             if normalized is None:
                 normalized = list(items)
@@ -57,6 +74,27 @@ def _data_uri(item: dict) -> str:
     import base64
 
     return "data:" + item["mime"] + ";base64," + base64.b64encode(item["data"]).decode("ascii")
+
+
+def _audio_format(mime: str) -> str:
+    """Map an ``audio/*`` mime to the OpenAI-compatible ``input_audio.format`` (default ``wav``)."""
+    base = mime.split(";", 1)[0].strip().lower()
+    return _AUDIO_MIME_FORMATS.get(base, "wav")
+
+
+def _openai_media_element(item: dict) -> dict[str, Any]:
+    """Build one OpenAI-compatible content element; base64 exists only inside the request body."""
+    if item["kind"] == "audio":
+        import base64
+
+        return {
+            "type": "input_audio",
+            "input_audio": {
+                "data": base64.b64encode(item["data"]).decode("ascii"),
+                "format": _audio_format(item["mime"]),
+            },
+        }
+    return {"type": "image_url", "image_url": {"url": _data_uri(item)}}
 
 
 @runtime_checkable
@@ -278,10 +316,7 @@ class OpenAICompatClient(_MainChatOptions):
         messages.extend({"role": message["role"], "content": message["text"]} for message in history)
         if normalized_media:
             content: str | list[dict[str, Any]] = [{"type": "text", "text": user_text}]
-            content.extend(
-                {"type": "image_url", "image_url": {"url": _data_uri(item)}}
-                for item in normalized_media
-            )
+            content.extend(_openai_media_element(item) for item in normalized_media)
         else:
             content = user_text
         messages.append({"role": "user", "content": content})
