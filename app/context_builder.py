@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from app.media import HISTORY_MEDIA_PLACEHOLDER
 from app.rawlog import RawLog
 from app.retrieval import Retriever
 from app.store import Store
@@ -201,6 +202,7 @@ class ContextBuilder:
         clock: Callable[[], int],
         turn_diagnostics: bool = False,
         bubble_contract: bool = False,
+        media_placeholder: bool = False,
     ) -> None:
         self._raw_log = raw_log
         self._store = store
@@ -209,6 +211,9 @@ class ContextBuilder:
         self._timezone_name = timezone_name
         self._clock = clock
         self._turn_diagnostics = turn_diagnostics
+        # C2a: history media is only ever rendered as a placeholder, never re-sent. Off by default,
+        # so the built prompt stays byte-identical to the pre-C2a build.
+        self._media_placeholder = media_placeholder
         try:
             soul = (self._memory_dir / "SOUL.md").read_text(encoding="utf-8")
             profile = (self._memory_dir / "USER.md").read_text(encoding="utf-8")
@@ -229,21 +234,44 @@ class ContextBuilder:
         index = -2 if window[-1].role == "user" else -1
         return window[index] if len(window) >= -index else None
 
-    def _history(self, window: list[RawMessage]) -> tuple[list[dict], str | None]:
+    def _history(
+        self, window: list[RawMessage], turn_msg_ids: frozenset[int] = frozenset(),
+        media_placeholder: bool | None = None,
+    ) -> tuple[list[dict], str | None]:
         if window and window[-1].role == "user":
             messages = window[:-1]
             final_user_text = window[-1].text
+            final_user_message = window[-1]
         else:
             messages = window
             final_user_text = None
+            final_user_message = None
+        placeholder = self._placeholder_for(media_placeholder)
         history = [
             {
                 "role": message.role,
-                "text": _history_text(message, window[index - 1] if index else None, self._timezone_name),
+                "text": _history_text(message, window[index - 1] if index else None, self._timezone_name)
+                + self._media_marker(message, turn_msg_ids, placeholder),
             }
             for index, message in enumerate(messages)
         ]
+        if final_user_message is not None:
+            final_user_text += self._media_marker(final_user_message, turn_msg_ids, placeholder)
         return (history, final_user_text)
+
+    def _placeholder_for(self, override: bool | None = None) -> str | None:
+        # Rows of the current batch (``turn_msg_ids``) are the live input and keep their own path;
+        # every other user row with media, pending or historical, only gets the placeholder.
+        # ``override`` lets the coordinator decide per turn (media live or not) without touching
+        # the constructor switch; ``None`` keeps the constructor behaviour byte-for-byte.
+        active = self._media_placeholder if override is None else bool(override)
+        return HISTORY_MEDIA_PLACEHOLDER if active else None
+
+    @staticmethod
+    def _media_marker(message: RawMessage, turn_msg_ids: frozenset[int], placeholder: str | None) -> str:
+        if placeholder is None or message.role != "user" or not message.media_refs or message.msg_id in turn_msg_ids:
+            return ""
+        return f" {placeholder}"
 
     def _turn_context(self, now: int, prev: RawMessage | None) -> str:
         lines = [f"当前时间：{format_local_time(now, self._timezone_name)}"]
@@ -263,7 +291,8 @@ class ContextBuilder:
 
     def build(
         self, user_text: str, *, mark_accessed: bool = True, last_msg_id: int | None = None,
-        injected_blocks: tuple[str, ...] = (),
+        injected_blocks: tuple[str, ...] = (), turn_msg_ids: tuple[int, ...] = (),
+        media_placeholder: bool | None = None,
     ) -> BuiltContext:
         if not isinstance(user_text, str):
             raise ContextBuildError("user_text must be a string")
@@ -295,7 +324,7 @@ class ContextBuilder:
         prev = self._previous_message(window)
         turn_context = self._turn_context(now, prev)
 
-        history, window_user_text = self._history(window)
+        history, window_user_text = self._history(window, frozenset(turn_msg_ids), media_placeholder)
         final_user_text = user_text if window_user_text is None else window_user_text
         injected = ""
         if injected_blocks:

@@ -183,6 +183,9 @@ def build_core(
             # B6 (方案 A): the bubble contract and the four output guards are bound to the
             # thinking tier. ``none`` keeps the head byte-identical to the pre-B6 build.
             bubble_contract=cfg.models.main_chat_thinking_effort != "none",
+            # C2a: history/pending media rows render as a placeholder only while media is on;
+            # a disabled config keeps the prompt byte-identical to the pre-C2a build.
+            media_placeholder=cfg.media.enabled,
         )
         pager = MemoryPager(
             raw_log=raw_log, store=store, embedder=embedder, client=purify_client,
@@ -196,6 +199,7 @@ def build_core(
             config=cfg, raw_log=raw_log, store=store, retriever=retriever,
             context_builder=context_builder, client=client, pager=pager, purify_client=purify_client,
             fallback_client=fallback_client, gate=gate, inject=inject,
+            media_library=media_library,
         )
         view.bind(core)
         mod_host.set_capabilities(core.capabilities())
