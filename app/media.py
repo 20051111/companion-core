@@ -1,7 +1,8 @@
 """Local, content-addressed media. Only import_file accepts external paths.
 
 References are relative to the injected memory directory. No filesystem access
-at construction, no network, and no image/audio decoding in this module.
+at construction, no network, and no image decoding in this module. Audio
+transcoding (audio_to_wav) is lazy, in-memory and never writes files or index rows.
 """
 
 from __future__ import annotations
@@ -41,6 +42,10 @@ _INPUT_CAPABILITIES = {'image': MEDIA_IN_IMAGE, 'audio': MEDIA_IN_AUDIO}
 # are folded into the user text as this marker without inventing any emoticon semantics.
 HISTORY_MEDIA_PLACEHOLDER = '[图片/媒体：历史消息附件未随上下文重发]'
 QQ_FACE_PLACEHOLDER = '[QQ表情]'
+# C2b placeholder (v0.3). Audio that is degraded or stripped in the current turn renders as this
+# text only; it never claims that the audio was heard. Same rule as the C2a constants above:
+# import this definition instead of hardcoding a variant.
+AUDIO_UNAVAILABLE_PLACEHOLDER = '[语音：未随本轮发送]'
 
 
 class MediaRejectionReason(StrEnum):
@@ -416,6 +421,89 @@ def inspect_media(data: bytes, *, max_image_bytes: int = 10485760, max_audio_byt
     return MediaInfo(fmt.kind, fmt.mime, len(data), None, None, duration)
 
 
+def _wav_container(pcm: bytes, rate: int, channels: int) -> bytes:
+    """Pure Python RIFF/WAVE header around interleaved s16 PCM. No files, no index."""
+    block = channels * 2
+    _require(rate > 0 and channels > 0 and len(pcm) > 0 and len(pcm) % block == 0, 'invalid audio payload')
+    return (b'RIFF' + (36 + len(pcm)).to_bytes(4, 'little') + b'WAVEfmt '
+            + (16).to_bytes(4, 'little') + (1).to_bytes(2, 'little') + channels.to_bytes(2, 'little')
+            + rate.to_bytes(4, 'little') + (rate * block).to_bytes(4, 'little')
+            + block.to_bytes(2, 'little') + (16).to_bytes(2, 'little')
+            + b'data' + len(pcm).to_bytes(4, 'little') + pcm)
+
+
+def _frame_pcm(frame) -> bytes:
+    """Exact s16 sample bytes of one frame, without any plane padding."""
+    width = frame.format.bytes
+    if frame.format.is_planar:
+        return b''.join(bytes(plane)[:frame.samples * width] for plane in frame.planes)
+    return bytes(frame.planes[0])[:frame.samples * width * frame.layout.nb_channels]
+
+
+def audio_to_wav(data: bytes) -> bytes:
+    """Return the payload as PCM s16 WAV bytes, entirely in memory.
+
+    A WAV original is returned unchanged. Any other supported signature is decoded with PyAV
+    (imported lazily) from an in-memory stream opened with an explicit format; nothing is written
+    to disk or to the media index. Missing PyAV raises the C1 wording ``audio metadata
+    unavailable``; unknown/SILK signatures and decode failures raise a MediaError that carries no
+    payload, path or underlying exception detail.
+    """
+    _require(isinstance(data, bytes) and len(data) > 0, 'invalid audio payload')
+    try:
+        fmt = sniff_media(data)
+    except MediaError:
+        raise MediaError('unsupported audio format') from None
+    _require(fmt.kind == 'audio', 'unexpected media kind', reason=MediaRejectionReason.KIND_MISMATCH)
+    if fmt.mime == 'audio/wav':
+        return data
+    try:
+        import av
+        # Public PyAV surface only: importing the private av.audio.resampler submodule would
+        # break controlled offline doubles that expose av.AudioResampler.
+        resampler_type = av.AudioResampler
+    except Exception:
+        raise MediaError('audio metadata unavailable') from None
+    try:
+        # Do not let FFmpeg probe for playlists or open any nested resources.
+        with av.open(io.BytesIO(data), mode='r', format=fmt.ext,
+                     options={'protocol_whitelist': 'none'}) as container:
+            audio = container.streams.audio
+            _require(len(audio) == 1 and not container.streams.video, 'invalid audio streams')
+            stream = audio[0]
+            layout = stream.layout.name if getattr(stream, 'layout', None) is not None else 'mono'
+            rate = int(getattr(stream, 'rate', None) or 0)
+            _require(rate > 0, 'invalid audio rate')
+            resampler = resampler_type(format='s16', layout=layout, rate=rate)
+            pcm = bytearray()
+            out_rate = out_channels = 0
+
+            def collect(frames) -> None:
+                nonlocal out_rate, out_channels
+                if frames is None:
+                    return
+                if not isinstance(frames, (list, tuple)):
+                    frames = (frames,)
+                for converted in frames:
+                    pcm.extend(_frame_pcm(converted))
+                    out_rate = int(getattr(converted, 'sample_rate', None) or getattr(converted, 'rate', None)
+                                   or rate)
+                    out_channels = converted.layout.nb_channels
+
+            for frame in container.decode(stream):
+                collect(resampler.resample(frame))
+            try:
+                collect(resampler.resample(None))  # flush buffered resample tail frames
+            except TypeError:
+                pass
+            _require(pcm and out_rate > 0 and out_channels > 0, 'invalid audio payload')
+            return _wav_container(bytes(pcm), out_rate, out_channels)
+    except MediaError:
+        raise
+    except Exception:
+        raise MediaError('audio conversion unavailable') from None
+
+
 # Reject ambiguous Windows paths on every platform, before any filesystem call.
 def _local_path(value: str | Path) -> Path:
     _require(isinstance(value, (str, Path)), 'invalid path')
@@ -668,22 +756,75 @@ def _valid_record(record: MediaRecord) -> bool:
             and math.isfinite(seconds) and 0 < seconds <= 600)
 
 
-def _records(handle: BinaryIO) -> Iterator[MediaRecord]:
+# Archive-only index entries (C2b). The stored extension is deliberately outside _FORMATS, so no
+# strict reader, gate or lookup can ever treat an archived original as readable or billable media.
+_ARCHIVE_KEY = 'archived'
+_ARCHIVE_EXT = 'bin'
+_ARCHIVE_PATH = re.compile(r'media/([0-9]{4}-[0-9]{2}-[0-9]{2})/([0-9a-f]{64})\.' + _ARCHIVE_EXT)
+# Windows 8.3 short-name aliases of archived originals (ABCDEF~1.BIN, ABCDEF~12.bin, mixed case)
+# open the very same file yet match neither _ARCHIVE_PATH nor _CANONICAL. They are rejected by the
+# leaf file name alone, so the check never depends on the parent directory being a full-length
+# date directory. Non-short-name .bin files stay untouched (no blanket rejection).
+_ARCHIVE_SHORT_NAME = re.compile(r'[0-9a-z_$-]{1,8}~[0-9]{1,4}\.' + _ARCHIVE_EXT)
+# Any leaf that is exactly a 64 hex digit digest plus the archive extension is an archived original,
+# no matter what the parent directory looks like (e.g. a truncated/short parent such as
+# media/202601~1/<digest>.bin matches neither rule above). Rejected by the leaf alone, so a
+# content-addressed archive can never reach the strict reader or the gate. Non-digest .bin names
+# (manual-note.png etc.) keep the C1 contract of being read by magic.
+_ARCHIVE_DIGEST_LEAF = re.compile(r'[0-9a-f]{64}\.' + _ARCHIVE_EXT)
+
+
+def _valid_archive(entry: dict) -> bool:
+    path, digest = entry.get('path'), entry.get('sha256')
+    source = entry.get('source')
+    if type(path) is not str or type(digest) is not str or type(source) is not str or source not in _SOURCES:
+        return False
+    match = _ARCHIVE_PATH.fullmatch(path)
+    if not match or match[2] != digest:
+        return False
+    try:
+        date.fromisoformat(match[1])
+    except ValueError:
+        return False
+    return type(entry.get('size')) is int and entry['size'] > 0 and type(entry.get('ts')) is int
+
+
+def _lines(handle: BinaryIO) -> Iterator[dict]:
+    """Yield JSON objects from an append-only index, skipping damaged or oversized lines."""
     while line := handle.readline(_MAX_LINE + 1):
         if len(line) > _MAX_LINE:
             while line and not line.endswith(b'\n'):
                 line = handle.readline(_MAX_LINE + 1)
             continue
         try:
-            record = MediaRecord(**json.loads(line.decode('utf-8')))
+            entry = json.loads(line.decode('utf-8'))
+        except (ValueError, RecursionError):
+            continue  # Damaged/unrecognized lines are never rewritten or used as paths.
+        if type(entry) is dict:
+            yield entry
+
+
+def _records(handle: BinaryIO) -> Iterator[MediaRecord]:
+    for entry in _lines(handle):
+        if entry.get(_ARCHIVE_KEY) is True:
+            continue  # Archive-only line: never a readable or billable media record.
+        try:
+            record = MediaRecord(**entry)
             if _valid_record(record):
                 yield record
         except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
             continue  # Damaged/unrecognized lines are never rewritten or used as paths.
 
 
-def _append(handle: BinaryIO, record: MediaRecord) -> None:
-    payload = json.dumps(asdict(record), allow_nan=False, separators=(',', ':')).encode('ascii')
+def _archives(handle: BinaryIO) -> Iterator[dict]:
+    """Yield explicit archive-only entries; they carry no format, duration or billable metadata."""
+    handle.seek(0)
+    for entry in _lines(handle):
+        if entry.get(_ARCHIVE_KEY) is True and _valid_archive(entry):
+            yield entry
+
+
+def _write_line(handle: BinaryIO, payload: bytes) -> None:
     if handle.seek(0, os.SEEK_END):
         handle.seek(-1, os.SEEK_END)
         if handle.read(1) != b'\n':
@@ -692,6 +833,10 @@ def _append(handle: BinaryIO, record: MediaRecord) -> None:
     handle.write(payload + b'\n')
     handle.flush()
     os.fsync(handle.fileno())
+
+
+def _append(handle: BinaryIO, record: MediaRecord) -> None:
+    _write_line(handle, json.dumps(asdict(record), allow_nan=False, separators=(',', ':')).encode('ascii'))
 
 
 class MediaLibrary:
@@ -734,6 +879,11 @@ class MediaLibrary:
     def _read(self, ref: str | Path, *, gate_cfg: MediaCfg | None = None,
               expected_kind: str | None = None) -> tuple[MediaRecord, bytes]:
         relative = self._reference(ref)
+        # Reject archive aliases before opening files on case-insensitive filesystems.
+        _require(not _ARCHIVE_PATH.fullmatch(relative.lower()), 'archive-only media')
+        leaf = relative.rsplit('/', 1)[-1].lower()
+        _require(not _ARCHIVE_SHORT_NAME.fullmatch(leaf), 'archive-only media')
+        _require(not _ARCHIVE_DIGEST_LEAF.fullmatch(leaf), 'archive-only media')
         limits = self._limits if gate_cfg is None else {
             name: min(value, getattr(gate_cfg, name)) for name, value in self._limits.items()
         }
@@ -819,6 +969,61 @@ class MediaLibrary:
                 return record
         except OSError:
             raise MediaError('cannot store local media') from None
+
+    def import_qq_record(self, data: bytes) -> str:
+        """Store a QQ voice payload and return a safe local reference.
+
+        A payload that passes the strict audio gate is imported normally with source ``qq``.
+        Everything else — SILK (including the QQ 0x02 prefix), unknown or non-audio signatures,
+        over-limit bytes or duration, unavailable metadata — is archived verbatim under a
+        ``.bin`` reference that no strict reader, gate or lookup can treat as readable or
+        billable media, and no duration is invented for it. Only validation failures take the
+        archive path; storage failures still raise instead of pretending to succeed. This entry
+        point accepts no URL, filename or remote size, and logs nothing itself.
+        """
+        _require(isinstance(data, bytes) and len(data) > 0, 'invalid media payload')
+        try:
+            inspect_media(data, **self._limits, expected_kind='audio')
+        except MediaError as exc:
+            reason = getattr(exc, 'reason', MediaRejectionReason.INVALID_FILE)
+            if type(reason) is not MediaRejectionReason:
+                reason = MediaRejectionReason.INVALID_FILE
+            return self._archive(data, reason)
+        return self.import_bytes(data, source='qq').path
+
+    def _archive(self, data: bytes, reason: MediaRejectionReason) -> str:
+        """Content-addressed, append-only storage for originals that must not be readable."""
+        digest = hashlib.sha256(data).hexdigest()
+        ts = self._clock()
+        _require(type(ts) is int, 'invalid timestamp')
+        try:
+            day = datetime.fromtimestamp(ts, timezone.utc).date().isoformat()
+        except (ValueError, OverflowError, OSError):
+            raise MediaError('invalid timestamp') from None
+        relative = self._reference(f'media/{day}/{digest}.{_ARCHIVE_EXT}')
+        try:
+            with _locked_index(self.index_path) as index:
+                known = None
+                for entry in _archives(index):
+                    if entry['sha256'] == digest:
+                        known = entry
+                if known is not None:
+                    relative = self._reference(known['path'])
+                target = self.memory_dir / relative
+                try:
+                    existing = _read_file(target, len(data), len(data))
+                except FileNotFoundError:
+                    _publish(target, data)
+                else:
+                    _require(existing == data, 'media content conflict')
+                if known is None:
+                    _write_line(index, json.dumps({
+                        'path': relative, 'sha256': digest, 'size': len(data), 'ts': ts,
+                        'source': 'qq', _ARCHIVE_KEY: True, 'reason': str(reason.value),
+                    }, allow_nan=False, separators=(',', ':')).encode('ascii'))
+        except OSError:
+            raise MediaError('cannot store local media') from None
+        return relative
 
 
 def gate_media(candidates: Sequence[MediaCandidate] | None, *, config: Config,
