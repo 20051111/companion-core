@@ -37,6 +37,7 @@ from app.mod_command_state import ModCommandState
 from app.mod_fast_tasks import FastWorkerJob, validate_fast_task
 from app.mod_rule_state import ModRuleState, RuleView, _Generation as _RuleGeneration
 from app.mod_state import ModStateCache
+from app.rule_matcher import RuleHit
 
 logger = logging.getLogger(__name__)
 
@@ -672,9 +673,42 @@ class ModHost:
             return False
         return True
 
+    def _dispatch_rule_hits(self, turn: TurnInfo) -> None:
+        # Capture the published modules together with their view, never across a reload.
+        try:
+            with self._state_cache.lock:
+                view = self._current_rules()
+                modules = self._modules
+            if view is None:
+                return
+            grouped: dict[str, list[RuleHit]] = {}
+            for hit in view.scan_turn(turn.text):
+                grouped.setdefault(hit.owner, []).append(hit)
+        except (Exception, SystemExit) as exc:
+            logger.error("mod_host: rule scan failed: %s", type(exc).__name__)
+            return
+
+        for owner, hits in grouped.items():
+            module = modules.get(owner)
+            if module is None:
+                continue
+            try:
+                callback = vars(module).get("on_rule_hits")
+                if not callable(callback):
+                    continue
+                # A previous callback may have closed or reloaded the host.
+                if self._current_rules() is not view:
+                    return
+                callback(turn, tuple(hits))
+            except (Exception, SystemExit) as exc:
+                logger.error("mod_host: mods.%s.on_rule_hits failed: %s", _label(owner), type(exc).__name__)
+
     def call_hook(self, name: str, *args: object, default: object | None = None) -> tuple[object, ...]:
         if not self._config.mod_host.enabled:
             return ()
+        if (name == "on_turn_start" and len(args) == 1 and isinstance(args[0], TurnInfo)
+                and isinstance(args[0].text, str)):
+            self._dispatch_rule_hits(args[0])
         results = []
         for mod_name, module in self._modules.items():
             callback = getattr(module, name, None)
@@ -696,7 +730,29 @@ class ModHost:
         """
         if not self._config.mod_host.enabled:
             return None
-        return self._command_state.dispatch(name, argument, is_admin=is_admin)
+        result = self._command_state.dispatch(name, argument, is_admin=is_admin)
+        # Keep the explicit host slot free: a registered handler always wins.
+        if (result is not None or is_admin is not True or not isinstance(name, str)
+                or name != "/match" or not isinstance(argument, str)):
+            return result
+        try:
+            view = self._current_rules()
+            if view is None:
+                return None
+            parts = argument.split(maxsplit=1)
+            if len(parts) != 2 or parts[0] != "test":
+                return "用法：/match test <文本>"
+            hits = view.preview(parts[1])
+            if self._current_rules() is not view:
+                return None
+            if not hits:
+                return "无命中"
+            return "\n".join(
+                f"{hit.owner}/{hit.rule_id}：{hit.fragment!r}" + ("（顺延）" if hit.carried else "")
+                for hit in hits
+            )
+        except (Exception, SystemExit):
+            return "规则测试失败，请稍后重试。"
 
     def register_host_command(self, name: str, handler: Callable[[str], str], *, usage: str = "") -> bool:
         """Register an explicitly authorized host extension (currently only ``/match``).
@@ -711,7 +767,9 @@ class ModHost:
         """Names of the current generation's mod commands; empty while the host is disabled."""
         if not self._config.mod_host.enabled:
             return ()
-        return self._command_state.names()
+        with self._state_cache.lock:
+            names = self._command_state.names()
+            return names + ("/match",) if self._current_rules() is not None else names
 
     def _current_rules(self) -> RuleView | None:
         """Read-only scan surface for the published generation, absent on the idle path."""
