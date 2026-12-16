@@ -5,17 +5,21 @@ import re
 import threading
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.capabilities import MEDIA_STRIPPED_NOTICE, declared_capabilities, negotiate
 from app.config import Config, OutputCfg
 from app.context_builder import BuiltContext, ContextBuildError, ContextBuilder
+from app.host_turn import HostTurnRequest
 from app.llm import ChatClient, LLMError
 from app.memory_pager import EvictResult, MemoryPager, PagerError, estimate_tokens
 from app.media import MediaLibrary, is_local_media_ref
 from app.rawlog import RawLog, RawLogError, RawMessage
 from app.retrieval import Hit, RetrievalError, Retriever
 from app.store import Store, StoreError
+
+if TYPE_CHECKING:
+    from app.mod_host import OutboundMessage
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +115,7 @@ def is_meta_bubble(text: str) -> bool:
     return _META_BUBBLE.search(text) is not None
 
 
-def parse_guarded_reply(text: str, output_cfg: OutputCfg) -> str | None:
+def parse_guarded_reply(text: str, output_cfg: OutputCfg, *, log: bool = True) -> str | None:
     """Return safe reply text, or None when the turn was polluted and must be retried.
 
     Only call in guarded mode; neither output debug switch can bypass these checks.
@@ -120,6 +124,7 @@ def parse_guarded_reply(text: str, output_cfg: OutputCfg) -> str | None:
     ``None`` means the turn yielded no safe bubble at all (reasoning residue, malformed or
     empty tags, or every bubble carrying internal-narration markers). In guarded mode that
     is treated as pollution: the caller re-asks the turn once and sends nothing if it recurs.
+    ``log=False`` keeps the legacy-splitting fallback silent for callers that report once.
     """
     tail_start = 0
     for close in _THINK_CLOSE.finditer(text):
@@ -145,7 +150,7 @@ def parse_guarded_reply(text: str, output_cfg: OutputCfg) -> str | None:
     if bodies:
         # Padding keeps literal boundary pipes from merging into the separator.
         text = " ||| ".join(bodies)
-    else:
+    elif log:
         logger.warning("Guarded reply has no bubble tags; using legacy bubble splitting")
 
     cleaned = sanitize_reply(text, output_cfg)
@@ -318,37 +323,42 @@ class CompanionCore:
                 logger.error("Fallback switch notice could not be displayed")
         return self._chat_rich_fallback(ctx, fallback)
 
-    def _guarded_call(self, call: Callable[[], str]) -> str:
+    def _guarded_call(self, call: Callable[[], str], *, quiet: bool = False) -> str:
         """Run one model call and, in guarded mode, extract the safe reply (retrying once).
 
         A polluted turn is re-asked exactly once. The retry is a re-ask of the *same* turn,
         so it must not perturb fallback accounting, and it never re-appends a user row.
+        ``quiet`` keeps every guard in place but silences their logs, for callers that report
+        the terminal failure themselves.
         """
         reply = call()
         if not self._guarded or not isinstance(reply, str):
             # Non-string replies keep their existing RawLog error path.
             return reply
-        safe = parse_guarded_reply(reply, self.config.output)
+        safe = parse_guarded_reply(reply, self.config.output, log=not quiet)
         if safe is not None:
             return safe
-        logger.warning("Guarded reply was fully polluted; retrying the turn once")
+        if not quiet:
+            logger.warning("Guarded reply was fully polluted; retrying the turn once")
         state = (self._consecutive_main_failures, self.fallback_active)
         try:
             retried = call()
         finally:
             self._consecutive_main_failures, self.fallback_active = state
-        safe = parse_guarded_reply(retried, self.config.output)
+        safe = parse_guarded_reply(retried, self.config.output, log=not quiet)
         if safe is None:
-            logger.error("Guarded reply still polluted after one retry; nothing will be sent")
+            if not quiet:
+                logger.error("Guarded reply still polluted after one retry; nothing will be sent")
             raise CoreError("reply rejected by output guard")
         return safe
 
-    def _finalize_reply(self, reply: str) -> str:
+    def _finalize_reply(self, reply: str, *, log_rejection: bool = True) -> str:
         """Clean a reply that reaches storage, guarding it first when markup is present."""
         if self._guarded and (_BUBBLE_TAG.search(reply) or _THINK_CLOSE.search(reply)):
-            safe = parse_guarded_reply(reply, self.config.output)
+            safe = parse_guarded_reply(reply, self.config.output, log=log_rejection)
             if safe is None:
-                logger.error("Guarded reply was polluted at commit time; nothing will be stored")
+                if log_rejection:
+                    logger.error("Guarded reply was polluted at commit time; nothing will be stored")
                 raise CoreError("reply rejected by output guard")
             return safe
         return sanitize_reply(reply, self.config.output)
@@ -443,6 +453,12 @@ class CompanionCore:
         self._last_prompt = ctx
         if isinstance(reply, str):
             reply = self._finalize_reply(reply)
+        return self._store_reply(ctx, reply, media_refs=media_refs)
+
+    def _store_reply(
+        self, ctx: BuiltContext | None, reply: str, *, media_refs: list[str] | None = None,
+    ) -> str:
+        """持久化已清洗的正文，写入成功后才补记访问统计。"""
         try:
             # C1 only exposes the landing slot: refs are forwarded untouched and validated
             # (including Base64 rejection) by RawLog before anything reaches the log file.
@@ -455,6 +471,77 @@ class CompanionCore:
             except StoreError:
                 logger.warning("deferred mark_accessed failed", exc_info=True)
         return reply
+
+    def _generate_host_turn(
+        self, request: HostTurnRequest, *, last_msg_id: int | None = None,
+        cancel: threading.Event | None = None,
+    ) -> tuple[BuiltContext, str] | None:
+        """只生成宿主回合；协调器在日志锁内复查取消后再提交。"""
+        if cancel is not None and cancel.is_set():
+            return None
+        if not isinstance(request, HostTurnRequest) or not (request.brief or request.pending_ids):
+            raise CoreError("host turn requires a brief or pending message IDs")
+        try:
+            ctx = self.context_builder.build_host_turn(
+                request, mark_accessed=False, last_msg_id=last_msg_id,
+            )
+        except (RawLogError, ContextBuildError, RetrievalError, StoreError) as exc:
+            raise CoreError(str(exc)) from exc
+        if cancel is not None and cancel.is_set():
+            return None
+        try:
+            reply = self._host_chat(ctx)
+        except CoreError:
+            if cancel is not None and cancel.is_set():
+                return None
+            raise
+        if cancel is not None and cancel.is_set():
+            return None
+        return ctx, reply
+
+    def _host_chat(self, ctx: BuiltContext) -> str:
+        """Main-model-only reply for a host turn: silently guarded, fallback state isolated.
+
+        Unlike an ordinary turn this never switches to the fallback model, never notifies the
+        terminal of a switch and never carries the pending rich-media request: the main model
+        is asked directly. Fallback accounting and the pending rich request are restored
+        afterwards whatever happened, so the next ordinary turn inherits nothing from the host
+        turn. The output guards stay on while thinking is not ``none`` but log nothing here;
+        the coordinator reports the terminal failure exactly once.
+        """
+        state = (self.fallback_active, self._consecutive_main_failures, self._rich_request)
+        # The host never carries this turn's media bytes and never leaks its own state into the
+        # next ordinary turn; everything is restored in ``finally`` whatever happened above.
+        self._rich_request = ()
+        try:
+            # Not timed against the fallback threshold either: the direct call skips ``_chat``
+            # altogether, so no monotonic clock is consumed and the fallback client is never asked.
+            return self._guarded_call(
+                lambda: self.client.chat(
+                    system_instruction=ctx.system_instruction, history=ctx.history, user_text=ctx.user_text,
+                ),
+                quiet=True,
+            )
+        except LLMError as exc:
+            raise CoreError(str(exc)) from exc
+        finally:
+            self.fallback_active, self._consecutive_main_failures, self._rich_request = state
+
+    def _commit_host_turn(
+        self, ctx: BuiltContext, reply: str, *, scene: str = "",
+    ) -> "OutboundMessage":
+        """整轮只落一条助手日志，出站拆条留给分发侧；护栏拒绝时零日志，由协调层记一条。"""
+        from app.mod_host import OutboundMessage
+
+        # 宿主简报仅当次有效，不留在普通回合的提示词预览中。
+        if not isinstance(reply, str):
+            raise CoreError("host turn requires a text reply")
+        text = self._finalize_reply(reply, log_rejection=False)
+        if not split_bubbles(text):
+            raise CoreError("host turn produced no valid bubbles")
+        message = OutboundMessage(text=text, media=(), scene=scene)
+        self._store_reply(ctx, text)
+        return message
 
     def stats(self) -> dict[str, int]:
         try:

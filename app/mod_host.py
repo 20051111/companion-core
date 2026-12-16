@@ -86,8 +86,16 @@ class GateSignal:
 
 @dataclass(frozen=True, slots=True)
 class OutboundMessage:
+    """A finished outbound envelope: text plus an optional C4' media slot.
+
+    ``scene`` is an opaque scene-nature marker appended last so ``text`` / ``media`` keep their
+    positional order, defaults and every existing media safety check. It is passed through
+    verbatim: the host never interprets it, never puts it in a prompt and never logs it.
+    """
+
     text: str
     media: tuple[str, ...] = ()
+    scene: str = ""
 
 
 GATE_SLEEPING = "sleeping"          # 唯一会触发拦截的 state
@@ -1075,22 +1083,25 @@ class ModHost:
                 or inspect.getattr_static(cls, "__getattribute__") is not object.__getattribute__
                 or inspect.getattr_static(cls, "text") is not OutboundMessage.text
                 or inspect.getattr_static(cls, "media") is not OutboundMessage.media
+                or inspect.getattr_static(cls, "scene") is not OutboundMessage.scene
             ):
                 raise TypeError
             # Read the inherited slots once, without falling back to a subclass's __getattr__.
             text = object.__getattribute__(item, "text")
             media = object.__getattribute__(item, "media")
-            if type(text) is not str or not issubclass(type(media), tuple):
+            # scene is opaque: only a plain str passes, and it is never converted or inspected.
+            scene = object.__getattribute__(item, "scene")
+            if type(text) is not str or not issubclass(type(media), tuple) or type(scene) is not str:
                 raise TypeError
             if tuple.__len__(media) == 0:
                 # Preserve ordinary text identity, but keep tuple truth hooks out of session.
-                group.append(item if type(media) is tuple else OutboundMessage(text))
+                group.append(item if type(media) is tuple else OutboundMessage(text, (), scene))
                 continue
             if (type(result) is not tuple or cls is not OutboundMessage or type(media) is not tuple
                     or not text):
                 raise TypeError
             attachments.append(media)
-            group.append(OutboundMessage(text, media))
+            group.append(OutboundMessage(text, media, scene))
         return group, attachments
 
     def collect_outbound(self) -> tuple[OutboundMessage, ...]:
