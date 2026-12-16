@@ -40,6 +40,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
+from threading import Thread
 from typing import Any
 
 __all__ = [
@@ -102,6 +103,19 @@ def _accepts_deadline(callback: Callable[..., Any]) -> bool:
     return False
 
 
+class _TaskFuture(Future):
+    def add_done_callback(self, fn):
+        # Future otherwise logs callback exceptions with a traceback, which can
+        # include the original task failure when set_exception runs callbacks.
+        def notify(future):
+            try:
+                fn(future)
+            except Exception:
+                logger.debug("fast worker completion notification failed")
+
+        super().add_done_callback(notify)
+
+
 class _Task:
     __slots__ = ("callback", "future", "timeout")
 
@@ -125,7 +139,7 @@ class FastWorkerQueue:
         self._heap: list[tuple[int, int, _Task]] = []
         self._sequence = 0
         self._closed = False
-        self._thread: threading.Thread | None = None
+        self._thread: Thread | None = None
         self._exec_lock = threading.Lock()
         self._extra_locks = tuple(extra_locks)
 
@@ -158,7 +172,7 @@ class FastWorkerQueue:
                 raise ValueError("timeout must be a positive number or None")
             timeout = float(timeout)
 
-        future: Future = Future()
+        future: Future = _TaskFuture()
         task = _Task(callback, future, timeout)
         with self._condition:
             if self._closed:
@@ -240,7 +254,7 @@ class FastWorkerQueue:
         thread = self._thread
         if thread is not None and thread.is_alive():
             return
-        thread = threading.Thread(target=self._run, name=_WORKER_THREAD_NAME, daemon=True)
+        thread = Thread(target=self._run, name=_WORKER_THREAD_NAME, daemon=True)
         thread.start()
         self._thread = thread
 
@@ -274,7 +288,7 @@ class FastWorkerQueue:
                     _task_local.deadline = None
         except BaseException as exc:  # noqa: BLE001 - isolate lock and callback failures
             self._settle_exception(future, exc)
-            logger.debug("fast worker task failed: %s", type(exc).__name__, exc_info=True)
+            logger.debug("fast worker task failed")
         else:
             self._settle_result(future, result)
 
@@ -293,14 +307,14 @@ class FastWorkerQueue:
         try:
             future.set_result(result)
         except BaseException:  # Future invokes done callbacks inline after storing the result.
-            logger.debug("fast worker result notification failed", exc_info=True)
+            logger.debug("fast worker result notification failed")
 
     @staticmethod
     def _settle_exception(future: Future, exc: BaseException) -> None:
         try:
             future.set_exception(exc)
         except BaseException:  # A done callback must not terminate the sole worker.
-            logger.debug("fast worker exception notification failed", exc_info=True)
+            logger.debug("fast worker exception notification failed")
 
 
 _SHARED_LOCK = threading.Lock()

@@ -15,7 +15,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from app import session_digest
+from app import fast_worker_queue, session_digest
+from app.async_fast_tasks import CorePoll, refresh_after_job, submit_mod_job
 from app.config import AsyncWorkerCfg
 from app.llm import ChatClient, LLMError
 
@@ -37,6 +38,13 @@ _COMMIT_MESSAGE = "chore: memory auto-commit"
 _GIT_TIMEOUT_SECONDS = 30
 _NS_PER_SECOND = 1_000_000_000
 MOD_JOB_MIN_INTERVAL_SECONDS = 1.0
+
+
+def _skip_elapsed(deadline: int, interval: int) -> int:
+    now = time.monotonic_ns()
+    if deadline <= now:
+        deadline += ((now - deadline) // interval + 1) * interval
+    return deadline
 
 
 def scan_redline(text: str) -> str | None:
@@ -89,7 +97,7 @@ class RedlineGuardClient:
 
 
 class AsyncWorker:
-    """Run pending drain, idle digest, and memory auto-commit in one daemon loop."""
+    """Schedule memory work and Mod jobs from a lightweight daemon loop."""
 
     _ignored_jobs_warning_lock = threading.Lock()
     _ignored_jobs_warned = False
@@ -105,23 +113,32 @@ class AsyncWorker:
         self._digest_client = RedlineGuardClient(digest_client) if digest_client is not None else None
         self._stop_event = threading.Event()
         self._start_lock = threading.Lock()
+        self._submit_lock = threading.RLock()
         self._thread: threading.Thread | None = None
         self._mod_jobs: list[tuple[int, Callable[[], None]]] = []
+        self._fast_job_count = 0
 
     @property
     def mod_job_count(self) -> int:
-        return len(self._mod_jobs)
+        return len(self._mod_jobs) + self._fast_job_count
 
-    def register_mod_job(self, interval: float, callback: Callable[[], None]) -> bool:
-        """Queue a mod job for worker startup; invalid registrations have no effect."""
+    @staticmethod
+    def _interval_ns(interval: float, callback: Callable) -> int | None:
         if (
             isinstance(interval, bool) or not isinstance(interval, (int, float))
             or (isinstance(interval, float) and not math.isfinite(interval))
             or interval < MOD_JOB_MIN_INTERVAL_SECONDS or not callable(callback)
         ):
-            return False
+            return None
         numerator, denominator = interval.as_integer_ratio()
-        self._mod_jobs.append((numerator * _NS_PER_SECOND // denominator, callback))
+        return numerator * _NS_PER_SECOND // denominator
+
+    def register_mod_job(self, interval: float, callback: Callable[[], None]) -> bool:
+        """Queue a mod job for worker startup; invalid registrations have no effect."""
+        interval_ns = self._interval_ns(interval, callback)
+        if interval_ns is None:
+            return False
+        self._mod_jobs.append((interval_ns, callback))
         return True
 
     def start(self) -> None:
@@ -140,7 +157,15 @@ class AsyncWorker:
             self._thread.start()
 
     def stop(self) -> None:
-        self._stop_event.set()
+        with self._submit_lock:
+            self._stop_event.set()
+
+    def _submit(self, callback: Callable, **kwargs):
+        # Serialize acceptance with stop(), not execution or completion.
+        with self._submit_lock:
+            if self._stop_event.is_set():
+                return None
+            return fast_worker_queue.get_fast_worker_queue().submit(callback, **kwargs)
 
     def _poll_digest(self) -> bool:
         if session_digest._digest_disabled():
@@ -198,21 +223,50 @@ class AsyncWorker:
         digest_ns = session_digest.DIGEST_IDLE_POLL_SECONDS * _NS_PER_SECOND
         git_ns = self._cfg.git_commit_interval_seconds * _NS_PER_SECOND
         next_drain, next_digest, next_git = now, now + digest_ns, now + git_ns
+        has_direct_jobs = bool(self._mod_jobs)
         host = getattr(self._core, "mod_host", None)
         # Track registrations, not callbacks: the same callable may also be registered directly.
         host_job_indices: set[int] = set()
+        fast_schedule = []
+        collect_fast = None
         if host is not None:
             try:
-                jobs = host.scheduled_jobs()
+                collect = getattr(host, "scheduled_jobs", None)
+                jobs = collect() if callable(collect) else ()
             except Exception:
                 logger.warning("mod scheduled jobs unavailable")
             else:
                 for interval, callback in jobs:
                     if self.register_mod_job(interval, callback):
                         host_job_indices.add(len(self._mod_jobs) - 1)
+            try:
+                collect_fast = getattr(host, "scheduled_fast_jobs", None)
+                if callable(collect_fast):
+                    for job in collect_fast():
+                        try:
+                            interval = self._interval_ns(job.interval, job.callback)
+                            if interval is not None:
+                                fast_schedule.append((now + interval, interval, job))
+                        except Exception:
+                            logger.warning("invalid mod fast scheduled job")
+            except Exception:
+                logger.warning("mod fast scheduled jobs unavailable")
+        self._fast_job_count = len(fast_schedule)
         schedule = [(now + interval, interval, callback) for interval, callback in self._mod_jobs]
+        # Only actual legacy host registrations require inline polls, even in a mixed schedule.
+        isolate_light_jobs = callable(collect_fast) if host_job_indices else has_direct_jobs
+        polls = ()
+        if fast_schedule or isolate_light_jobs:
+            polls = (
+                CorePoll(lambda: self._core.pager.periodic_drain(), next_drain, drain_ns,
+                         time.monotonic_ns, "periodic memory drain failed"),
+                CorePoll(self._poll_digest, next_digest, digest_ns, time.monotonic_ns,
+                         "idle session digest failed", digest=True),
+            )
         while not self._stop_event.is_set():
-            if time.monotonic_ns() >= next_drain:
+            if polls:
+                poll_deadlines = [poll.tick(self._submit) for poll in polls]
+            elif time.monotonic_ns() >= next_drain:
                 try:
                     self._core.pager.periodic_drain()
                 except Exception:
@@ -220,7 +274,7 @@ class AsyncWorker:
                 next_drain = time.monotonic_ns() + drain_ns
             if self._stop_event.is_set():
                 return
-            if next_digest is not None and time.monotonic_ns() >= next_digest:
+            if not polls and next_digest is not None and time.monotonic_ns() >= next_digest:
                 keep_polling = True
                 try:
                     keep_polling = self._poll_digest()
@@ -232,9 +286,12 @@ class AsyncWorker:
             if time.monotonic_ns() >= next_git:
                 self._commit_memory()
                 next_git = time.monotonic_ns() + git_ns
-            deadline = min(next_drain, next_git)
-            if next_digest is not None:
-                deadline = min(deadline, next_digest)
+            if polls:
+                deadline = min([next_git] + [due for due in poll_deadlines if due is not None])
+            else:
+                deadline = min(next_drain, next_git)
+                if next_digest is not None:
+                    deadline = min(deadline, next_digest)
             for index, (next_job, interval, callback) in enumerate(schedule):
                 if self._stop_event.is_set():
                     return
@@ -245,14 +302,17 @@ class AsyncWorker:
                         logger.warning("mod scheduled job failed")
                     finally:
                         if index in host_job_indices:
-                            try:
-                                refresh = getattr(host, "_refresh_after_job", None)
-                                if callable(refresh):
-                                    refresh()
-                            except Exception:
-                                logger.warning("mod state refresh after scheduled job failed")
-                    next_job += interval
+                            refresh_after_job(host)
+                    next_job = _skip_elapsed(next_job + interval, interval)
                     schedule[index] = (next_job, interval, callback)
+                deadline = min(deadline, next_job)
+            for index, (next_job, interval, job) in enumerate(fast_schedule):
+                if self._stop_event.is_set():
+                    return
+                if time.monotonic_ns() >= next_job:
+                    submit_mod_job(self._submit, host, job)
+                    next_job = _skip_elapsed(next_job + interval, interval)
+                    fast_schedule[index] = (next_job, interval, job)
                 deadline = min(deadline, next_job)
             remaining = max(0, deadline - time.monotonic_ns())
             wait_ns = min(remaining, int(threading.TIMEOUT_MAX) * _NS_PER_SECOND)

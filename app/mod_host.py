@@ -19,8 +19,10 @@ import tempfile
 import time
 import traceback
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import wraps
 from importlib.machinery import ModuleSpec
 from pathlib import Path, PureWindowsPath
 from types import MappingProxyType, ModuleType
@@ -32,6 +34,7 @@ from app.commands import ModCommandRegistry
 from app.config import Config, ConfigError
 from app.llm import AgyCliClient, ChatClient
 from app.mod_command_state import ModCommandState
+from app.mod_fast_tasks import FastWorkerJob, validate_fast_task
 from app.mod_state import ModStateCache
 
 logger = logging.getLogger(__name__)
@@ -358,6 +361,7 @@ class ModHost:
         self._depth = 0
         self._command_state = ModCommandState(self._state_cache.lock)
         self._mods: dict[str, ModDeclaration] = {}
+        self._fast_generation: object | None = None
         self._reload_if_loaded()
 
     def mods(self) -> Mapping[str, ModDeclaration]:
@@ -504,6 +508,7 @@ class ModHost:
                     self._bind_module(name, modules[name], building)
                     result[name] = declaration
             except Exception as exc:
+                modules.pop(name, None)
                 reason = type(exc).__name__
                 if missing:
                     reason += f": missing capabilities: {', '.join(map(_label, missing))}"
@@ -571,7 +576,7 @@ class ModHost:
 
     def _bind_factory(self, name: str, module: ModuleType) -> None:
         """Hand the mod its per-task client factory; nothing is built and no backend config is read."""
-        if not self._config.mod_host.enabled or not self._config.async_worker.enabled:
+        if not self._fast_enabled():
             return
         bind_factory = getattr(module, "bind_background_client_factory", None)
         if callable(bind_factory):
@@ -703,7 +708,9 @@ class ModHost:
 
         No log line and no IO: closing simply starts a fresh empty generation.
         """
-        self._command_state.close()
+        with self._state_cache.lock:
+            self._fast_generation = None
+            self._command_state.close()
 
     def peer_state(self, name: str) -> dict:
         """Deep copy of a loaded mod's latest exposed_state() snapshot; {} when there is none."""
@@ -817,6 +824,111 @@ class ModHost:
             messages.extend(result)
         return tuple(messages)
 
+    def _fast_enabled(self) -> bool:
+        return self._config.mod_host.enabled and getattr(
+            getattr(self._config, "async_worker", None), "enabled", False
+        )
+
+    def _bind_fast_worker(self, name: str, module: ModuleType, generation: object) -> None:
+        """Offer a revocable submit handle only after the module table is committed."""
+        revoked = False
+
+        def current() -> bool:
+            return (not revoked and self._fast_generation is generation and self._fast_enabled()
+                    and self._modules.get(name) is module)
+
+        def submit(callback: Callable[..., T], *, priority: str = "normal",
+                   timeout: float | None = None) -> Future[T] | None:
+            with self._state_cache.lock:
+                if not current():
+                    return None
+            try:
+                timeout = validate_fast_task(callback, priority, timeout)
+
+                # Preserve the signature for the queue's cooperative deadline injection.
+                @wraps(callback, updated=())
+                def run(**kwargs: object) -> T:
+                    try:
+                        return callback(**kwargs)
+                    finally:
+                        try:
+                            self._refresh_after_job()
+                        except BaseException:
+                            logger.warning("mod_host: fast worker state refresh failed")
+
+                from app.fast_worker_queue import get_fast_worker_queue
+                with self._state_cache.lock:
+                    if not current():
+                        return None
+                    return get_fast_worker_queue().submit(run, priority=priority, timeout=timeout)
+            except (Exception, SystemExit):
+                logger.warning("mod_host: fast worker submission rejected")
+                return None
+
+        with self._state_cache.lock:
+            if not current():
+                return
+        try:
+            bind = getattr(module, "bind_fast_worker", None)
+            if callable(bind):
+                bind(submit)
+        except (Exception, SystemExit):
+            with self._state_cache.lock:
+                revoked = True
+            logger.warning("mod_host: bind_fast_worker failed")
+
+    def _fast_job_guard(self, name: str, module: ModuleType, generation: object) -> Callable[[Callable[[], object]], object]:
+        """Bind one submission gate to this generation, mod name and module object.
+
+        The gate checks identity and enablement and calls the delivery callable inside the same
+        critical section, so a close, a reload or a disabled mod can never race a deadline.
+        A rejected snapshot returns ``None`` before the queue, the callback, the refresh or any
+        log line is touched; an already accepted task is never re-checked at execution time.
+        """
+        def guard(deliver: Callable[[], object]) -> object:
+            with self._state_cache.lock:
+                if (self._fast_generation is not generation or not self._fast_enabled()
+                        or self._modules.get(name) is not module):
+                    return None
+                return deliver()
+
+        return guard
+
+    def scheduled_fast_jobs(self) -> tuple[FastWorkerJob, ...]:
+        """Collect validated slow jobs; AsyncWorker owns periodic submission and refresh."""
+        with self._state_cache.lock:
+            generation = self._fast_generation
+            if generation is None or not self._modules or not self._fast_enabled():
+                return ()
+            modules = tuple(self._modules.items())
+        jobs = []
+        for name, module in modules:
+            try:
+                hook = getattr(module, "scheduled_fast_jobs", None)
+                if not callable(hook):
+                    continue
+                items = hook()
+                if not isinstance(items, tuple):
+                    raise ValueError
+                # Bind per module through the factory, never through the loop variables.
+                guard = self._fast_job_guard(name, module, generation)
+                for item in items:
+                    try:
+                        if not isinstance(item, FastWorkerJob):
+                            raise ValueError
+                        # Revalidate even a forged or subsequently mutated frozen instance.
+                        # The host gate is authoritative: a mod cannot weaken its own snapshot.
+                        jobs.append(FastWorkerJob(item.interval, item.callback, item.priority,
+                                                  item.timeout, guard))
+                    except (Exception, SystemExit):
+                        logger.warning("mod_host: invalid scheduled fast job rejected")
+            except (Exception, SystemExit):
+                logger.warning("mod_host: scheduled_fast_jobs failed")
+        with self._state_cache.lock:
+            if generation is not self._fast_generation or not self._fast_enabled():
+                return ()
+        return tuple(jobs)
+
     def scheduled_jobs(self) -> tuple[tuple[float, Callable[[], None]], ...]:
         if not self._config.mod_host.enabled:
             return ()
@@ -850,6 +962,7 @@ class ModHost:
                 self._capabilities = caps
             if not self._config.mod_host.enabled:
                 return
+            self._fast_generation = None
             building = self._command_state.begin_locked()
             # Invalidate in-flight samples even if this load is later cancelled.
             # Keep the previous complete snapshot visible until the new one commits.
@@ -866,6 +979,11 @@ class ModHost:
                 if self._command_state.finish_locked(building, publish=declarations is not None):
                     self._modules = modules
                     self._mods = declarations
+                    self._fast_generation = building
+
+        if modules and self._fast_enabled():
+            for name, module in tuple(modules.items()):
+                self._bind_fast_worker(name, module, building)
 
     def capabilities(self) -> frozenset[str]:
         return self._capabilities
