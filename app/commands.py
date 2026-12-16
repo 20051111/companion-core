@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from app.command_names import RESERVED_COMMAND_NAMES
+from app.media_service import MediaCapabilityError
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +112,9 @@ class ModCommandRegistry:
             return None
         try:
             result = spec.handler(argument)
+        except MediaCapabilityError:
+            # MediaService already logged the missing capability.
+            return _MOD_COMMAND_FAILED
         except (Exception, SystemExit) as exc:
             # The exception text never leaves the process: only the command and the type name.
             logger.error("mod command %s failed: %s", _safe(name), _safe(type(exc).__name__))

@@ -21,7 +21,7 @@ import traceback
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 from importlib.machinery import ModuleSpec
 from pathlib import Path, PureWindowsPath
@@ -30,9 +30,12 @@ from typing import Protocol, TypeVar
 
 import yaml
 
+from app.capabilities import MEDIA_DESCRIBE, MEDIA_OUT_IMAGE, MEDIA_OUT_TTS
 from app.commands import ModCommandRegistry
 from app.config import Config, ConfigError
 from app.llm import AgyCliClient, ChatClient
+from app.media import MediaLibrary
+from app.media_service import MediaCapabilityError, MediaService
 from app.mod_command_state import ModCommandState
 from app.mod_fast_tasks import FastWorkerJob, validate_fast_task
 from app.mod_rule_state import ModRuleState, RuleView, _Generation as _RuleGeneration
@@ -41,6 +44,8 @@ from app.rule_matcher import RuleHit
 
 logger = logging.getLogger(__name__)
 
+_MEDIA_PORTS = frozenset({MEDIA_DESCRIBE, MEDIA_OUT_IMAGE, MEDIA_OUT_TTS})
+_Factories = dict[str, Callable[..., object]]
 _last_bg_warning: dict[str, float] = {}
 _MISSING_VALIDATOR = object()
 _schema_validator: object = _MISSING_VALIDATOR
@@ -160,6 +165,9 @@ def _publisher_label(value: object) -> str:
 def call(name: str, fn: Callable[..., T], *args: object, default: T | None = None) -> T | None:
     try:
         return fn(*args)
+    except MediaCapabilityError:
+        # MediaService already logged the missing capability at the call site.
+        return default
     except Exception as exc:
         try:
             message = str(exc)
@@ -250,24 +258,73 @@ def _identifier_path(value: object) -> bool:
 
 
 class BackendRegistry:
-    def __init__(self) -> None:
-        self._factories: dict[str, Callable[..., object]] = {}
+    def __init__(self, *, on_register: Callable[[str], None] | None = None) -> None:
+        self._factories: _Factories = {}
+        self._provided: _Factories = {}  # replaced together with the active mod generation
+        self._on_register = on_register
 
     def register(self, name: str, factory: Callable[..., object]) -> bool:
         if not _identifier_path(name) or not callable(factory):
             logger.warning("mod_host: invalid backend name or factory")
             return False
-        if name in self._factories:
+        if self.get(name) is not None:
             logger.warning("mod_host: backend %s already registered", _label(name))
             return False
         self._factories[name] = factory
+        if self._on_register is not None:
+            self._on_register(name)
         return True
 
     def get(self, name: str) -> Callable[..., object] | None:
-        return self._factories.get(name)
+        return self._factories.get(name, self._provided.get(name))
 
     def names(self) -> tuple[str, ...]:
-        return tuple(self._factories)
+        return tuple(self._factories | self._provided)
+
+
+class _MediaRegistration:
+    """A bind-scoped register callback, also usable as a register-only handle."""
+
+    def __init__(self, taken: set[str]) -> None:
+        self._taken = taken
+        self._occupancy: dict[str, bool] = {}
+        self._pending: _Factories = {}
+        self._open = True
+
+    def register(self, name: str, factory: Callable[..., object]) -> bool:
+        if not self._open or type(name) is not str or name not in _MEDIA_PORTS or not callable(factory):
+            return False
+        # Even a rejected attempt can determine which fallback the hook registers.
+        self._occupancy[name] = name in self._taken
+        if self._occupancy[name] or name in self._pending:
+            logger.warning("mod_host: backend %s already registered", name)
+            return False
+        self._pending[name] = factory
+        return True
+
+    __call__ = register
+
+
+@dataclass
+class _MediaProvider:
+    module: ModuleType
+    factories: _Factories
+    occupancy: dict[str, bool]
+
+    def reusable(self, module: ModuleType, taken: set[str]) -> bool:
+        return self.module is module and all(
+            (key in taken) == occupied for key, occupied in self.occupancy.items()
+        )
+
+
+@dataclass
+class _MediaBuild:
+    providers: dict[str, _MediaProvider]
+    factories: _Factories
+    missing: set[str]
+    pending: dict[str, ModDeclaration] = field(default_factory=dict)
+    blocked: dict[str, list[str]] = field(default_factory=dict)
+    binding: dict[str, ModuleType] = field(default_factory=dict)
 
 
 def _declaration(name: str, path: Path) -> tuple[bool, ModDeclaration]:
@@ -351,11 +408,19 @@ def _import_mod(root: Path, declaration: ModDeclaration) -> ModuleType:
 
 
 class ModHost:
-    def __init__(self, repo_root: str | Path, config: Config, *, view: ReadOnlyView | None = None) -> None:
+    def __init__(self, repo_root: str | Path, config: Config, *, view: ReadOnlyView | None = None,
+                 media_library: MediaLibrary | None = None, clock: Callable[[], int] | None = None) -> None:
         self._root = Path(repo_root).resolve()
         self._config = config
         self._view = view
-        self._backends = BackendRegistry()
+        self._backends = BackendRegistry(on_register=self._backend_registered)
+        self._media_library = media_library
+        self._clock = clock
+        self._media_service = MediaService(config=config, registry=self._backends,
+                                           library_factory=self._get_media_library)
+        self._media_build = _MediaBuild({}, {}, set())
+        self._media_bound: dict[str, ModuleType] = {}
+        self._media_loading: ModCommandRegistry | None = None
         self._modules: dict[str, ModuleType] = {}
         self._capabilities: frozenset[str] = frozenset()
         self._state_cache = ModStateCache()  # bind_peer may read during initial loading
@@ -378,6 +443,33 @@ class ModHost:
     @property
     def backend_registry(self) -> BackendRegistry:
         return self._backends
+
+    @property
+    def media_service(self) -> MediaService:
+        return self._media_service
+
+    def _media_enabled(self) -> bool:
+        return self._config.mod_host.enabled and getattr(getattr(self._config, 'media', None), 'enabled', False)
+
+    def _get_media_library(self) -> MediaLibrary:
+        if self._media_library is not None:
+            return self._media_library
+        # The CLI binds its core view only after constructing the host.
+        core = getattr(self._view, '_core', None)
+        existing = getattr(core, 'media_library', None)
+        if isinstance(existing, MediaLibrary):
+            return existing
+        media = self._config.media
+        return MediaLibrary(self._root / self._config.paths.memory_dir, clock=self._clock,
+                            max_image_bytes=media.max_image_bytes, max_audio_bytes=media.max_audio_bytes,
+                            max_image_pixels=media.max_image_pixels, max_audio_seconds=media.max_audio_seconds)
+
+    def _backend_registered(self, name: str) -> None:
+        # Mod registrations are staged separately; only a late external registration
+        # can require another declaration pass. Never reload just to update has().
+        if name not in _MEDIA_PORTS or not self._media_enabled():
+            return
+        self._reload_if_loaded(registered=name)
 
     def active_window(self) -> tuple:
         if self._view is None or not self._config.mod_host.enabled:
@@ -479,8 +571,55 @@ class ModHost:
         self._warn_background(name, reason)
         return None
 
-    def _load_declarations(self, modules: dict[str, ModuleType],
-                           building: ModCommandRegistry, rules: _RuleGeneration) -> dict[str, ModDeclaration]:
+    def _stage_provider(self, name: str, module: ModuleType, media: _MediaBuild) -> None:
+        hooks = vars(module)
+        bind = next((hooks[key] for key in ('bind_backends', 'bind_backend_registry', 'register_backends',
+                                            'bind_media_backends') if callable(hooks.get(key))), None)
+        if not callable(bind):
+            return
+        provider = self._media_build.providers.get(name)
+        taken = set(self._backends._factories) | media.factories.keys()
+        if provider is None or not provider.reusable(module, taken):
+            register = _MediaRegistration(taken)
+            try:
+                bind(register)
+            except MediaCapabilityError:
+                return
+            except (Exception, SystemExit):
+                logger.error('mod_host: mods.%s backend registration failed', _label(name))
+                return
+            finally:
+                register._open = False
+            provider = _MediaProvider(module, register._pending.copy(), register._occupancy.copy())
+        media.providers[name] = provider
+        media.factories.update((key, factory) for key, factory in provider.factories.items() if key not in taken)
+
+    def _bind_media(self, name: str, module: ModuleType, generation: _MediaBuild) -> None:
+        bind = vars(module).get('bind_media_service')
+        if not callable(bind):
+            return
+        with self._state_cache.lock:
+            if (generation is not self._media_build or self._modules.get(name) is not module
+                    or self._media_bound.get(name) is module or name in generation.binding):
+                return
+            generation.binding[name] = module
+        bound = False
+        try:
+            bind(self.media_service)
+            bound = True
+        except MediaCapabilityError:
+            return
+        except (Exception, SystemExit):
+            logger.error('mod_host: mods.%s.bind_media_service failed', _label(name))
+        finally:
+            with self._state_cache.lock:
+                if generation.binding.get(name) is module:
+                    del generation.binding[name]
+                    if bound and generation is self._media_build and self._modules.get(name) is module:
+                        self._media_bound[name] = module
+
+    def _load_declarations(self, modules: dict[str, ModuleType], building: ModCommandRegistry,
+                           rules: _RuleGeneration, media: _MediaBuild) -> dict[str, ModDeclaration]:
         if not self._config.mod_host.enabled:
             return {}
         directory = self._root / self._config.mod_host.config_dir
@@ -491,12 +630,10 @@ class ModHost:
         except OSError:
             logger.warning("mod_host: cannot inspect declaration directory")
             return {}
-        result = {}
         for path in paths:
             if path.suffix.lower() != ".yaml" or path.name.lower().endswith(".example.yaml"):
                 continue
             name = path.stem
-            missing = []
             try:
                 if _linked(path):
                     raise ValueError("linked declaration")
@@ -504,18 +641,44 @@ class ModHost:
                     continue
                 enabled, declaration = _declaration(name, path)
                 if enabled:
-                    missing = [c for c in declaration.requires if c not in self._capabilities]
-                    if missing:
-                        raise ValueError(f"missing capabilities: {', '.join(missing)}")
-                    modules[name] = _import_mod(self._root, declaration)
-                    self._bind_module(name, modules[name], building, rules)
-                    result[name] = declaration
+                    media.pending[name] = declaration
             except Exception as exc:
-                modules.pop(name, None)
-                reason = type(exc).__name__
-                if missing:
-                    reason += f": missing capabilities: {', '.join(map(_label, missing))}"
-                logger.warning("mod_host: declaration for %s rejected (%s)", _label(name), reason)
+                logger.warning('mod_host: declaration for %s rejected (%s)', _label(name), type(exc).__name__)
+
+        return self._resolve_declarations(modules, building, rules, media)
+
+    def _resolve_declarations(self, modules: dict[str, ModuleType], building: ModCommandRegistry,
+                              rules: _RuleGeneration, media: _MediaBuild) -> dict[str, ModDeclaration]:
+        result = {}
+        pending = media.pending
+        media.missing.clear()
+        media.blocked.clear()
+        media_enabled = self._media_enabled()
+        # Resolve dependencies to a fixed point without importing blocked consumers.
+        # Only THIS generation's providers count, never a removed mod's old factory.
+        while pending:
+            available = self._capabilities
+            if media_enabled:
+                available = available.union(_MEDIA_PORTS.intersection(self._backends._factories), media.factories)
+            ready = [name for name, decl in pending.items() if available.issuperset(decl.requires)]
+            if not ready:
+                for name, decl in pending.items():
+                    missing = [key for key in decl.requires if key not in available]
+                    media.missing.update(_MEDIA_PORTS.intersection(missing))
+                    # A registration before publication can still unblock this declaration.
+                    media.blocked[name] = missing
+                break
+            for name in ready:
+                declaration = pending.pop(name)
+                try:
+                    module = _import_mod(self._root, declaration)
+                    self._bind_module(name, module, building, rules)
+                    if media_enabled:
+                        self._stage_provider(name, module, media)
+                    modules[name] = module
+                    result[name] = declaration
+                except Exception as exc:
+                    logger.warning('mod_host: declaration for %s rejected (%s)', _label(name), type(exc).__name__)
         return result
 
     def _bind_module(self, name: str, module: ModuleType, building: ModCommandRegistry,
@@ -562,6 +725,9 @@ class ModHost:
             bind = vars(module).get("bind_rules")
             if callable(bind):
                 self._rule_state.bind(rules, name, bind)
+        except MediaCapabilityError:
+            # ModRuleState rolled back the registration; MediaService logged the failure.
+            return
         except (Exception, SystemExit) as exc:
             # ModRuleState has already revoked the failed owner's staged handle.
             logger.error("mod_host: mods.%s.bind_rules failed: %s", _label(name), type(exc).__name__)
@@ -570,6 +736,8 @@ class ModHost:
         call(f"mods.{name}.bind_background_client", self._bind_static_client, name, module)
         try:
             self._bind_factory(name, module)
+        except MediaCapabilityError:
+            return  # Already logged by MediaService; continue with the other hooks.
         except Exception:
             logger.error("mod_host: mods.%s.bind_background_client_factory failed", _label(name))
 
@@ -700,6 +868,9 @@ class ModHost:
                 if self._current_rules() is not view:
                     return
                 callback(turn, tuple(hits))
+            except MediaCapabilityError:
+                # MediaService already logged the failure; keep dispatching other owners.
+                continue
             except (Exception, SystemExit) as exc:
                 logger.error("mod_host: mods.%s.on_rule_hits failed: %s", _label(owner), type(exc).__name__)
 
@@ -786,6 +957,10 @@ class ModHost:
             self._fast_generation = None
             self._command_state.close()
             self._rule_state.close()
+            self._media_build = _MediaBuild({}, {}, set())
+            self._backends._provided = {}
+            self._media_bound.clear()
+            self._media_loading = None
 
     def peer_state(self, name: str) -> dict:
         """Deep copy of a loaded mod's latest exposed_state() snapshot; {} when there is none."""
@@ -1027,10 +1202,16 @@ class ModHost:
         return tuple(jobs)
 
     def set_capabilities(self, caps: frozenset[str]) -> None:
-        self._reload_if_loaded(frozenset(caps))
+        self._reload_if_loaded(frozenset(caps) - _MEDIA_PORTS)
 
-    def _reload_if_loaded(self, caps: frozenset[str] | None = None) -> None:
+    def _reload_if_loaded(self, caps: frozenset[str] | None = None, *, registered: str | None = None) -> None:
         with self._state_cache.lock:
+            # Check and start atomically: close() or a newer load may have won the race.
+            # An in-flight build rechecks the live registry before publication.
+            if registered is not None and (self._media_loading is not None
+                                           or registered not in self._media_build.missing
+                                           or not self._media_enabled()):
+                return
             if not self._config.mod_host.enabled:
                 self._rule_state.close()
                 if caps is not None:
@@ -1042,6 +1223,7 @@ class ModHost:
                 self._capabilities = caps
             self._fast_generation = None
             building = self._command_state.begin_locked()
+            self._media_loading = building
             rules = self._rule_state.begin_locked()
             # Invalidate in-flight samples even if this load is later cancelled.
             # Keep the previous complete snapshot visible until the new one commits.
@@ -1049,30 +1231,61 @@ class ModHost:
             self._state_cache.clear()
 
         modules: dict[str, ModuleType] = {}
-        declarations = None
+        media = _MediaBuild({}, {}, set())
         try:
             # Imports and binding hooks can re-enter the host; never hold the lock here.
-            declarations = self._load_declarations(modules, building, rules)
+            declarations = self._load_declarations(modules, building, rules, media)
+            while True:
+                with self._state_cache.lock:
+                    if self._media_loading is not building or not self._config.mod_host.enabled:
+                        return
+                    # A late external registration can unblock a consumer after the last
+                    # dependency scan. Each retry consumes at least one new external port.
+                    retry = (media.missing and self._media_enabled()
+                             and not media.missing.isdisjoint(self._backends._factories))
+                    if not retry:
+                        self._media_loading = None
+                        committed = self._command_state.finish_locked(building, publish=True)
+                        self._rule_state.finish_locked(rules, publish=committed)
+                        if not committed:
+                            return
+                        blocked, media.blocked = media.blocked, {}
+                        media.pending.clear()
+                        self._modules = modules
+                        self._mods = declarations
+                        self._fast_generation = building
+                        self._media_build = media
+                        self._backends._provided = media.factories
+                        self._media_bound = {key: mod for key, mod in self._media_bound.items()
+                                             if modules.get(key) is mod}
+                        break
+                # Resume only blocked declarations; never rebind already staged modules.
+                declarations.update(self._resolve_declarations(modules, building, rules, media))
         finally:
             with self._state_cache.lock:
-                # A superseded or interrupted build must not replace any published snapshot.
-                publish = declarations is not None and self._config.mod_host.enabled
-                committed = self._command_state.finish_locked(building, publish=publish)
-                self._rule_state.finish_locked(rules, publish=committed)
-                if committed:
-                    self._modules = modules
-                    self._mods = declarations
-                    self._fast_generation = building
+                if self._media_loading is building:
+                    self._media_loading = None
+                    self._command_state.finish_locked(building, publish=False)
+                    self._rule_state.finish_locked(rules, publish=False)
 
+        for name, missing in blocked.items():
+            logger.warning('mod_host: declaration for %s rejected (ValueError: missing capabilities: %s)',
+                           _label(name), ', '.join(map(_label, missing)))
+
+        if modules and self._media_enabled():
+            for name, module in modules.items():
+                self._bind_media(name, module, media)
         if modules and self._fast_enabled():
             for name, module in tuple(modules.items()):
                 self._bind_fast_worker(name, module, building)
 
     def capabilities(self) -> frozenset[str]:
-        return self._capabilities
+        if not self._media_enabled():
+            return self._capabilities
+        return self._capabilities | self.media_service.capabilities()
 
     def has(self, name: str) -> bool:
-        return name in self._capabilities
+        return name in self.capabilities()
 
     def read_mod_file(self, name: str, relative: str) -> bytes | None:
         try:
