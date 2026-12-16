@@ -1284,14 +1284,91 @@ def test_build_core_c0_capability_wiring_structure():
 
 
 @pytest.mark.parametrize(("name", "baseline_sha256"), [
-    ("run_repl", "1713a551e09fcd5fddeaa3a43244fd57a55c3dd3b69b34d0f723104f287cb082"),
+    # C4' (Stage 4) deliberately re-baselines run_repl: the outbound-media dispatch wiring
+    # (optional on_outbound_media keyword, forwarded only in the enabled state) is an intended
+    # contract change, not a deleted assertion. main is still the 7324135 baseline.
+    ("run_repl", "81d62a5f427fde38a4631ba90d8e19ec613f6922a74d4fa86fa12c1471d50fc7"),
     ("main", "86853dc0aa1d8f06fc77e43964d89ed771f832ac9a12c48b9208a452ec5b4e4f"),
 ])
 def test_cli_c0_repl_and_main_source_matches_baseline(name, baseline_sha256):
     import ast
     import hashlib
 
-    # SHA-256 of the AST-extracted function source from 7324135:app/cli_chat.py.
+    # SHA-256 of the AST-extracted function source; run_repl was re-baselined by C4' Stage 4
+    # (outbound media dispatch wiring) while main remains the 7324135 baseline.
     source = inspect.getsource(cli_chat)
     node, = (node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef) and node.name == name)
     assert hashlib.sha256(ast.get_source_segment(source, node).encode("utf-8")).hexdigest() == baseline_sha256
+
+
+def test_cli_c4_run_repl_forwards_outbound_media_only_when_enabled():
+    import ast
+
+    # Structural companion to the hash baseline above, so the contract change cannot degrade
+    # into a self-referential hash: the pre-existing TurnCoordinator keywords must survive and
+    # on_outbound_media may only be forwarded through a gate that is off in the closed state.
+    source = inspect.getsource(cli_chat)
+    node, = (n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "run_repl")
+    calls = [
+        call for call in ast.walk(node)
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "TurnCoordinator"
+    ]
+    (call,) = calls
+    assert len(call.args) == 1  # core stays the only positional argument.
+    keywords = {kw.arg for kw in call.keywords}
+    assert {
+        "base_window", "on_user_message", "on_reply", "on_error", "gate", "inject", "host", "lifecycle",
+    } <= keywords
+    assert None in keywords  # exactly one **outbound_kwargs expansion.
+
+    (forwarded,) = (kw.value for kw in call.keywords if kw.arg is None)
+    assert isinstance(forwarded, ast.Name) and forwarded.id == "outbound_kwargs"
+
+    (kwargs_assign,) = [
+        stmt for stmt in ast.walk(node)
+        if isinstance(stmt, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "outbound_kwargs" for target in stmt.targets)
+    ]
+    mapping = kwargs_assign.value
+    # The gate is the outer expression: `outbound_kwargs = {"on_outbound_media": outbound_media}
+    # if outbound_media is not None else {}`. The keyword exists only when a callback was resolved;
+    # in the closed state the empty dict forwards nothing extra.
+    assert isinstance(mapping, ast.IfExp)
+    assert isinstance(mapping.test, ast.Compare)
+    assert isinstance(mapping.test.left, ast.Name) and mapping.test.left.id == "outbound_media"
+    assert len(mapping.test.ops) == 1 and isinstance(mapping.test.ops[0], ast.IsNot)
+    (comparator,) = mapping.test.comparators
+    assert isinstance(comparator, ast.Constant) and comparator.value is None
+    body = mapping.body
+    assert isinstance(body, ast.Dict) and len(body.keys) == 1
+    (key,) = body.keys
+    assert isinstance(key, ast.Constant) and key.value == "on_outbound_media"
+    assert isinstance(body.values[0], ast.Name) and body.values[0].id == "outbound_media"
+    orelse = mapping.orelse
+    # Closed state: an empty dict, so no additional keyword is ever forwarded.
+    assert isinstance(orelse, ast.Dict) and len(orelse.keys) == 0
+
+    (guard,) = [
+        branch for branch in ast.walk(node)
+        if isinstance(branch, ast.If)
+        and any(
+            isinstance(stmt, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "outbound_media" for target in stmt.targets)
+            for stmt in branch.body
+        )
+    ]
+    assert isinstance(guard.test, ast.BoolOp) and isinstance(guard.test.op, ast.And)
+    referenced = {
+        sub.attr for sub in ast.walk(guard.test) if isinstance(sub, ast.Attribute)
+    } | {
+        sub.value for sub in ast.walk(guard.test)
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+    }
+    assert {"config", "media", "enabled", "media_library"} <= referenced
+
+    defaults = [
+        stmt for stmt in node.body
+        if isinstance(stmt, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "outbound_media" for target in stmt.targets)
+    ]
+    assert defaults and isinstance(defaults[0].value, ast.Constant) and defaults[0].value.value is None
