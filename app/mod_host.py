@@ -35,6 +35,7 @@ from app.config import Config, ConfigError
 from app.llm import AgyCliClient, ChatClient
 from app.mod_command_state import ModCommandState
 from app.mod_fast_tasks import FastWorkerJob, validate_fast_task
+from app.mod_rule_state import ModRuleState, RuleView, _Generation as _RuleGeneration
 from app.mod_state import ModStateCache
 
 logger = logging.getLogger(__name__)
@@ -360,6 +361,7 @@ class ModHost:
         self._delivering: set[str] = set()
         self._depth = 0
         self._command_state = ModCommandState(self._state_cache.lock)
+        self._rule_state = ModRuleState(self._state_cache.lock)
         self._mods: dict[str, ModDeclaration] = {}
         self._fast_generation: object | None = None
         self._reload_if_loaded()
@@ -477,7 +479,7 @@ class ModHost:
         return None
 
     def _load_declarations(self, modules: dict[str, ModuleType],
-                           building: ModCommandRegistry) -> dict[str, ModDeclaration]:
+                           building: ModCommandRegistry, rules: _RuleGeneration) -> dict[str, ModDeclaration]:
         if not self._config.mod_host.enabled:
             return {}
         directory = self._root / self._config.mod_host.config_dir
@@ -505,7 +507,7 @@ class ModHost:
                     if missing:
                         raise ValueError(f"missing capabilities: {', '.join(missing)}")
                     modules[name] = _import_mod(self._root, declaration)
-                    self._bind_module(name, modules[name], building)
+                    self._bind_module(name, modules[name], building, rules)
                     result[name] = declaration
             except Exception as exc:
                 modules.pop(name, None)
@@ -515,11 +517,12 @@ class ModHost:
                 logger.warning("mod_host: declaration for %s rejected (%s)", _label(name), reason)
         return result
 
-    def _bind_module(self, name: str, module: ModuleType, building: ModCommandRegistry) -> None:
+    def _bind_module(self, name: str, module: ModuleType, building: ModCommandRegistry,
+                     rules: _RuleGeneration) -> None:
         """Inject the host handles a loaded mod declares; one failing bind never stops the next one.
 
         Isolate attribute lookup along with each hook: module-level __getattr__ may raise.
-        Order is fixed: static client, dynamic factory, view, peer, commands.
+        Order is fixed: static client, dynamic factory, view, peer, commands, rules.
         """
         def bind_view() -> None:
             bind = getattr(module, "bind_view", None)
@@ -554,6 +557,13 @@ class ModHost:
         call(f"mods.{name}.bind_view", bind_view)
         call(f"mods.{name}.bind_peer", bind_peer)
         call(f"mods.{name}.bind_commands", bind_commands)
+        try:
+            bind = vars(module).get("bind_rules")
+            if callable(bind):
+                self._rule_state.bind(rules, name, bind)
+        except (Exception, SystemExit) as exc:
+            # ModRuleState has already revoked the failed owner's staged handle.
+            logger.error("mod_host: mods.%s.bind_rules failed: %s", _label(name), type(exc).__name__)
 
     def _bind_module_models(self, name: str, module: ModuleType) -> None:
         call(f"mods.{name}.bind_background_client", self._bind_static_client, name, module)
@@ -703,14 +713,21 @@ class ModHost:
             return ()
         return self._command_state.names()
 
+    def _current_rules(self) -> RuleView | None:
+        """Read-only scan surface for the published generation, absent on the idle path."""
+        if not self._config.mod_host.enabled:
+            return None
+        return self._rule_state.current()
+
     def close(self) -> None:
-        """Drop every command registration; a stale register() from an old generation is refused.
+        """Revoke command and rule registrations, including any in-flight build.
 
         No log line and no IO: closing simply starts a fresh empty generation.
         """
         with self._state_cache.lock:
             self._fast_generation = None
             self._command_state.close()
+            self._rule_state.close()
 
     def peer_state(self, name: str) -> dict:
         """Deep copy of a loaded mod's latest exposed_state() snapshot; {} when there is none."""
@@ -956,14 +973,18 @@ class ModHost:
 
     def _reload_if_loaded(self, caps: frozenset[str] | None = None) -> None:
         with self._state_cache.lock:
+            if not self._config.mod_host.enabled:
+                self._rule_state.close()
+                if caps is not None:
+                    self._capabilities = caps
+                return
             if caps is not None:
                 if caps == self._capabilities:
                     return
                 self._capabilities = caps
-            if not self._config.mod_host.enabled:
-                return
             self._fast_generation = None
             building = self._command_state.begin_locked()
+            rules = self._rule_state.begin_locked()
             # Invalidate in-flight samples even if this load is later cancelled.
             # Keep the previous complete snapshot visible until the new one commits.
             self._modules = self._modules.copy()
@@ -973,10 +994,14 @@ class ModHost:
         declarations = None
         try:
             # Imports and binding hooks can re-enter the host; never hold the lock here.
-            declarations = self._load_declarations(modules, building)
+            declarations = self._load_declarations(modules, building, rules)
         finally:
             with self._state_cache.lock:
-                if self._command_state.finish_locked(building, publish=declarations is not None):
+                # A superseded or interrupted build must not replace any published snapshot.
+                publish = declarations is not None and self._config.mod_host.enabled
+                committed = self._command_state.finish_locked(building, publish=publish)
+                self._rule_state.finish_locked(rules, publish=committed)
+                if committed:
                     self._modules = modules
                     self._mods = declarations
                     self._fast_generation = building
