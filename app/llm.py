@@ -4,6 +4,8 @@ import json
 import logging
 import os
 import subprocess
+import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -475,6 +477,51 @@ def _parse_agy_output(stdout: str) -> tuple[dict | None, int]:
     return result, _count_tool_steps(documents)
 
 
+# Direct synchronous callers and queued jobs share agy-settings.json and agy.log.
+# Re-entrant so that a queue worker which already holds this lock as an ``extra_locks`` entry can
+# still run the client on the same thread; every other thread stays strictly excluded.
+_AGY_RUN_LOCK = threading.RLock()
+
+
+class _AgyQueueBudgetExhausted(Exception):
+    """Internal sentinel: the queued task's deadline left no budget (never escapes this module).
+
+    It is deliberately NOT an ``OSError``/``TimeoutError`` subclass, so it cannot be swallowed or
+    re-wrapped by the client's own error mapping; it is converted to ``FastWorkerTimeoutError``
+    outside the mapped ``try`` block.
+    """
+
+
+def _current_queue_deadline() -> float | None:
+    """Monotonic deadline of the running fast-worker task, or ``None`` for direct synchronous calls.
+
+    The import is lazy and defensive: no queue and no worker thread is created here, and an
+    unavailable executor simply means "no deadline" (byte-for-byte legacy behaviour).
+    """
+    try:
+        from app.fast_worker_queue import current_task_deadline
+    except Exception:  # pragma: no cover - defensive: the executor base is optional at runtime
+        return None
+    try:
+        deadline = current_task_deadline()
+    except Exception:  # pragma: no cover - defensive
+        return None
+    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
+        return None
+    return float(deadline)
+
+
+def _queue_timeout_error(message: str) -> BaseException:
+    """Build the queue-level timeout error (``FastWorkerTimeoutError``, a ``TimeoutError``/``OSError``).
+
+    It must be raised outside the client's ``except (OSError, ValueError)`` mapping so a queue budget
+    exhaustion is never re-wrapped into ``LLMError(kind="api_error")``.
+    """
+    from app.fast_worker_queue import FastWorkerTimeoutError
+
+    return FastWorkerTimeoutError(message)
+
+
 class AgyCliClient:
     """Purify backend that drives the Antigravity CLI (``agy``) in headless stream-json mode.
 
@@ -633,18 +680,57 @@ class AgyCliClient:
             payload.encode("utf-8")  # subprocess otherwise encodes stdin after process creation.
         except (TypeError, ValueError):
             raise _agy_error("bad_output", "agy cli input is not valid UTF-8 text") from None
-        try:
-            self._prepare_workdir(workdir, settings_path)
-        except (OSError, TypeError, ValueError, RuntimeError):
-            raise _agy_error("api_error", "agy cli workdir setup failed") from None
 
+        # A queued task (CC-07) carries a monotonic deadline; a direct synchronous call has none and
+        # keeps the legacy behaviour (blocking lock, original subprocess timeout, no queue/thread).
+        deadline = _current_queue_deadline()
+        budget_limited = False
         try:
-            cwd = str(workdir)
-            process = subprocess.run(
-                argv, cwd=cwd, env=self._environment(cwd), input=payload,
-                capture_output=True, text=True, encoding="utf-8", timeout=self._timeout_seconds,
-            )
+            if deadline is None:
+                _AGY_RUN_LOCK.acquire()
+            else:
+                remaining = deadline - time.monotonic()
+                # Never wait behind another agy run once the budget is gone: no workdir setup, no process.
+                if remaining <= 0 or not _AGY_RUN_LOCK.acquire(timeout=remaining):
+                    raise _AgyQueueBudgetExhausted()
+            try:
+                if deadline is not None and time.monotonic() >= deadline:
+                    # The budget may have been consumed while waiting for the lock.
+                    raise _AgyQueueBudgetExhausted()
+                try:
+                    self._prepare_workdir(workdir, settings_path)
+                except (OSError, TypeError, ValueError, RuntimeError):
+                    raise _agy_error("api_error", "agy cli workdir setup failed") from None
+
+                cwd = str(workdir)
+                env = self._environment(cwd)
+                run_timeout: float = self._timeout_seconds
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        # Re-check right before launching: an expired task never starts a process.
+                        raise _AgyQueueBudgetExhausted()
+                    if remaining < run_timeout:
+                        run_timeout = remaining
+                        budget_limited = True
+
+                process = subprocess.run(
+                    argv, cwd=cwd, env=env, input=payload,
+                    capture_output=True, text=True, encoding="utf-8", timeout=run_timeout,
+                )
+            finally:
+                _AGY_RUN_LOCK.release()
+        except _AgyQueueBudgetExhausted:
+            raise _queue_timeout_error(
+                "fast worker task deadline exhausted before the agy run started"
+            ) from None
         except subprocess.TimeoutExpired as exc:
+            if budget_limited:
+                # The subprocess timeout was shortened by the queue budget, not by the client itself:
+                # report it as a task timeout without echoing argv/stderr (dynamic cards stay redacted).
+                raise _queue_timeout_error(
+                    "fast worker task deadline exhausted during the agy run"
+                ) from None
             # The exception can include argv, and stderr can echo a task card.
             raise _agy_error("timeout", "agy cli subprocess timed out", None if dynamic else exc.stderr) from (
                 None if dynamic else exc
