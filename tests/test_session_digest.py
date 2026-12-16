@@ -765,16 +765,35 @@ def test_idle_digest_stops_when_run_returns_disabled(digest_core, summary_path, 
 
 # ---- I5 ----
 def test_idle_digest_stop_event_halts_loop(digest_core):
+    entered = threading.Event()
+    release = threading.Event()
     calls = []
-    stop = start_idle_digest(
-        digest_core, is_busy=lambda: calls.append(1) or True, clock=lambda: START, poll_seconds=0.01,
-    )
-    time.sleep(0.05)
-    polled = len(calls)
-    assert polled > 0
-    stop.set()
-    time.sleep(0.1)
-    assert len(calls) == polled
+    worker = None
+
+    def is_busy():
+        nonlocal worker
+        worker = threading.current_thread()
+        calls.append(1)
+        entered.set()
+        release.wait(5)  # 回调受控暂停：此刻主线程读取计数并置 stop，无轮询竞态
+        return True
+
+    stop = start_idle_digest(digest_core, is_busy=is_busy, clock=lambda: START, poll_seconds=0.01)
+    try:
+        assert entered.wait(5)
+        assert worker is not None
+        polled = len(calls)
+        assert polled > 0
+        stop.set()
+        release.set()
+        worker.join(5)
+        assert not worker.is_alive()
+        assert len(calls) == polled
+    finally:
+        stop.set()
+        release.set()
+        if worker is not None:
+            worker.join(5)
 
 
 # ---- I6（CLI：main() 不传 is_busy，stub 签名不能带 is_busy） ----
