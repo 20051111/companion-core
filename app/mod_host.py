@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import inspect
 import keyword
 import logging
 import math
@@ -27,12 +28,14 @@ from typing import Protocol, TypeVar
 
 import yaml
 
-from app.config import Config
+from app.config import Config, ConfigError
 from app.llm import AgyCliClient, ChatClient
 
 logger = logging.getLogger(__name__)
 
 _last_bg_warning: dict[str, float] = {}
+_MISSING_VALIDATOR = object()
+_schema_validator: object = _MISSING_VALIDATOR
 
 _MAX_BYTES = 20 * 1024 * 1024
 _TEXT_SUFFIXES = {".md", ".txt", ".json", ".jsonl", ".yaml", ".yml"}
@@ -163,6 +166,63 @@ def call(name: str, fn: Callable[..., T], *args: object, default: T | None = Non
             message = "***"
         logger.error("mod_host: %s failed: %s: %s", _label(name), _label(type(exc).__name__), message, exc_info=info)
         return default
+
+
+def _agy_schema_validator() -> Callable[[object], object] | None:
+    """Resolve app.agy_schema.validate_agy_schema lazily; None while that module is absent.
+
+    The host never imports it at module import time and never lets an import failure escape:
+    the internal task-card checks below stay in force either way.
+    """
+    global _schema_validator
+    if _schema_validator is _MISSING_VALIDATOR or _schema_validator is None:
+        try:
+            validator = getattr(importlib.import_module("app.agy_schema"), "validate_agy_schema", None)
+        except Exception:
+            validator = None
+        # Only a resolved validator is cached; a miss is retried so a module that lands later is picked up.
+        _schema_validator = validator if callable(validator) else None
+    return _schema_validator  # type: ignore[return-value]
+
+
+def _require_result_slot(schema: object, result_key: str, origin: str) -> None:
+    """Assert an object root declaring ``result_key`` as a schema-object slot; ConfigError otherwise."""
+    if not isinstance(schema, dict) or schema.get("type") != "object":
+        raise ConfigError(f"{origin}: root must explicitly declare type object")
+    properties = schema.get("properties")
+    if not isinstance(properties, dict) or result_key not in properties:
+        raise ConfigError(f"{origin}: result_key slot is not declared in schema properties")
+    if not isinstance(properties[result_key], dict):
+        raise ConfigError(f"{origin}: declared result slot must be a schema object")
+
+
+def _validate_task_card(json_schema: object, result_key: object) -> dict:
+    """Reject a dynamic task card; ConfigError marks it as the ``schema`` reason.
+
+    A dynamic card is stricter than the static one: the empty schema ``{}`` stays a
+    static-only compatibility special case and can never pass here, the root must declare
+    ``type: object`` explicitly, and the result slot must be declared in ``properties``.
+
+    A dynamic card is never accepted unvalidated: when ``app.agy_schema`` is unavailable or its
+    validator returns anything but a dict, the card is rejected with ConfigError instead of
+    being passed through. The returned value is the validator's stable snapshot (a fresh deep
+    copy of the card) and the result slot is re-checked on that snapshot, so a mutation of the
+    caller's schema object after validation cannot bypass the checks (TOCTOU).
+    """
+    if not isinstance(json_schema, dict) or not json_schema:
+        raise ConfigError("json_schema: expected a non-empty object schema")
+    if not isinstance(result_key, str) or not result_key.strip():
+        raise ConfigError("result_key: expected a non-empty string")
+    # Let the bounded validator walk the card before any full serialization.
+    validator = _agy_schema_validator()
+    if validator is None:
+        raise ConfigError("json_schema: no schema validator available")
+    snapshot = validator(json_schema)
+    if not isinstance(snapshot, dict):
+        raise ConfigError("json_schema: validator returned no usable snapshot")
+    # Authoritative re-check on the snapshot that is actually handed to the client.
+    _require_result_slot(snapshot, result_key, "validated_schema")
+    return snapshot
 
 
 def _linked(path: Path) -> bool:
@@ -327,10 +387,56 @@ class ModHost:
     def mod_data_dir(self, name: str) -> Path:
         return self._root / self._config.mod_host.data_dir / name
 
-    def background_client(self, name: str, *, json_schema: dict, result_key: str, tail: str = "") -> ChatClient | None:
-        """Build a fresh agy client for a mod background task, if configured."""
+    def _warn_background(self, name: str, reason: str) -> None:
+        """One sanitized WARNING per reason per 600 seconds."""
+        now = time.time()
+        if now - _last_bg_warning.get(reason, -math.inf) >= 600:
+            _last_bg_warning[reason] = now
+            logger.warning("mod_host: background client unavailable for %s (%s)", _label(name), reason)
+
+    def background_task_client(self, name: str, *, json_schema: object, result_key: object, tail: object = "") -> ChatClient | None:
+        """Build a fresh agy client for one dynamic task card; never raises.
+
+        Unlike :meth:`background_client`, the card is validated strictly (explicit object root,
+        declared result slot, mandatory ``app.agy_schema`` validation with the slot re-checked on
+        the returned snapshot). An unusable backend, a missing validator or an invalid card yields
+        ``None`` plus the rate-limited warning; nothing is constructed and no work directory is
+        created for a rejected card.
+        """
+        if not self._config.mod_host.enabled or not self._config.async_worker.enabled:
+            return None
+        try:
+            validated = _validate_task_card(json_schema, result_key)
+        except Exception:
+            self._warn_background(name, "schema")
+            return None
+        return self.background_client(
+            name, json_schema=json_schema, result_key=result_key,
+            tail=tail if isinstance(tail, str) else "", validated_schema=validated,
+        )
+
+    def _task_client_factory(self, name: str) -> Callable[..., ChatClient | None]:
+        """A per-task factory bound to one mod identity; mods need not import any model code."""
+
+        def factory(*, json_schema: object = None, result_key: object = None, tail: object = "") -> ChatClient | None:
+            return self.background_task_client(name, json_schema=json_schema, result_key=result_key, tail=tail)
+
+        return factory
+
+    def background_client(
+        self, name: str, *, json_schema: dict, result_key: str, tail: str = "",
+        validated_schema: dict | None = None,
+    ) -> ChatClient | None:
+        """Build a fresh agy client for a mod background task, if configured.
+
+        ``validated_schema`` is the optional host-validated snapshot of ``json_schema`` (see
+        :meth:`background_task_client`); it is re-validated by the client on every call and is the
+        only thing that may unlock an object-typed result slot. ``None`` keeps the legacy behaviour.
+        """
         try:
             if not self._config.mod_host.enabled:
+                return None
+            if validated_schema is not None and not self._config.async_worker.enabled:
                 return None
             backend, models = self._config.purify_backend, self._config.models
             command, workdir, model, effort = backend.command, backend.workdir, models.fast_worker_a, models.fast_worker_a_effort
@@ -341,15 +447,23 @@ class ModHost:
             elif not isinstance(json_schema, dict) or not isinstance(result_key, str) or not result_key.strip():
                 reason = "schema"
             else:
+                options = {}
+                if validated_schema is not None:
+                    # Probe before construction: an internal TypeError must never trigger a retry.
+                    signature = inspect.signature(AgyCliClient)
+                    try:
+                        signature.bind_partial(validated_schema=validated_schema)
+                    except TypeError:
+                        # Legacy clients have only one schema input; give them the bounded snapshot.
+                        json_schema = validated_schema
+                    else:
+                        options["validated_schema"] = validated_schema
                 return AgyCliClient(command=command, workdir=workdir, model=model, effort=effort,
                                     timeout_seconds=backend.timeout_seconds, print_timeout=backend.print_timeout,
-                                    json_schema=json_schema, tail=tail, result_key=result_key)
+                                    json_schema=json_schema, tail=tail, result_key=result_key, **options)
         except Exception:
             reason = "construct"
-        now = time.time()
-        if now - _last_bg_warning.get(reason, -math.inf) >= 600:
-            _last_bg_warning[reason] = now
-            logger.warning("mod_host: background client unavailable for %s (%s)", _label(name), reason)
+        self._warn_background(name, reason)
         return None
 
     def _load(self) -> dict[str, ModDeclaration]:
@@ -380,26 +494,7 @@ class ModHost:
                     if missing:
                         raise ValueError(f"missing capabilities: {', '.join(missing)}")
                     self._modules[name] = _import_mod(self._root, declaration)
-                    module = self._modules[name]
-                    bind = getattr(module, "bind_background_client", None)
-                    if callable(bind) and isinstance(schema := getattr(module, "BACKGROUND_JSON_SCHEMA", None), dict):
-                        result_key = getattr(module, "BACKGROUND_RESULT_KEY", "ideas")
-                        if not isinstance(result_key, str) or not result_key.strip():
-                            result_key = "ideas"
-                        tail = getattr(module, "BACKGROUND_TAIL", "")
-                        if not isinstance(tail, str):
-                            tail = ""
-                        client = self.background_client(
-                            name, json_schema=schema, result_key=result_key, tail=tail,
-                        )
-                        call(f"mods.{name}.bind_background_client", bind, client)
-                    bind_view = getattr(module, "bind_view", None)
-                    if callable(bind_view):
-                        handle = None if self._view is None else ReadOnlyViewHandle(self)
-                        call(f"mods.{name}.bind_view", bind_view, handle)
-                    bind_peer = getattr(module, "bind_peer", None)
-                    if callable(bind_peer):
-                        call(f"mods.{name}.bind_peer", bind_peer, Peer(self, name))
+                    self._bind_module(name, self._modules[name])
                     result[name] = declaration
             except Exception as exc:
                 reason = type(exc).__name__
@@ -407,6 +502,76 @@ class ModHost:
                     reason += f": missing capabilities: {', '.join(map(_label, missing))}"
                 logger.warning("mod_host: declaration for %s rejected (%s)", _label(name), reason)
         return result
+
+    def _bind_module(self, name: str, module: ModuleType) -> None:
+        """Inject the host handles a loaded mod declares; one failing bind never stops the next one.
+
+        Isolate attribute lookup along with each hook: module-level __getattr__ may raise.
+        Order is fixed: static client, dynamic factory, view, peer.
+        """
+        def bind_view() -> None:
+            bind = getattr(module, "bind_view", None)
+            if callable(bind):
+                bind(None if self._view is None else ReadOnlyViewHandle(self))
+
+        def bind_peer() -> None:
+            bind = getattr(module, "bind_peer", None)
+            if callable(bind):
+                bind(Peer(self, name))
+
+        self._bind_module_models(name, module)
+        call(f"mods.{name}.bind_view", bind_view)
+        call(f"mods.{name}.bind_peer", bind_peer)
+
+    def _bind_module_models(self, name: str, module: ModuleType) -> None:
+        call(f"mods.{name}.bind_background_client", self._bind_static_client, name, module)
+        try:
+            self._bind_factory(name, module)
+        except Exception:
+            logger.error("mod_host: mods.%s.bind_background_client_factory failed", _label(name))
+
+    def _bind_background_models(self) -> None:
+        """Rebind every loaded mod's background model hooks; a no-op while mod_host is disabled.
+
+        Disabled: no config probe, no client construction, no hook call and no log line. Enabled:
+        mods are visited in load order and each hook is isolated. Factory failures are logged
+        without exception details. View and peer handles are not rebound.
+        """
+        if not self._config.mod_host.enabled:
+            return
+        for name, module in list(self._modules.items()):
+            self._bind_module_models(name, module)
+
+    def _bind_factory(self, name: str, module: ModuleType) -> None:
+        """Hand the mod its per-task client factory; nothing is built and no backend config is read."""
+        if not self._config.mod_host.enabled or not self._config.async_worker.enabled:
+            return
+        bind_factory = getattr(module, "bind_background_client_factory", None)
+        if callable(bind_factory):
+            # Injection only: no client is built and no backend config is read at bind time.
+            bind_factory(self._task_client_factory(name))
+
+    def _bind_static_client(self, name: str, module: ModuleType) -> None:
+        """Build the mod's static background client from its module metadata and hand it over.
+
+        Missing or invalid metadata falls back to the historical defaults; the static client stays
+        lenient (``{}`` and other legacy schemas still construct)."""
+        bind = getattr(module, "bind_background_client", None)
+        if not callable(bind):
+            return
+        schema = getattr(module, "BACKGROUND_JSON_SCHEMA", None)
+        if not isinstance(schema, dict):
+            return
+        result_key = getattr(module, "BACKGROUND_RESULT_KEY", "ideas")
+        if not isinstance(result_key, str) or not result_key.strip():
+            result_key = "ideas"
+        tail = getattr(module, "BACKGROUND_TAIL", "")
+        if not isinstance(tail, str):
+            tail = ""
+        client = self.background_client(
+            name, json_schema=schema, result_key=result_key, tail=tail,
+        )
+        bind(client)
 
     def _storage_path(self, name: str, relative: str) -> Path:
         if not _identifier_path(name) or name not in self._mods:
