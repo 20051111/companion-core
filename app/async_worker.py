@@ -199,6 +199,8 @@ class AsyncWorker:
         git_ns = self._cfg.git_commit_interval_seconds * _NS_PER_SECOND
         next_drain, next_digest, next_git = now, now + digest_ns, now + git_ns
         host = getattr(self._core, "mod_host", None)
+        # Track registrations, not callbacks: the same callable may also be registered directly.
+        host_job_indices: set[int] = set()
         if host is not None:
             try:
                 jobs = host.scheduled_jobs()
@@ -206,7 +208,8 @@ class AsyncWorker:
                 logger.warning("mod scheduled jobs unavailable")
             else:
                 for interval, callback in jobs:
-                    self.register_mod_job(interval, callback)
+                    if self.register_mod_job(interval, callback):
+                        host_job_indices.add(len(self._mod_jobs) - 1)
         schedule = [(now + interval, interval, callback) for interval, callback in self._mod_jobs]
         while not self._stop_event.is_set():
             if time.monotonic_ns() >= next_drain:
@@ -240,6 +243,14 @@ class AsyncWorker:
                         callback()
                     except Exception:
                         logger.warning("mod scheduled job failed")
+                    finally:
+                        if index in host_job_indices:
+                            try:
+                                refresh = getattr(host, "_refresh_after_job", None)
+                                if callable(refresh):
+                                    refresh()
+                            except Exception:
+                                logger.warning("mod state refresh after scheduled job failed")
                     next_job += interval
                     schedule[index] = (next_job, interval, callback)
                 deadline = min(deadline, next_job)

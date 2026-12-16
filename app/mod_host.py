@@ -30,6 +30,7 @@ import yaml
 
 from app.config import Config, ConfigError
 from app.llm import AgyCliClient, ChatClient
+from app.mod_state import ModStateCache
 
 logger = logging.getLogger(__name__)
 
@@ -350,10 +351,10 @@ class ModHost:
         self._backends = BackendRegistry()
         self._modules: dict[str, ModuleType] = {}
         self._capabilities: frozenset[str] = frozenset()
-        self._states: dict[str, dict] = {}   # peer_state 缓存：须在 _load() 之前就绪（bind_peer 可能立即读取）
+        self._state_cache = ModStateCache()  # bind_peer may read during _load()
         self._delivering: set[str] = set()
         self._depth = 0
-        self._mods = self._load()
+        self._mods = self._load(self._modules)
 
     def mods(self) -> Mapping[str, ModDeclaration]:
         return MappingProxyType(self._mods)
@@ -466,7 +467,7 @@ class ModHost:
         self._warn_background(name, reason)
         return None
 
-    def _load(self) -> dict[str, ModDeclaration]:
+    def _load(self, modules: dict[str, ModuleType]) -> dict[str, ModDeclaration]:
         if not self._config.mod_host.enabled:
             return {}
         directory = self._root / self._config.mod_host.config_dir
@@ -493,8 +494,8 @@ class ModHost:
                     missing = [c for c in declaration.requires if c not in self._capabilities]
                     if missing:
                         raise ValueError(f"missing capabilities: {', '.join(missing)}")
-                    self._modules[name] = _import_mod(self._root, declaration)
-                    self._bind_module(name, self._modules[name])
+                    modules[name] = _import_mod(self._root, declaration)
+                    self._bind_module(name, modules[name])
                     result[name] = declaration
             except Exception as exc:
                 reason = type(exc).__name__
@@ -649,8 +650,7 @@ class ModHost:
         """Deep copy of a loaded mod's latest exposed_state() snapshot; {} when there is none."""
         if not self._config.mod_host.enabled or not isinstance(name, str):
             return {}
-        state = self._states.get(name)
-        return {} if state is None else deepcopy(state)
+        return self._state_cache.read(name)
 
     def publish(self, publisher: str, name: str, payload: dict) -> None:
         """Deliver an event, in declaration order, to every other loaded mod defining on_event.
@@ -687,27 +687,34 @@ class ModHost:
             self._depth -= 1
             self._delivering.discard(name)
 
+    def _refresh_after_job(self) -> None:
+        """Worker completion hook; scheduled callbacks retain their original identity."""
+        if not self._config.mod_host.enabled or not self._modules:
+            return
+        self._refresh_states()
+
     def _refresh_states(self) -> None:
-        """Re-read exposed_state() of every loaded mod; a failing mod keeps its previous snapshot."""
-        for stale in self._states.keys() - self._modules.keys():
-            del self._states[stale]
-        for name, module in list(self._modules.items()):
-            expose = getattr(module, "exposed_state", None)
-            if not callable(expose):
-                continue
-            state = call(f"mods.{name}.exposed_state", expose, default=_STATE_FAILED)
-            if state is _STATE_FAILED:
-                continue
-            snapshot = None
-            if isinstance(state, dict):
-                try:
-                    snapshot = deepcopy(state)
-                except Exception:
-                    snapshot = None
-            if snapshot is None:
-                logger.warning("mod_host: exposed_state of %s must return a dict of plain values", _label(name))
-                snapshot = {}
-            self._states[name] = snapshot
+        self._state_cache.refresh(lambda: self._modules, self._sample_state)
+
+    @staticmethod
+    def _sample_state(name: str, module: ModuleType) -> dict | None:
+        label = f"mods.{name}.exposed_state"
+        expose = call(label, getattr, module, "exposed_state", None)
+        if not callable(expose):
+            return None
+        state = call(label, expose, default=_STATE_FAILED)
+        if state is _STATE_FAILED:
+            return None
+        snapshot = None
+        if isinstance(state, dict):
+            try:
+                snapshot = deepcopy(state)
+            except Exception:
+                snapshot = None
+        if snapshot is None:
+            logger.warning("mod_host: exposed_state of %s must return a dict of plain values", _label(name))
+            return {}
+        return snapshot
 
     def collect_dynamic_blocks(self, turn: TurnInfo) -> tuple[str, ...]:
         if not self._config.mod_host.enabled or not self._config.mod_host.inject_enabled:
@@ -779,9 +786,18 @@ class ModHost:
 
     def _reload_if_loaded(self) -> None:
         if self._config.mod_host.enabled:
-            self._modules.clear()
-            self._states.clear()
-            self._mods = self._load()
+            # A fresh registry invalidates in-flight samples even when importlib
+            # reuses the same module objects. Never lock across imports or binds.
+            with self._state_cache.lock:
+                loading: dict[str, ModuleType] = {}
+                self._modules = loading
+                self._state_cache.clear()
+            modules: dict[str, ModuleType] = {}
+            declarations = self._load(modules)
+            with self._state_cache.lock:
+                if self._modules is loading:
+                    self._modules = modules
+                    self._mods = declarations
 
     def capabilities(self) -> frozenset[str]:
         return self._capabilities
