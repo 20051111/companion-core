@@ -17,6 +17,8 @@ try:
 except ImportError:  # pragma: no cover - exercised on non-Windows hosts.
     msvcrt = None
 from collections.abc import Callable
+from contextvars import ContextVar
+from functools import wraps
 from pathlib import Path
 
 # Allow both `python app/cli_chat.py` and `python -m app.cli_chat`.
@@ -38,7 +40,8 @@ from app.retrieval import Hit, Retriever
 from app.session import TurnCoordinator
 from app.session_digest import SUMMARIES_FILENAME, format_digest, load_summaries, run_session_digest, start_idle_digest
 from app.store import Store, StoreError
-from app.commands import build_default_registry
+from app.command_names import RESERVED_COMMAND_NAMES
+from app.commands import CommandRegistry, build_default_registry as _build_default_registry
 from app.snapshot import SnapshotError, SnapshotMetadata, SnapshotService, load_snapshot_config
 from app.prompts import PURIFY_AGY_TAIL, PURIFY_INSTRUCTION
 
@@ -403,6 +406,8 @@ _console = _WinConsoleInput()
 def _should_take_over(input_fn: Callable[[str], str]) -> bool:
     if os.environ.get("COMPANION_RAW_INPUT") != "1":
         return False
+    if isinstance(input_fn, _ReplCommandInput):
+        input_fn = input_fn.read
     if not _interactive or msvcrt is None or input_fn is not input or sys.stdin is None:
         return False
     try:
@@ -522,7 +527,9 @@ class _RawLineEditor:
                 with self._lock:
                     # Leave the displayed line intact until the submit callback
                     # (or the command/empty-line handler) replaces it atomically.
-                    return "".join(self._buffer)
+                    text = "".join(self._buffer)
+                adapter = _repl_input.get()
+                return adapter.route(text, self) if adapter is not None else text
             elif key in ("\x03", "\x1a", "\x04"):
                 self.finish_input("\n")
                 if key == "\x03":
@@ -581,6 +588,74 @@ def set_interactive(flag: bool) -> None:
     _interactive = bool(flag)
 
 
+class _ReplCommandInput:
+    """Route host commands through the REPL's existing post-barrier registry call.
+
+    /snapshot is the only registry slot in the legacy loop. Keep the actual
+    request out of band so typed snapshot arguments can never invoke a mod.
+    """
+
+    def __init__(self, read: Callable[[str], str], dispatch: Callable[..., str | None]) -> None:
+        self.read = read
+        self.dispatch = dispatch
+        self.pending: tuple[str, str, _RawLineEditor | None] | None = None
+
+    def __call__(self, prompt: str) -> str:
+        return self.route(self.read(prompt))
+
+    def route(self, text: str, editor: _RawLineEditor | None = None) -> str:
+        self.pending = None
+        line = text.strip()
+        if not line.startswith("/"):
+            return text
+        name, *args = line.split(maxsplit=1)
+        if name in RESERVED_COMMAND_NAMES and name != "/match":
+            return text
+        self.pending = (name, args[0] if args else "", editor)
+        return "/snapshot"
+
+    def bind(self, snapshot: Callable[[str], str]) -> Callable[[str], str]:
+        def handle(argument: str) -> str:
+            if self.pending is None:
+                return snapshot(argument)
+            name, args, editor = self.pending
+            self.pending = None
+            response = self.dispatch(name, args, is_admin=True)
+            if response is None:
+                return f"未知命令：{name}"
+            if not response and editor is not None:
+                # No emit() will consume the submitted line for a silent command.
+                editor.show_output("", consume_input=True)
+            return response
+
+        return handle
+
+
+_repl_input: ContextVar[_ReplCommandInput | None] = ContextVar("repl_input", default=None)
+
+
+def build_default_registry(snapshot_service: Callable[[str], str]) -> CommandRegistry:
+    adapter = _repl_input.get()
+    return _build_default_registry(adapter.bind(snapshot_service) if adapter is not None else snapshot_service)
+
+
+def _with_mod_commands(repl):
+    @wraps(repl)
+    def run(core, input_fn=input, *args, **kwargs):
+        dispatch = getattr(getattr(core, "mod_host", None), "dispatch_mod_command", None)
+        adapter = _ReplCommandInput(input_fn, dispatch) if callable(dispatch) else None
+        if adapter is None and _repl_input.get() is None:
+            return repl(core, input_fn, *args, **kwargs)
+        token = _repl_input.set(adapter)
+        try:
+            return repl(core, adapter or input_fn, *args, **kwargs)
+        finally:
+            _repl_input.reset(token)
+
+    return run
+
+
+@_with_mod_commands
 def run_repl(
     core: CompanionCore,
     input_fn: Callable[[str], str] = input,

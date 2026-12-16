@@ -28,8 +28,10 @@ from typing import Protocol, TypeVar
 
 import yaml
 
+from app.commands import ModCommandRegistry
 from app.config import Config, ConfigError
 from app.llm import AgyCliClient, ChatClient
+from app.mod_command_state import ModCommandState
 from app.mod_state import ModStateCache
 
 logger = logging.getLogger(__name__)
@@ -351,13 +353,16 @@ class ModHost:
         self._backends = BackendRegistry()
         self._modules: dict[str, ModuleType] = {}
         self._capabilities: frozenset[str] = frozenset()
-        self._state_cache = ModStateCache()  # bind_peer may read during _load()
+        self._state_cache = ModStateCache()  # bind_peer may read during initial loading
         self._delivering: set[str] = set()
         self._depth = 0
-        self._mods = self._load(self._modules)
+        self._command_state = ModCommandState(self._state_cache.lock)
+        self._mods: dict[str, ModDeclaration] = {}
+        self._reload_if_loaded()
 
     def mods(self) -> Mapping[str, ModDeclaration]:
-        return MappingProxyType(self._mods)
+        with self._state_cache.lock:
+            return MappingProxyType(self._mods)
 
     @property
     def view(self) -> ReadOnlyView | None:
@@ -467,7 +472,8 @@ class ModHost:
         self._warn_background(name, reason)
         return None
 
-    def _load(self, modules: dict[str, ModuleType]) -> dict[str, ModDeclaration]:
+    def _load_declarations(self, modules: dict[str, ModuleType],
+                           building: ModCommandRegistry) -> dict[str, ModDeclaration]:
         if not self._config.mod_host.enabled:
             return {}
         directory = self._root / self._config.mod_host.config_dir
@@ -495,7 +501,7 @@ class ModHost:
                     if missing:
                         raise ValueError(f"missing capabilities: {', '.join(missing)}")
                     modules[name] = _import_mod(self._root, declaration)
-                    self._bind_module(name, modules[name])
+                    self._bind_module(name, modules[name], building)
                     result[name] = declaration
             except Exception as exc:
                 reason = type(exc).__name__
@@ -504,11 +510,11 @@ class ModHost:
                 logger.warning("mod_host: declaration for %s rejected (%s)", _label(name), reason)
         return result
 
-    def _bind_module(self, name: str, module: ModuleType) -> None:
+    def _bind_module(self, name: str, module: ModuleType, building: ModCommandRegistry) -> None:
         """Inject the host handles a loaded mod declares; one failing bind never stops the next one.
 
         Isolate attribute lookup along with each hook: module-level __getattr__ may raise.
-        Order is fixed: static client, dynamic factory, view, peer.
+        Order is fixed: static client, dynamic factory, view, peer, commands.
         """
         def bind_view() -> None:
             bind = getattr(module, "bind_view", None)
@@ -520,9 +526,29 @@ class ModHost:
             if callable(bind):
                 bind(Peer(self, name))
 
+        def bind_commands() -> None:
+            """CC-03: offer the optional bind_commands(register) hook to a loaded, enabled mod.
+
+            The register callback carries the real owner and the admin requirement; the mod cannot
+            declare either. Registrations land in a per-mod staging table first, so a hook that
+            raises or collides leaves nothing behind, and a register() from a superseded
+            generation is refused instead of polluting the current table.
+            """
+            try:
+                bind = getattr(module, "bind_commands", None)
+                if not callable(bind):
+                    return
+                accepted = self._command_state.bind(building, name, bind)
+            except SystemExit:
+                logger.error("mod_host: mods.%s.bind_commands failed: SystemExit", _label(name))
+                return
+            if not accepted:
+                logger.warning("mod_host: command registration for %s rejected (conflict)", _label(name))
+
         self._bind_module_models(name, module)
         call(f"mods.{name}.bind_view", bind_view)
         call(f"mods.{name}.bind_peer", bind_peer)
+        call(f"mods.{name}.bind_commands", bind_commands)
 
     def _bind_module_models(self, name: str, module: ModuleType) -> None:
         call(f"mods.{name}.bind_background_client", self._bind_static_client, name, module)
@@ -646,6 +672,39 @@ class ModHost:
             self._refresh_states()
         return tuple(results)
 
+    def dispatch_mod_command(self, name: str, argument: str, *, is_admin: bool) -> str | None:
+        """CC-03: run one host-managed mod command for an adapter; None means not hit / denied.
+
+        Callbacks run outside the command state lock. Host-owned commands (the
+        reserved ``/match`` extension point) are consulted first. Disabled host, no hook and no
+        registration all return None without touching config, files or the log.
+        """
+        if not self._config.mod_host.enabled:
+            return None
+        return self._command_state.dispatch(name, argument, is_admin=is_admin)
+
+    def register_host_command(self, name: str, handler: Callable[[str], str], *, usage: str = "") -> bool:
+        """Register an explicitly authorized host extension (currently only ``/match``).
+
+        The table is replaced rather than mutated, so a concurrent dispatch keeps its snapshot.
+        """
+        if not self._config.mod_host.enabled:
+            return False
+        return self._command_state.register_host(name, handler, usage=usage)
+
+    def mod_command_names(self) -> tuple[str, ...]:
+        """Names of the current generation's mod commands; empty while the host is disabled."""
+        if not self._config.mod_host.enabled:
+            return ()
+        return self._command_state.names()
+
+    def close(self) -> None:
+        """Drop every command registration; a stale register() from an old generation is refused.
+
+        No log line and no IO: closing simply starts a fresh empty generation.
+        """
+        self._command_state.close()
+
     def peer_state(self, name: str) -> dict:
         """Deep copy of a loaded mod's latest exposed_state() snapshot; {} when there is none."""
         if not self._config.mod_host.enabled or not isinstance(name, str):
@@ -694,7 +753,12 @@ class ModHost:
         self._refresh_states()
 
     def _refresh_states(self) -> None:
-        self._state_cache.refresh(lambda: self._modules, self._sample_state)
+        # ModStateCache calls the registry accessor under the shared lock. During a
+        # reload the last committed handlers remain usable, but cannot refill the cache.
+        self._state_cache.refresh(
+            lambda: {} if self._command_state.loading_locked() else self._modules,
+            self._sample_state,
+        )
 
     @staticmethod
     def _sample_state(name: str, module: ModuleType) -> dict | None:
@@ -776,26 +840,30 @@ class ModHost:
         return tuple(jobs)
 
     def set_capabilities(self, caps: frozenset[str]) -> None:
-        normalized = frozenset(caps)
-        if normalized == self._capabilities:
-            # Nothing the mods can observe changed: skip the reload so an unchanged
-            # capability set never re-runs _load() (and never re-emits its warnings).
-            return
-        self._capabilities = normalized
-        self._reload_if_loaded()
+        self._reload_if_loaded(frozenset(caps))
 
-    def _reload_if_loaded(self) -> None:
-        if self._config.mod_host.enabled:
-            # A fresh registry invalidates in-flight samples even when importlib
-            # reuses the same module objects. Never lock across imports or binds.
+    def _reload_if_loaded(self, caps: frozenset[str] | None = None) -> None:
+        with self._state_cache.lock:
+            if caps is not None:
+                if caps == self._capabilities:
+                    return
+                self._capabilities = caps
+            if not self._config.mod_host.enabled:
+                return
+            building = self._command_state.begin_locked()
+            # Invalidate in-flight samples even if this load is later cancelled.
+            # Keep the previous complete snapshot visible until the new one commits.
+            self._modules = self._modules.copy()
+            self._state_cache.clear()
+
+        modules: dict[str, ModuleType] = {}
+        declarations = None
+        try:
+            # Imports and binding hooks can re-enter the host; never hold the lock here.
+            declarations = self._load_declarations(modules, building)
+        finally:
             with self._state_cache.lock:
-                loading: dict[str, ModuleType] = {}
-                self._modules = loading
-                self._state_cache.clear()
-            modules: dict[str, ModuleType] = {}
-            declarations = self._load(modules)
-            with self._state_cache.lock:
-                if self._modules is loading:
+                if self._command_state.finish_locked(building, publish=declarations is not None):
                     self._modules = modules
                     self._mods = declarations
 

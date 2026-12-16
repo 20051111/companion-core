@@ -371,11 +371,11 @@ class QQGateway:
             return
 
         target = (message_type, target_id)
-        if text.startswith("/") and user_id in qq.admin_user_ids:
+        if text.startswith("/") and (is_admin := user_id in qq.admin_user_ids):
             self._coordinator.barrier()
             with self._pending_lock:
                 self._pending_target = self._routing_target = None
-            self._send(target, self._handle_command(target, text))
+            self._send(target, self._handle_command(target, text, is_admin=is_admin))
             return
 
         # One coordinator can batch messages, but must not mix destinations.
@@ -392,7 +392,7 @@ class QQGateway:
             media_note=AUDIO_UNAVAILABLE_PLACEHOLDER if record_degraded else "",
         )
 
-    def _handle_command(self, target: tuple[str, int], text: str) -> str:
+    def _handle_command(self, target: tuple[str, int], text: str, *, is_admin: bool = False) -> str:
         command, *arguments = text.split(maxsplit=1)
         argument = arguments[0] if arguments else ""
         try:
@@ -424,6 +424,12 @@ class QQGateway:
             spec = self._commands.get(command)
             if spec is not None:
                 return self._dispatch(spec, target, argument)
+            if is_admin:
+                dispatch = getattr(getattr(self._core, "mod_host", None), "dispatch_mod_command", None)
+                if callable(dispatch):
+                    response = dispatch(command, argument, is_admin=is_admin)
+                    if response is not None:
+                        return response
             return f"未知命令：{command}"
         except (CoreError, LLMError, RawLogError):
             logger.warning("QQ command failed: %s", command, exc_info=True)
