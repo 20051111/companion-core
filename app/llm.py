@@ -361,6 +361,17 @@ _AGY_DEFAULT_SETTINGS = {
     "disableSlashCommands": True,
 }
 
+# Windows CreateProcess allows 32767 UTF-16 code units including the final NUL.
+# Apply the same ceiling after argv escaping on all platforms for consistent preflight.
+MAX_ARGV_CHARS = 32766
+
+
+def validate_agy_schema(schema: Any) -> dict:
+    # Keep optional task-card validation out of the main chat client's import chain.
+    from app.agy_schema import validate_agy_schema as validate
+
+    return validate(schema)
+
 
 def _agy_error(kind: str, message: str, stderr: str | bytes | None = None) -> LLMError:
     if isinstance(stderr, bytes):
@@ -490,6 +501,7 @@ class AgyCliClient:
         tail: str = "",
         settings: dict | None = None,
         result_key: str = "facts",
+        validated_schema: dict | None = None,
     ) -> None:
         fields = {
             "models.fast_worker_a": model,
@@ -514,31 +526,35 @@ class AgyCliClient:
         self._workdir = Path(workdir)
         self._timeout_seconds = timeout_seconds
         self._print_timeout = print_timeout
+        # Keep the caller's object identity for legacy static-schema consumers; validation returns
+        # a separate per-call snapshot.
         self._json_schema = PURIFY_JSON_SCHEMA if json_schema is None else json_schema
         self._tail = tail
         self._settings = _AGY_DEFAULT_SETTINGS if settings is None else settings
         self._result_key = result_key
+        # A supplied host snapshot marks a dynamic card (CC-06); even a malformed snapshot must
+        # reach the strict revalidation path rather than silently reverting to legacy dispatch.
+        self._validated_schema = validated_schema
 
     @property
     def model(self) -> str:
         """Configured model name, mirrored for archive provenance (read-only)."""
         return self._model
 
-    def _prepare_workdir(self) -> tuple[str, Path]:
-        workdir = self._workdir.resolve()
+    def _prepare_workdir(self, workdir: Path, settings_file: Path) -> None:
+        settings = json.dumps(self._settings, ensure_ascii=False)
         workdir.mkdir(parents=True, exist_ok=True)
-        settings_file = workdir / "agy-settings.json"
-        settings_file.write_text(json.dumps(self._settings, ensure_ascii=False), encoding="utf-8")
-        return str(workdir), settings_file
+        settings_file.write_text(settings, encoding="utf-8")
 
-    def _argv(self, settings_file: Path, workdir: Path) -> list[str]:
+    def _argv(self, settings_file: Path, workdir: Path, schema: dict | None = None) -> list[str]:
+        schema = self._json_schema if schema is None else schema
         return [
             *self._command,
             "--model", self._model,
             "--effort", self._effort,
             "--input-format", "stream-json",
             "--output-format", "stream-json",
-            "--json-schema", json.dumps(self._json_schema, ensure_ascii=False, separators=(",", ":")),
+            "--json-schema", json.dumps(schema, ensure_ascii=False, separators=(",", ":")),
             "--settings", str(settings_file),
             "--disable-slash-commands",
             "--print-timeout", self._print_timeout,
@@ -563,51 +579,116 @@ class AgyCliClient:
         if history:
             raise LLMError("agy cli does not accept history", kind="history_unsupported")
 
+        # Revalidate the host snapshot on each call; only legacy static callers may fall back to
+        # an out-of-subset schema (e.g. {}). Object slots always require a validated snapshot.
+        dynamic = self._validated_schema is not None
+        source = self._validated_schema if dynamic else self._json_schema
+        allows_object = False
         try:
-            cwd, settings_file = self._prepare_workdir()
-        except (OSError, ValueError) as exc:
-            raise _agy_error("api_error", f"agy cli workdir setup failed: {exc}") from exc
+            schema = validate_agy_schema(source)
+            if isinstance(schema, dict):
+                from app.agy_schema import schema_allows_object_slot
+
+                allows_object = schema_allows_object_slot(schema, self._result_key)
+        except (ConfigError, ImportError, SyntaxError):
+            schema = None
+        except Exception:
+            raise _agy_error("bad_output", "agy cli json schema validation failed") from None
+        if not isinstance(schema, dict):
+            schema = None
+        if dynamic:
+            properties = schema.get("properties") if schema is not None else None
+            if (
+                schema is None or schema.get("type") != "object"
+                or not isinstance(properties, dict) or not isinstance(properties.get(self._result_key), dict)
+            ):
+                raise _agy_error("bad_output", "agy cli dynamic json schema is invalid")
+        sent_schema = self._json_schema if schema is None else schema
+
+        # Preflight and launch must use the same resolved paths. Do not create the directory or
+        # start the model until the escaped command line and stdin payload have been checked.
+        try:
+            workdir = self._workdir.resolve()
+            settings_path = workdir / "agy-settings.json"
+        except (OSError, ValueError, RuntimeError):
+            raise _agy_error("api_error", "agy cli workdir resolution failed") from None
+        try:
+            argv = self._argv(settings_path, workdir, sent_schema)
+            cmdline = subprocess.list2cmdline(argv)
+            if "\0" in cmdline:
+                raise ValueError("embedded NUL")
+            argv_units = len(cmdline.encode("utf-16-le")) // 2
+        except UnicodeError:
+            raise _agy_error("bad_output", "agy cli command line is not valid UTF-16") from None
+        except (OSError, TypeError, ValueError, RuntimeError, OverflowError):
+            raise _agy_error("api_error", "agy cli command line preparation failed") from None
+        if argv_units > MAX_ARGV_CHARS:
+            raise _agy_error(
+                "api_error",
+                f"agy cli command line exceeds {MAX_ARGV_CHARS} UTF-16 code units",
+            )
 
         try:
+            payload = self._stdin_payload(system_instruction, user_text, self._tail)
+            payload.encode("utf-8")  # subprocess otherwise encodes stdin after process creation.
+        except (TypeError, ValueError):
+            raise _agy_error("bad_output", "agy cli input is not valid UTF-8 text") from None
+        try:
+            self._prepare_workdir(workdir, settings_path)
+        except (OSError, TypeError, ValueError, RuntimeError):
+            raise _agy_error("api_error", "agy cli workdir setup failed") from None
+
+        try:
+            cwd = str(workdir)
             process = subprocess.run(
-                self._argv(settings_file, Path(cwd)), cwd=cwd, env=self._environment(cwd),
-                input=self._stdin_payload(system_instruction, user_text, self._tail),
+                argv, cwd=cwd, env=self._environment(cwd), input=payload,
                 capture_output=True, text=True, encoding="utf-8", timeout=self._timeout_seconds,
             )
         except subprocess.TimeoutExpired as exc:
-            raise _agy_error("timeout", "agy cli subprocess timed out", exc.stderr) from exc
-        except (FileNotFoundError, PermissionError) as exc:
-            raise _agy_error("not_found", f"agy cli could not start: {exc}") from exc
-        except OSError as exc:
-            raise _agy_error("api_error", f"agy cli could not start: {exc}") from exc
-        except UnicodeError as exc:
-            raise _agy_error("bad_output", "agy cli input or output is not valid UTF-8") from exc
+            # The exception can include argv, and stderr can echo a task card.
+            raise _agy_error("timeout", "agy cli subprocess timed out", None if dynamic else exc.stderr) from (
+                None if dynamic else exc
+            )
+        except UnicodeError:
+            raise _agy_error("bad_output", "agy cli input or output is not valid UTF-8") from None
+        except (OSError, ValueError) as exc:
+            kind = "not_found" if isinstance(exc, (FileNotFoundError, PermissionError)) else "api_error"
+            message = "agy cli could not start" if dynamic else f"agy cli could not start: {exc}"
+            raise _agy_error(kind, message) from (None if dynamic else exc)
 
         stderr = process.stderr
+        diagnostic_stderr = None if dynamic else stderr
         if process.returncode != 0:
-            raise _agy_error(_agy_failure_kind(stderr), f"agy cli exited with code {process.returncode}", stderr)
+            raise _agy_error(
+                _agy_failure_kind(stderr), f"agy cli exited with code {process.returncode}", diagnostic_stderr,
+            )
 
         result, tool_steps = _parse_agy_output(process.stdout)
         if result is None:
             if "AGY_ERROR" in stderr:
-                raise _agy_error("api_error", "agy cli reported an API error", stderr)
-            raise _agy_error("bad_output", "agy cli returned no JSON result", stderr)
+                raise _agy_error("api_error", "agy cli reported an API error", diagnostic_stderr)
+            raise _agy_error("bad_output", "agy cli returned no JSON result", diagnostic_stderr)
         if result.get("finished_reason") is not None:
-            raise _agy_error("timeout", "agy cli reported an unfinished result", stderr)
+            raise _agy_error("timeout", "agy cli reported an unfinished result", diagnostic_stderr)
         if "AGY_ERROR" in stderr:
-            raise _agy_error("api_error", "agy cli reported an API error", stderr)
+            raise _agy_error("api_error", "agy cli reported an API error", diagnostic_stderr)
         if result.get("status") != "SUCCESS":
-            raise _agy_error("api_error", "agy cli result status was not SUCCESS", stderr)
+            raise _agy_error("api_error", "agy cli result status was not SUCCESS", diagnostic_stderr)
         if tool_steps:
-            raise _agy_error("tool_attempt", "agy cli attempted to call a tool", stderr)
+            raise _agy_error("tool_attempt", "agy cli attempted to call a tool", diagnostic_stderr)
         structured = result.get("structured_output")
         value = structured.get(self._result_key) if isinstance(structured, dict) else None
-        # "facts" keeps the original list-only contract (purify); other keys accept str or list.
-        expected = (list,) if self._result_key == "facts" else (str, list)
+        # "facts" keeps the original list-only contract (purify); other keys accept str or list, and
+        # additionally a JSON object when the validated schema explicitly declares that slot as object.
+        if self._result_key == "facts":
+            expected: tuple[type, ...] = (list,)
+        elif allows_object:
+            expected = (str, list, dict)
+        else:
+            expected = (str, list)
         if not isinstance(value, expected):
-            raise _agy_error(
-                "bad_output", f"agy cli result did not contain a valid {self._result_key}", stderr,
-            )
+            slot = "result slot" if dynamic else self._result_key
+            raise _agy_error("bad_output", f"agy cli result did not contain a valid {slot}", diagnostic_stderr)
         return json.dumps(value, ensure_ascii=False)
 
 
