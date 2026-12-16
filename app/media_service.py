@@ -91,6 +91,9 @@ class MediaService:
                           max_image_bytes=cfg.max_image_bytes, max_image_pixels=cfg.max_image_pixels,
                           max_audio_bytes=cfg.max_audio_bytes, max_audio_seconds=cfg.max_audio_seconds)
             return self._library.import_bytes(result).path
+        except MediaCapabilityError:
+            # The nested service already logged the missing capability.
+            raise
         except Exception:
             # Raise outside the handler so even __context__ cannot leak backend errors.
             pass
