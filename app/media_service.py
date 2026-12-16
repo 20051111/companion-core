@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Protocol
 
 from app.capabilities import MEDIA_DESCRIBE, MEDIA_OUT_IMAGE, MEDIA_OUT_TTS
-from app.media import MediaLibrary, inspect_media, is_local_media_ref
+from app.media import MediaLibrary, MediaRecord, inspect_media, is_local_media_ref
 
 if TYPE_CHECKING:
     from app.config import Config
@@ -50,6 +51,37 @@ class MediaService:
 
     def capabilities(self) -> frozenset[str]:
         return frozenset(name for name in _SERVICES if self.has(name))
+
+    def validate_outbound(self, refs: tuple[str, ...]) -> tuple[MediaRecord, ...] | None:
+        """Return ordered metadata or reject the whole envelope; the caller logs once."""
+        if type(refs) is not tuple:
+            return None
+        if not refs:
+            return ()
+        try:
+            cfg = self._config.media
+            if len(refs) > cfg.max_items or not (self.has(MEDIA_OUT_IMAGE) or self.has(MEDIA_OUT_TTS)):
+                return None
+            if any(type(ref) is not str or not ref.startswith('media/') or not is_local_media_ref(ref)
+                   for ref in refs):
+                return None
+
+            # Index membership alone neither excludes path aliases nor proves file integrity.
+            indexed = self._library.lookup_many(refs)
+            for ref in dict.fromkeys(refs):
+                record = indexed.get(ref)
+                if record is None or record.path != ref:
+                    return None
+                port = {'image': MEDIA_OUT_IMAGE, 'audio': MEDIA_OUT_TTS}.get(record.kind)
+                if port is None or not self.has(port):
+                    return None
+                # Same bounded safe open, inspect_media and digest check as the C1 gate.
+                actual = self._library._read(ref, gate_cfg=cfg, expected_kind=record.kind)[0]
+                if replace(actual, ts=record.ts, source=record.source) != record:
+                    return None
+            return tuple(indexed[ref] for ref in refs)
+        except Exception:
+            return None
 
     def describe(self, ref: str) -> str:
         return self._invoke(MEDIA_DESCRIBE, ref)

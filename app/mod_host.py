@@ -1060,18 +1060,56 @@ class ModHost:
             for signal in self.call_hook("gate_signal", turn)
         )
 
+    @staticmethod
+    def _snapshot_outbound_group(result: object) -> tuple[list[OutboundMessage], list[tuple[str, ...]]]:
+        """Check the entire envelope before any media IO; never trust a claimed __class__."""
+        if not issubclass(type(result), tuple):
+            raise TypeError
+        items = tuple(tuple.__iter__(result))
+        group = []
+        attachments = []
+        for item in items:
+            cls = type(item)
+            if cls is not OutboundMessage and (
+                not issubclass(cls, OutboundMessage)
+                or inspect.getattr_static(cls, "__getattribute__") is not object.__getattribute__
+                or inspect.getattr_static(cls, "text") is not OutboundMessage.text
+                or inspect.getattr_static(cls, "media") is not OutboundMessage.media
+            ):
+                raise TypeError
+            # Read the inherited slots once, without falling back to a subclass's __getattr__.
+            text = object.__getattribute__(item, "text")
+            media = object.__getattribute__(item, "media")
+            if type(text) is not str or not issubclass(type(media), tuple):
+                raise TypeError
+            if tuple.__len__(media) == 0:
+                # Preserve ordinary text identity, but keep tuple truth hooks out of session.
+                group.append(item if type(media) is tuple else OutboundMessage(text))
+                continue
+            if (type(result) is not tuple or cls is not OutboundMessage or type(media) is not tuple
+                    or not text):
+                raise TypeError
+            attachments.append(media)
+            group.append(OutboundMessage(text, media))
+        return group, attachments
+
     def collect_outbound(self) -> tuple[OutboundMessage, ...]:
         if not self._config.mod_host.enabled:
             return ()
         messages = []
         for result in self.call_hook("poll_outbound"):
-            if not isinstance(result, tuple) or any(not isinstance(item, OutboundMessage) for item in result):
+            try:
+                group, attachments = self._snapshot_outbound_group(result)
+                if any(self._media_service.validate_outbound(refs) is None for refs in attachments):
+                    if self._media_enabled():
+                        logger.warning("mod_host: invalid outbound media rejected")
+                    else:
+                        logger.warning("mod_host: outbound media is reserved")
+                    continue
+            except (Exception, SystemExit):
                 logger.warning("mod_host: poll_outbound must return a tuple of OutboundMessage")
                 continue
-            if any(item.media for item in result):
-                logger.warning("mod_host: outbound media is reserved")
-                continue
-            messages.extend(result)
+            messages.extend(group)
         return tuple(messages)
 
     def _fast_enabled(self) -> bool:
