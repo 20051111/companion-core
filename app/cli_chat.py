@@ -349,6 +349,24 @@ def read_user_name(memory_dir: str | Path) -> str:
     return match.group(1).strip() or "你"
 
 
+def outbound_media_hint(refs: tuple[str, ...]) -> str:
+    """Render committed outbound media refs as one terminal hint line.
+
+    Pure string work: no file is opened, read, stat-ed or decoded, so the terminal adapter
+    adds no IO and can never print media bytes or Base64. Anything that looks like a URL or an
+    inline data payload is dropped, so no credential (rkey etc.) can reach the terminal.
+    """
+    hints: list[str] = []
+    for ref in refs:
+        if not isinstance(ref, str):
+            continue
+        candidate = ref.strip()
+        if not candidate or "://" in candidate or candidate.lower().startswith("data:"):
+            continue
+        hints.append(candidate)
+    return f"媒体已保存：{'；'.join(hints)}" if hints else ""
+
+
 def with_speaker(name: str, text: str) -> list[str]:
     """Prefix every physical line of text with the speaker name; drop blank lines."""
     lines = []
@@ -767,10 +785,37 @@ def run_repl(
         else:
             write_block(f"错误：{message}")
 
+    def on_outbound_media(reply: str, refs: tuple[str, ...]) -> None:
+        """C4': print the committed caption like a normal reply, then one local-path hint.
+
+        The callback never touches the media files and never raises into the main loop: a
+        terminal problem degrades to a single warning without path, text or exception detail.
+        """
+        try:
+            on_reply(reply)
+            hint = outbound_media_hint(refs)
+            if hint:
+                emit(hint, consume_input=False)
+        except Exception:
+            logger.warning("CLI 出站媒体提示输出失败")
+
+    # C4': wired only when media is enabled *and* a library exists. Both are plain attribute
+    # reads, so the closed state keeps its byte-identical output with no dispatch, IO or log.
+    outbound_media = None
+    if (
+        bool(getattr(getattr(getattr(core, "config", None), "media", None), "enabled", False))
+        and getattr(core, "media_library", None) is not None
+    ):
+        outbound_media = on_outbound_media
+
+    # The closed state forwards no extra keyword at all, so the coordinator construction call
+    # stays exactly what it was before C4'.
+    outbound_kwargs = {"on_outbound_media": outbound_media} if outbound_media is not None else {}
     coordinator = TurnCoordinator(
         core, base_window=base_window, on_user_message=on_user_message, on_reply=on_reply, on_error=on_error,
         gate=getattr(core, "gate", None), inject=getattr(core, "inject", None),
         host=getattr(core, "mod_host", None), lifecycle=getattr(core, "lifecycle", None),
+        **outbound_kwargs,
     )
     just_empty = False
     original_mode = None

@@ -1,5 +1,6 @@
 """Offline acceptance tests for the turn coordinator."""
 
+import base64
 import json
 import re
 import threading
@@ -13,7 +14,7 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
-from app.capabilities import MEDIA_IN_IMAGE
+from app.capabilities import MEDIA_IN_IMAGE, MEDIA_OUT_IMAGE
 from app.cli_chat import PURIFY_INSTRUCTION
 from app.config import MediaCfg, load_config
 from app.context_builder import ContextBuilder
@@ -21,6 +22,7 @@ from app.core import CompanionCore
 from app.embedder import FakeEmbedder
 from app.llm import FakeClient, LLMError
 from app.media import HISTORY_MEDIA_PLACEHOLDER, MediaLibrary
+from app.media_service import MediaService
 from app.memory_pager import MemoryPager
 from app.mod_host import OutboundMessage, TurnInfo
 from app.rawlog import RawLog
@@ -827,6 +829,10 @@ def test_outbound_text_is_submitted_on_worker_before_taking_batch(session, monke
 
 
 @pytest.mark.parametrize(("outbound", "error", "level", "notice"), [
+    # C4' contract change: an envelope carrying media is no longer rejected *because* it carries
+    # media. What is still rejected is an envelope whose references are illegal or were never
+    # validated by the host — here the coordinator runs with media disabled and no library, so
+    # nothing can be verified and the whole message must be dropped, exactly as before.
     ((OutboundMessage("unexpected", media=("fixture.png",)),), None, "WARNING", "Outbound message rejected"),
     ((), RuntimeError("test poll error"), "ERROR", "Outbound poll failed"),
 ])
@@ -851,6 +857,8 @@ def test_bad_outbound_does_not_affect_current_or_next_turn(session, caplog, outb
     record, = [record for record in caplog.records if record.name == "app.session"]
     assert record.levelname == level and record.getMessage() == notice
     assert bool(record.exc_info) == (error is not None)
+    if error is not None:
+        assert str(error) not in caplog.text and str(error) not in str(record.exc_info[1])
 
 
 def test_abort_during_outbound_poll_does_not_create_a_turn(session):
@@ -1593,3 +1601,331 @@ def test_direct_read_coexists_with_b6_guard_states(tmp_path, thinking):
             assert _transcript(core)[-1] == ("assistant", "看好了" if thinking != "none" else "<bubble>看好了</bubble>")
         finally:
             _wait_for(coordinator.close)
+
+
+# ---------------------------------------------------------------- C4': outbound media dispatch
+#
+# A host-validated envelope that carries attachments is a *finished* assistant message: it is
+# committed by ``_poll_outbound`` before the optional ``_on_outbound_media`` delivery callback.
+# It never forges a user row or reaches the model. Illegal or unverified references are
+# still rejected as a whole, and the closed state keeps the pre-C4' behaviour byte for byte.
+
+
+class _OutboundHost:
+    def __init__(self):
+        self.polls = 0
+        self.pending = ()
+        self.sent = Mock()
+
+    def queue(self, core, coordinator, text, refs):
+        config = replace(core.config, mod_host=replace(core.config.mod_host, enabled=True))
+        self.media_service = MediaService(
+            config=config, registry={MEDIA_OUT_IMAGE: _forbidden},
+            library_factory=lambda: coordinator._media_library,
+        )
+        self.pending = (OutboundMessage(text, media=refs),)
+        coordinator._on_outbound_media = self.sent
+
+    def collect_outbound(self):
+        self.polls += 1
+        messages, self.pending = self.pending, ()
+        return messages
+
+
+def test_outbound_media_private_exit_commits_a_finished_assistant_row(session, caplog):
+    users = []
+    host = _OutboundHost()
+    core, coordinator = session(("ok",), media=True, host=host, on_user_message=users.append)
+    record = _import_image(core, coordinator)
+    host.queue(core, coordinator, "成品回复", (record.path,))
+
+    coordinator._poll_outbound(threading.Event())
+    _wait_for(coordinator.barrier)
+
+    rows = core.raw_log.read_all()
+    assert host.polls == 1
+    host.sent.assert_called_once_with("成品回复", (record.path,))
+    assert [(message.role, message.text) for message in rows] == [("assistant", "成品回复")]
+    assert rows[0].media_refs == (record.path,)
+    assert [message.msg_id for message in rows] == [1]
+    # No forged user row, no extra model call, no request-only state left behind.
+    assert users == [] and core.client.calls == 0 and not core.client.rich_calls
+    assert core._rich_request == ()
+    assert not _session_warnings(caplog)
+    # raw_logs keep local paths only; the original never becomes Base64.
+    raw = core.raw_log.path.read_bytes()
+    assert json.loads(raw.splitlines()[-1])["media_refs"] == [record.path]
+    assert b"base64" not in raw
+    assert base64.b64encode(_png()) not in raw + caplog.text.encode()
+
+
+def test_outbound_media_poll_dispatches_without_user_row_or_model_call(session, caplog):
+    host = _OutboundHost()
+    core, coordinator = session(("a1", "a2"), media=True, host=host)
+    record = _import_image(core, coordinator)
+    host.queue(core, coordinator, "看这个", (record.path,))
+    for text in ("m1", "m2"):
+        coordinator.submit(text)
+        _wait_for(coordinator.barrier)
+
+    # Both ordinary turns still run exactly once; the attachment costs no extra model call.
+    assert host.polls == core.client.calls == 2 and not core.client.rich_calls
+    host.sent.assert_called_once_with("看这个", (record.path,))
+    rows = core.raw_log.read_all()
+    assert len(rows) == 5
+    assert [message.msg_id for message in rows] == list(range(1, len(rows) + 1))
+    assert [(m.text, m.media_refs) for m in rows if m.role == "assistant" and m.media_refs] == [
+        ("看这个", (record.path,)),
+    ]
+    assert [text for role, text in _transcript(core) if role == "user"] == ["m1", "m2"]
+    assert ("user", "看这个") not in _transcript(core)
+    assert [text for role, text in _transcript(core) if role == "assistant" and text in {"a1", "a2"}] == ["a1", "a2"]
+    # C1 accounting: only user rows are charged, so the assistant attachment is never re-charged.
+    assert all(not m.media_refs for m in rows if m.role == "user")
+    assert not _session_warnings(caplog)
+
+
+@pytest.mark.parametrize("kind", ["rkey", "token", "base64"])
+def test_outbound_media_rejects_sensitive_body_before_commit(session, monkeypatch, caplog, kind):
+    host = _OutboundHost()
+    core, coordinator = session(media=True, host=host)
+    refs = (_import_image(core, coordinator).path,)
+    secret = "private" * 5
+    encoded = base64.b64encode(_png()).decode("ascii")
+    payload = {
+        "rkey": "https://example.invalid/a?rkey=" + secret,
+        "token": "sk-" + secret,
+        "base64": "data:image/png;base64," + encoded,
+    }[kind]
+    host.queue(core, coordinator, "拒绝整包：" + payload, refs)
+    assert host.media_service.validate_outbound(refs) is not None
+    commit = Mock(wraps=core.commit)
+    monkeypatch.setattr(core, "commit", commit)
+    coordinator._poll_outbound(threading.Event())
+    _wait_for(coordinator.barrier)
+    commit.assert_not_called()
+    host.sent.assert_not_called()
+    assert not core.raw_log.read_all() and not core.client.calls and not core.client.rich_calls
+    warning, = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert warning.name == "app.session" and warning.getMessage() == "Outbound message rejected"
+    assert not warning.exc_info and not warning.stack_info
+
+    host.queue(core, coordinator, "安全回复", refs)
+    coordinator.submit("继续")
+    _wait_for(coordinator.barrier)
+    host.sent.assert_called_once_with("安全回复", refs)
+    assert host.polls == commit.call_count == 2
+    assert core.client.calls == 1 and not core.client.rich_calls
+    assert _transcript(core) == [("user", "继续"), ("assistant", "安全回复"), ("assistant", "ok")]
+    assert core.raw_log.read_all()[1].media_refs == refs
+    assert _session_warnings(caplog) == [("WARNING", "Outbound message rejected")]
+    observed = core.raw_log.path.read_text(encoding="utf-8") + caplog.text + repr(core.client.call_log)
+    for marker in ("拒绝整包", payload, secret, "example.invalid", "rkey=", "base64,", encoded):
+        assert marker not in observed
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_pending_restart_skips_trailing_outbound_media(session, monkeypatch, count):
+    host = _OutboundHost()
+    core, before = session(("答复", "下一轮"), media=True, host=host, gate=lambda _: False)
+    incoming = _import_image(core, before, _png(3, 2)).path
+    outgoing = _import_image(core, before, _png(4, 5)).path
+    before.submit("先看图", [incoming])
+    _wait_for(before.barrier)
+    host.queue(core, before, "独立回复1", (outgoing,))
+    if count == 2:
+        host.pending += (OutboundMessage("独立回复2", media=(outgoing,)),)
+    before.submit("再补充")
+    _wait_for(before.barrier)
+    _wait_for(before.close)
+
+    sent = [(f"独立回复{i}", (outgoing,)) for i in range(1, count + 1)]
+    assert [call.args for call in host.sent.call_args_list] == sent
+    assert core.client.calls == 0 and core.store.get_state("pending_inbox") == "1"
+    prefix = [("user", "先看图", (incoming,)), ("user", "再补充", ())]
+    prefix.extend(("assistant", text, refs) for text, refs in sent)
+    assert [(m.role, m.text, m.media_refs) for m in core.raw_log.read_all()] == prefix
+    queries = []
+    monkeypatch.setattr(core.retriever, "search", lambda query, **_: queries.append(query) or [])
+    after = TurnCoordinator(core, gate=lambda _: True, host=host, media_library=before._media_library)
+    after._on_outbound_media = host.sent
+    try:
+        assert after._pending == {1: ("先看图", [incoming]), 2: ("再补充", [])}
+        for text in ("恢复", "继续"):
+            after.submit(text)
+            _wait_for(after.barrier)
+            assert not after._pending and core.store.get_state("pending_inbox") == "0"
+        assert queries == ["先看图\n再补充\n恢复", "继续"]
+        assert core.client.calls == 2 and not core.client.rich_calls
+        assert [call.args for call in host.sent.call_args_list] == sent
+        rows = core.raw_log.read_all()
+        assert [m.msg_id for m in rows] == list(range(1, len(rows) + 1))
+        assert [(m.role, m.text, m.media_refs) for m in rows] == prefix + [
+            ("user", "恢复", ()), ("assistant", "答复", ()),
+            ("user", "继续", ()), ("assistant", "下一轮", ()),
+        ]
+    finally:
+        _wait_for(after.close)
+
+
+def test_trailing_outbound_media_does_not_revive_answered_turn(session, monkeypatch):
+    host = _OutboundHost()
+    core, before = session(("已答复", "新答复"), media=True, host=host, gate=lambda _: True)
+    before.submit("旧问题")
+    _wait_for(before.barrier)
+    refs = (_import_image(core, before).path,)
+    host.queue(core, before, "独立回复", refs)
+    before._poll_outbound(threading.Event())
+    _wait_for(before.close)
+    assert _transcript(core) == [("user", "旧问题"), ("assistant", "已答复"), ("assistant", "独立回复")]
+    core.store.set_state("pending_inbox", "1")
+    queries = []
+    monkeypatch.setattr(core.retriever, "search", lambda query, **_: queries.append(query) or [])
+    after = TurnCoordinator(core, gate=lambda _: True, host=host, media_library=before._media_library)
+    try:
+        assert not after._pending
+        after.submit("新问题")
+        _wait_for(after.barrier)
+        assert queries == ["新问题"] and core.client.calls == 2
+        host.sent.assert_called_once_with("独立回复", refs)
+    finally:
+        _wait_for(after.close)
+
+
+def test_unverified_outbound_media_reference_is_rejected(session, caplog):
+    host = _OutboundHost()
+    core, coordinator = session(("a1", "a2"), media=True, host=host)
+    # Well-shaped but never indexed by the host library.
+    host.queue(core, coordinator, "unexpected", ("media/2020-01-01/" + "0" * 64 + ".png",))
+    for text in ("m1", "m2"):
+        coordinator.submit(text)
+        _wait_for(coordinator.barrier)
+
+    assert host.polls == core.client.calls == 2
+    host.sent.assert_not_called()
+    assert _transcript(core) == [("user", "m1"), ("assistant", "a1"), ("user", "m2"), ("assistant", "a2")]
+    assert all(not message.media_refs for message in core.raw_log.read_all())
+    record, = [r for r in caplog.records if r.name == "app.session"]
+    assert record.levelname == "WARNING" and not record.exc_info
+    assert record.getMessage().startswith("Outbound message rejected")
+
+
+def test_outbound_media_dispatch_failure_is_isolated(session, caplog, monkeypatch):
+    host = _OutboundHost()
+    core, coordinator = session(("a1", "a2"), media=True, host=host)
+    record = _import_image(core, coordinator)
+    host.queue(core, coordinator, "成品", (record.path,))
+    secret = "sk-" + "private" * 5
+    append = Mock(side_effect=RuntimeError("disk on fire: rkey=" + secret))
+    with monkeypatch.context() as patch:
+        patch.setattr(core.raw_log, "append", append)
+        coordinator._poll_outbound(threading.Event())  # Must not propagate.
+        _wait_for(coordinator.barrier)
+    append.assert_called_once_with("assistant", "成品", media_refs=[record.path])
+    assert core.raw_log.read_all() == [] and core.client.calls == 0
+    host.sent.assert_not_called()
+    failure, = [r for r in caplog.records if r.name == "app.session"]
+    assert failure.levelname == "WARNING" and failure.getMessage() == "Outbound media commit failed"
+    assert not failure.exc_info and not failure.stack_info
+    for marker in (secret, "disk on fire", "rkey=", record.path, "成品"):
+        assert marker not in caplog.text
+
+    coordinator.submit("m1")
+    _wait_for(coordinator.barrier)
+    assert core.client.calls == 1 and host.polls == 2
+    assert _transcript(core) == [("user", "m1"), ("assistant", "a1")]
+    assert [row.msg_id for row in core.raw_log.read_all()] == [1, 2]
+    host.sent.assert_not_called()
+
+
+def test_abort_during_outbound_media_poll_does_not_dispatch(session):
+    poll_started, release_poll = threading.Event(), threading.Event()
+    replies = []
+
+    class Host(_OutboundHost):
+        def collect_outbound(self):
+            poll_started.set()
+            assert release_poll.wait(timeout=5), "outbound poll was not released"
+            return super().collect_outbound()
+
+    host = Host()
+    core, coordinator = session(base_window=10.0, media=True, host=host, on_reply=replies.append)
+    record = _import_image(core, coordinator)
+    host.queue(core, coordinator, "must not run after abort", (record.path,))
+    assert host.media_service.validate_outbound((record.path,)) == (record,)
+    coordinator.submit("m1")
+    coordinator.flush()
+    try:
+        assert poll_started.wait(timeout=5)
+        assert coordinator.is_busy()
+        aborted = _background(lambda: coordinator.barrier(abort=True))
+        assert coordinator._cancel.wait(timeout=5)
+        assert not aborted.done()
+    finally:
+        release_poll.set()
+    aborted.result(timeout=5)
+
+    assert not coordinator.is_busy()
+    assert _transcript(core) == [("user", "m1")]
+    assert all(not message.media_refs for message in core.raw_log.read_all())
+    assert core.client.calls == 0 and not replies
+    assert host.polls == 1
+    host.sent.assert_not_called()
+
+
+def test_closed_state_outbound_media_is_rejected_without_any_io(session, monkeypatch, caplog):
+    polls = []
+
+    class Host:
+        def collect_outbound(self):
+            polls.append(None)
+            if len(polls) == 1:
+                return (OutboundMessage("unexpected", media=("media/2020-01-01/local.png",)),)
+            return ()
+
+    with monkeypatch.context() as patch:
+        for method in ("lookup_many", "read", "read_bytes", "_read", "_load", "_reference",
+                       "import_bytes", "import_file"):
+            patch.setattr(MediaLibrary, method, _forbidden)
+        patch.setattr("app.session.gate_media", _forbidden)
+        patch.setattr("app.media._open_at", _forbidden)
+        core, coordinator = session(("a1", "a2"), host=Host())
+        assert coordinator._media_library is None
+        for text in ("m1", "m2"):
+            coordinator.submit(text)
+            _wait_for(coordinator.barrier)
+
+    assert len(polls) == core.client.calls == 2 and not core.client.rich_calls
+    assert _transcript(core) == [("user", "m1"), ("assistant", "a1"), ("user", "m2"), ("assistant", "a2")]
+    assert all(not message.media_refs for message in core.raw_log.read_all())
+    record, = [r for r in caplog.records if r.name == "app.session"]
+    assert record.levelname == "WARNING" and record.getMessage() == "Outbound message rejected"
+    assert not record.exc_info
+
+
+def test_outbound_media_unsafe_refs_never_reach_log_or_warning(session, caplog):
+    secret = "SECRET-" + "private" * 3
+    unsafe = (
+        "https://example.invalid/a.png?rkey=" + secret + "-URL",
+        "data:image/png;base64,c2VjcmV0",
+        "rkey=" + secret + "-KEY",
+        "c2VjcmV0" * 16,
+    )
+    host = _OutboundHost()
+    core, coordinator = session(("a1", "a2"), media=True, host=host)
+    host.queue(core, coordinator, "正文内容", unsafe)
+    for text in ("m1", "m2"):
+        coordinator.submit(text)
+        _wait_for(coordinator.barrier)
+
+    assert host.polls == core.client.calls == 2
+    host.sent.assert_not_called()
+    assert _transcript(core) == [("user", "m1"), ("assistant", "a1"), ("user", "m2"), ("assistant", "a2")]
+    assert all(not message.media_refs for message in core.raw_log.read_all())
+    raw = core.raw_log.path.read_bytes()
+    for forbidden in (*unsafe, "example.invalid", "SECRET-", "rkey=", "base64,", "c2VjcmV0"):
+        assert forbidden.encode("utf-8") not in raw
+        assert forbidden not in caplog.text
+    assert "正文内容" not in caplog.text
+    records = [r for r in caplog.records if r.name == "app.session"]
+    assert len(records) == 1 and records[0].levelname == "WARNING"

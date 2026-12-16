@@ -9,13 +9,13 @@ from collections.abc import Callable
 from typing import Any
 
 from app.capabilities import MEDIA_IN_AUDIO, declared_capabilities
-from app.core import CompanionCore, CoreError
+from app.core import CompanionCore, CoreError, sanitize_reply
 from app.media import (
     AUDIO_UNAVAILABLE_PLACEHOLDER, DIRECT_READ_AUDIO_MIMES, MediaCandidate, MediaError,
     MediaLibrary, MediaRejectionReason, audio_to_wav, gate_media,
 )
 from app.mod_host import PENDING_INBOX_KEY, OutboundMessage, TurnInfo
-from app.rawlog import RawLogError
+from app.outbound_guard import is_sensitive_caption
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,11 @@ ENDING_PUNCTUATION = ("？", "?", "！", "!", "。")
 TRAILING_INCOMPLETE = ("，", ",", "、", "：", ":", "…", "...")
 LONG_TEXT_THRESHOLD = 15
 _MEDIA_ONLY = re.compile(r"^(?:\[[^\]]*\]|【[^】]*】|\s)+$")
+
+
+# The detector now lives in the cycle-free ``app.outbound_guard`` module so the commit path
+# can reuse it. The private alias is kept for callers that still reference the old name.
+_sensitive_caption = is_sensitive_caption
 
 
 def compute_window(text: str, base_window: float) -> float:
@@ -61,6 +66,7 @@ class TurnCoordinator:
         lifecycle: Callable[[str, tuple[object, ...]], None] | None = None,
         now: Callable[[], int] | None = None,
         media_library: MediaLibrary | None = None,
+        on_outbound_media: Callable[[str, tuple[str, ...]], None] | None = None,
     ) -> None:
         self._core = core
         # C2a: the library shared with the pager. Stored by reference only; constructing the
@@ -73,6 +79,10 @@ class TurnCoordinator:
         self._base_window = base_window
         self._on_user_message = on_user_message
         self._on_reply = on_reply
+        # C4': optional wiring entry for adapters. Keyword-only and defaulted to None, so every
+        # existing construction (positional order, defaults, behaviour) is byte-identical; the
+        # closed state still has no callback and therefore no dispatch and no extra IO.
+        self._on_outbound_media: Callable[[str, tuple[str, ...]], None] | None = on_outbound_media
         self._on_error = on_error
         self._gate = gate
         self._inject = inject
@@ -178,13 +188,18 @@ class TurnCoordinator:
             get_state = getattr(getattr(self._core, "store", None), "get_state", None)
             if get_state is None or (level := int(get_state(PENDING_INBOX_KEY) or 0)) <= 0:
                 return
-            messages = self._core.raw_log.read_all()
-            if messages and messages[-1].role == "user":
-                self._pending = {
-                    msg.msg_id: (msg.text, list(msg.media_refs))
-                    for msg in messages if msg.role == "user" and msg.msg_id >= level
-                }
-                self._pending_max = min(self._pending, default=0)
+            pending = {}
+            for msg in reversed(self._core.raw_log.read_all()):
+                if msg.msg_id < level:
+                    break
+                # Independent media sends do not answer the gated user batch.
+                if msg.role == "assistant" and msg.media_refs:
+                    continue
+                if msg.role != "user":
+                    break  # Never replay users across a completed reply.
+                pending[msg.msg_id] = (msg.text, list(msg.media_refs))
+            self._pending = dict(reversed(pending.items()))
+            self._pending_max = min(self._pending, default=0)
         except Exception:
             logger.warning("pending inbox watermark not restored", exc_info=True)
 
@@ -205,22 +220,66 @@ class TurnCoordinator:
         try:
             collect = getattr(self._host, "collect_outbound", None)
             messages = collect() if collect is not None else ()
-        except Exception:
-            logger.exception("Outbound poll failed")
+        except (Exception, SystemExit):
+            # Do not raise the placeholder: that would chain the original exception.
+            logger.error("Outbound poll failed", exc_info=RuntimeError("Poll details redacted"))
             return
         for message in messages:
             if cancel.is_set():
                 return
-            if (
-                not isinstance(message, OutboundMessage)
-                or not isinstance(message.text, str) or not message.text or message.media
-            ):
+            try:
+                if not issubclass(type(message), OutboundMessage):
+                    raise TypeError
+                text, refs = message.text, message.media
+                if type(text) is not str or not text or type(refs) is not tuple:
+                    raise ValueError
+                if not refs:
+                    self.submit(text, None)
+                    continue
+                if (
+                    type(message) is not OutboundMessage
+                    or _sensitive_caption(text)
+                    # The raw body may be clean while the sanitised one is not: ``commit``
+                    # strips lone pipes before appending, which can splice ``r|key=`` back
+                    # into a credential. Check what would actually be persisted, too.
+                    or _sensitive_caption(self._sanitized_preview(text))
+                    or self._host.media_service.validate_outbound(refs) is None
+                ):
+                    raise ValueError
+            except (Exception, SystemExit):
                 logger.warning("Outbound message rejected")
                 continue
+
+            # An attachment envelope is a finished reply, not input for another turn.
             try:
-                self.submit(message.text, None)
-            except RawLogError:
-                logger.warning("Outbound message rejected")
+                with self._log_lock:
+                    if cancel.is_set():
+                        return
+                    reply = self._core.commit(None, text, media_refs=list(refs))
+            except (Exception, SystemExit):
+                logger.warning("Outbound media commit failed")
+                continue
+
+            # Deliver only committed text, outside both locks. Never log transport details.
+            try:
+                if self._on_outbound_media is not None:
+                    self._on_outbound_media(reply, refs)
+                elif self._on_reply is not None:
+                    self._on_reply(reply)
+            except (Exception, SystemExit):
+                logger.warning("Outbound media dispatch failed")
+
+    def _sanitized_preview(self, text: str) -> str:
+        """Return the caption as ``core.commit`` would persist it, without any side effect.
+
+        Pure string work: no IO, no logging, no lock. It only runs for attachment envelopes
+        (a plain-text outbound message never reaches it), and a failure to preview falls back
+        to the raw text, which the caller has already checked.
+        """
+        try:
+            return sanitize_reply(text, self._core.config.output)
+        except Exception:
+            return text
 
     def _take_batch(self) -> list[tuple[str, list[str] | None, int]]:
         # Caller owns _lock. A legacy turn keeps the one-message boundary.

@@ -20,7 +20,13 @@ from app.cli_chat import build_snapshot_service, format_evict, format_history, f
 from app.commands import CommandRegistry, CommandSpec, build_default_registry
 from app.core import CoreError, is_meta_bubble, split_bubbles
 from app.llm import LLMError
-from app.media import AUDIO_UNAVAILABLE_PLACEHOLDER, QQ_FACE_PLACEHOLDER, MediaLibrary, sniff_media
+from app.media import (
+    AUDIO_UNAVAILABLE_PLACEHOLDER,
+    QQ_FACE_PLACEHOLDER,
+    MediaLibrary,
+    is_local_media_ref,
+    sniff_media,
+)
 from app.rawlog import RawLogError
 from app.session import TurnCoordinator
 from app.snapshot import SnapshotService
@@ -30,6 +36,9 @@ logger = logging.getLogger(__name__)
 _TURN_ERROR = "刚才出了点问题，稍后再试"
 _EXIT_DELAY = 0.5
 _EXIT_NOTICE = "QQ 网关已停止"
+# C4': indexed record kind -> OneBot v11 outbound segment type. Any other kind is unsupported
+# and degrades to exactly one desensitized WARNING instead of reaching the protocol side.
+_OUTBOUND_SEGMENT_TYPES = {"image": "image", "audio": "record"}
 
 
 class QQGateway:
@@ -84,6 +93,12 @@ class QQGateway:
         else:
             self._ws_factory = ws_factory
 
+        # C4': the outbound media dispatch is wired only while media is enabled and a library
+        # exists. In the closed state the coordinator is constructed exactly as before: no
+        # callback, no dispatch, no extra IO and no log line.
+        outbound_kwargs = (
+            {"on_outbound_media": self._on_outbound_media} if self._media_library is not None else {}
+        )
         self._coordinator = TurnCoordinator(
             core,
             base_window=cfg.qq.debounce_window,
@@ -94,6 +109,7 @@ class QQGateway:
             host=getattr(core, "mod_host", None),
             lifecycle=getattr(core, "lifecycle", None),
             media_library=self._media_library,
+            **outbound_kwargs,
         )
         # The existing QQ entry point need not know about individual commands.
         if snapshot_service is None:
@@ -470,22 +486,45 @@ class QQGateway:
         finally:
             acknowledged.set()
 
-    def _send_locked(self, target: tuple[str, int], text: str) -> None:
-        """Send one action with _ws_lock held by the caller."""
-        if not text:
+    def _send_locked(
+        self, target: tuple[str, int], text: str, *, segments: list[dict] | None = None,
+    ) -> None:
+        """Send one action with _ws_lock held by the caller.
+
+        ``segments`` (C4') sends a OneBot message-segment array instead of plain text. The
+        plain-text path keeps its pre-C4' payload and log lines byte-identical; the media path
+        never logs a path, a caption, an exception detail or a traceback.
+        """
+        media = segments is not None
+        message = segments if media else text
+        if not message:
             return
         ws = self._ws
         if ws is None:
+            if media:
+                logger.warning("cannot send QQ media: WebSocket is not connected")
+                return
             logger.warning("cannot send QQ reply: WebSocket is not connected")
             return
         message_type, target_id = target
         if message_type == "private":
             action = "send_private_msg"
-            params = {"user_id": target_id, "message": text}
+            params = {"user_id": target_id, "message": message}
         else:
             action = "send_group_msg"
-            params = {"group_id": target_id, "message": text}
+            params = {"group_id": target_id, "message": message}
         self._echo_seq += 1
+        if media:
+            try:
+                payload = json.dumps(
+                    {"action": action, "params": params, "echo": str(self._echo_seq)},
+                    ensure_ascii=False,
+                )
+                ws.send(payload)
+            except Exception:
+                # Exactly one desensitized WARNING: no path, no caption, no exception detail.
+                logger.warning("failed to send QQ media segment")
+            return
         payload = json.dumps(
             {"action": action, "params": params, "echo": str(self._echo_seq)},
             ensure_ascii=False,
@@ -495,9 +534,9 @@ class QQGateway:
         except Exception:
             logger.warning("failed to send QQ reply", exc_info=True)
 
-    def _send(self, target: tuple[str, int], text: str) -> None:
+    def _send(self, target: tuple[str, int], text: str, *, segments: list[dict] | None = None) -> None:
         with self._ws_lock:
-            self._send_locked(target, text)
+            self._send_locked(target, text, segments=segments)
 
     def _schedule_stop(self) -> None:
         with self._stop_schedule_lock:
@@ -540,6 +579,86 @@ class QQGateway:
         finally:
             with self._pending_lock:
                 self._pending_target = None
+
+    def _outbound_segments(self, refs) -> list[dict]:
+        """Resolve an outbound envelope into OneBot media segments from index metadata only.
+
+        No media file is ever opened here: the refs are resolved through the gateway's own
+        ``MediaLibrary.lookup_many`` and mapped by ``record.kind``. Every rejection — a
+        non-tuple envelope, an over-limit envelope, a lookup failure, a missing or aliased
+        record, an unsupported kind or a non-local reference — degrades to exactly one
+        desensitized WARNING that carries no path, no caption and no payload.
+        """
+        library = self._media_library
+        if library is None:
+            return []
+        if type(refs) is not tuple:
+            logger.warning("outbound QQ media envelope rejected")
+            return []
+        limit = getattr(self._cfg.media, "max_items", None)
+        if type(limit) is int and len(refs) > limit:
+            logger.warning("outbound QQ media exceeds the item limit")
+            return []
+        try:
+            indexed = library.lookup_many(refs)
+        except Exception:
+            logger.warning("outbound QQ media lookup failed")
+            return []
+        segments: list[dict] = []
+        for ref in refs:
+            try:
+                if type(ref) is not str or not is_local_media_ref(ref):
+                    raise ValueError
+                record = indexed.get(ref)
+                if record is None or record.path != ref:
+                    raise ValueError
+                segment_type = _OUTBOUND_SEGMENT_TYPES.get(record.kind)
+                if segment_type is None:
+                    raise ValueError
+                # Local absolute path only: never Base64, never a URL, never a credential.
+                file_value = str((library.memory_dir / record.path).absolute())
+                if self._contains_encoded(file_value) or "://" in file_value:
+                    raise ValueError
+            except Exception:
+                logger.warning("outbound QQ media segment dropped")
+                continue
+            segments.append({"type": segment_type, "data": {"file": file_value}})
+        return segments
+
+    def _on_outbound_media(self, text: str, refs, target: tuple[str, int] | None = None) -> None:
+        """C4': deliver one committed attachment envelope — caption bubbles first, then media.
+
+        Wired only while media is enabled, so the closed state never reaches this method and
+        keeps the legacy reply path with no dispatch, no IO and no log line. Each media segment
+        is its own action: a failed send never drops the segments behind it and never breaks
+        the main reply chain.
+        """
+        if self._media_library is None:
+            return
+        if target is None:
+            with self._pending_lock:
+                target = self._pending_target or self._routing_target
+        if target is None:
+            logger.warning("received QQ outbound media without a pending target")
+            return
+        qq = self._cfg.qq
+        segments = self._outbound_segments(refs)
+        bubbles = [bubble for bubble in split_bubbles(text) if not is_meta_bubble(bubble)]
+        with self._ws_lock:
+            for index, bubble in enumerate(bubbles):
+                if index:
+                    delay = min(qq.reply_delay_max, qq.reply_delay_base + qq.reply_delay_per_char * len(bubble))
+                    delay *= 1 + (self._rng.random() - 0.5) * 0.4
+                    self._sleep(delay)
+                self._send_locked(target, bubble)
+            if segments:
+                # One desensitized WARNING for the whole batch while disconnected, never one
+                # per segment; a connected socket sends each segment as its own action.
+                if self._ws is None:
+                    logger.warning("cannot send QQ media: WebSocket is not connected")
+                else:
+                    for segment in segments:
+                        self._send_locked(target, "", segments=[segment])
 
     def _on_error(self, message: str) -> None:
         logger.warning("turn failed: %s", message)
