@@ -324,6 +324,33 @@ class Store:
             conn.rollback()
             raise StoreError(f"cannot set state: {exc}") from exc
 
+    def get_active_cursor_and_pending_floor(self) -> tuple[int, int]:
+        """Return ``(active cursor, earliest unanswered input id)`` in a single query.
+
+        The floor is the durable ``pending_inbox`` watermark written by the turn coordinator:
+        the id of the first user row that has not been answered yet. Reading both keys in one
+        statement keeps the eviction path at exactly one state query, so a build without any
+        pending input pays no extra IO. A missing or unusable watermark means "no floor".
+        """
+        rows = self._require_open().execute(
+            "SELECT key, value FROM system_state WHERE key IN ('active_cursor_id', 'pending_inbox')"
+        ).fetchall()
+        values = {key: value for key, value in rows}
+        cursor = 0
+        if "active_cursor_id" in values:
+            try:
+                cursor = int(values["active_cursor_id"])
+            except (TypeError, ValueError) as exc:
+                raise StoreError("stored active cursor is invalid") from exc
+        floor = 0
+        raw = values.get("pending_inbox")
+        if raw is not None:
+            try:
+                floor = int(raw)
+            except (TypeError, ValueError):
+                floor = 0
+        return cursor, floor if floor > 0 else 0
+
     def set_active_cursor(self, k: int) -> None:
         if isinstance(k, bool) or not isinstance(k, int) or k < 0:
             raise StoreError("active cursor must be a non-negative integer")

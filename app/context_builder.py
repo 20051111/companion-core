@@ -435,12 +435,23 @@ class ContextBuilder:
         self, request: HostTurnRequest, *, last_msg_id: int | None = None, mark_accessed: bool = False,
     ) -> BuiltContext:
         """Build a host-initiated request without promoting a stored row to live input."""
+        return self._build_host_turn(
+            request, mark_accessed=mark_accessed, last_msg_id=last_msg_id, excluded_user_ids=frozenset(),
+        )
+
+    def _build_host_turn(
+        self, request: HostTurnRequest, *, last_msg_id: int | None, mark_accessed: bool,
+        excluded_user_ids: frozenset[int],
+    ) -> BuiltContext:
         # Type guard before any clock call, window read or retrieval: a non-request (``None``, a
         # string, a dict, ...) would otherwise slip past the ``host_request is not None`` check in
         # ``_build`` and be handled like an ordinary turn.
         if not isinstance(request, HostTurnRequest):
             raise ContextBuildError("request must be a HostTurnRequest")
-        return self._build("", mark_accessed=mark_accessed, last_msg_id=last_msg_id, host_request=request)
+        return self._build(
+            "", mark_accessed=mark_accessed, last_msg_id=last_msg_id, host_request=request,
+            excluded_user_ids=excluded_user_ids,
+        )
 
     def build(
         self, user_text: str, *, mark_accessed: bool = True, last_msg_id: int | None = None,
@@ -461,7 +472,7 @@ class ContextBuilder:
         self, user_text: str, *, mark_accessed: bool, last_msg_id: int | None,
         injected_blocks: tuple[str, ...] = (), turn_msg_ids: tuple[int, ...] = (),
         media_placeholder: bool | None = None, media_note: str = "",
-        host_request: HostTurnRequest | None = None,
+        host_request: HostTurnRequest | None = None, excluded_user_ids: frozenset[int] = frozenset(),
     ) -> BuiltContext:
         if host_request is not None:
             # Reject an unexecutable host request *before* any window read or retrieval call.
@@ -473,6 +484,12 @@ class ContextBuilder:
             window = [message for message in window if message.msg_id <= last_msg_id]
         query = user_text
         if host_request is not None:
+            # A completed reply can follow an already logged but still queued input.
+            # Filter before rendering time anchors, window IDs and diagnostics alike.
+            if excluded_user_ids and not host_request.is_catchup:
+                window = [
+                    row for row in window if row.role != "user" or row.msg_id not in excluded_user_ids
+                ]
             history, query, guidance = self._host_history(window, host_request)
             injected_blocks = (guidance,)
         hits = self._retriever.search(query, mark_accessed=mark_accessed)
