@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -10,6 +11,8 @@ from typing import Protocol
 
 from app.rule_patterns import compile_patterns
 
+
+logger = logging.getLogger(__name__)
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
 _MAX_RULES = 1024
@@ -42,7 +45,14 @@ def _valid_id(value: object) -> bool:
     return type(value) is str and _IDENTIFIER.fullmatch(value) is not None
 
 
-def _direct_hit(owner: str, rule_id: str, patterns: _Patterns, text: str) -> RuleHit | None:
+def _log_failure(error_type: str) -> None:
+    logger.error("rule_matcher: rule match failed: %s", error_type)
+
+
+def _direct_hit(
+    owner: str, rule_id: str, patterns: _Patterns, text: str,
+    deferred_errors: list[str] | None = None,
+) -> RuleHit | None:
     try:
         first_match = getattr(patterns, "first_match", None)
         if first_match is None:
@@ -51,9 +61,12 @@ def _direct_hit(owner: str, rule_id: str, patterns: _Patterns, text: str) -> Rul
         fragment = first_match(text)
         if isinstance(fragment, str):
             return RuleHit(owner, rule_id, False, fragment)
-    except Exception:
-        # Treat a broken matcher as a miss; never log message or pattern data.
-        return None
+    except (Exception, SystemExit) as exc:
+        # Treat failures as misses; retain neither exception text nor traceback.
+        if deferred_errors is None:
+            _log_failure(type(exc).__name__)
+        else:
+            deferred_errors.append(type(exc).__name__)
     return None
 
 
@@ -127,15 +140,19 @@ class RuleMatcher:
             if not self._rules or not isinstance(text, str):
                 return ()
             hits = []
+            errors: list[str] = []
             for (owner, rule_id), rule in self._rules.items():
-                hit = _direct_hit(owner, rule_id, rule.patterns, text)
+                hit = _direct_hit(owner, rule_id, rule.patterns, text, errors)
                 if hit is not None:
                     rule.remaining = rule.carry_turns
                     hits.append(hit)
                 elif rule.remaining:
                     rule.remaining -= 1
                     hits.append(RuleHit(owner, rule_id, True))
-            return tuple(hits)
+        # Logging handlers may re-enter the registry; never call them under Lock.
+        for error_type in errors:
+            _log_failure(error_type)
+        return tuple(hits)
 
     def _snapshot(self, owner: str | None = None) -> _Snapshot:
         if owner is not None and not _valid_id(owner):

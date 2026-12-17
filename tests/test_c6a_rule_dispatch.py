@@ -352,6 +352,50 @@ def test_callback_that_closes_the_host_stops_stale_delivery(tmp_path, declare):
 
 # --- failure isolation -------------------------------------------------------
 
+def test_single_pattern_failure_preserves_peer_carry_reset(tmp_path, declare, monkeypatch, caplog):
+    declare("alpha")
+    declare("beta")
+    host = _host(tmp_path)
+    scanned = []
+    pattern = "私有模式"
+    detail = "内部异常详情"
+
+    def first_match(text):
+        scanned.append(text)
+        if len(scanned) == 1:
+            raise RuntimeError(f"{detail}: {pattern} / {text}")
+        return None
+
+    # Replace only alpha's compiled pattern, not the scan or the host dispatch.
+    with monkeypatch.context() as patch:
+        patch.setattr("app.rule_matcher.compile_patterns",
+                      lambda **kwargs: SimpleNamespace(first_match=first_match))
+        assert _rules("alpha").register("topic", keywords=(pattern,)) is True
+    assert _rules("beta").register("topic", keywords=("蓝",), carry_turns=2) is True
+
+    texts = ("私有输入蓝", "追问", "又见蓝", "继续一", "继续二", "到期")
+    turns = [_turn(text, msg_id=i) for i, text in enumerate(texts, 1)]
+    caplog.set_level(logging.DEBUG)
+    caplog.clear()
+    for turn in turns:
+        assert host.call_hook("on_turn_start", turn) == ("started", "started")
+        assert [record.levelno for record in caplog.records] == [logging.ERROR]
+
+    assert scanned == list(texts)
+    assert _module("alpha").records == [("turn_start", turn) for turn in turns]
+    direct = RuleHit("beta", "topic", False, "蓝")
+    carried = RuleHit("beta", "topic", True)
+    expected = []
+    for turn, hit in zip(turns, (direct, carried, direct, carried, carried, None), strict=True):
+        if hit is not None:
+            expected.append(("hits", turn, (hit,)))
+        expected.append(("turn_start", turn))
+    assert _module("beta").records == expected
+    assert caplog.records[0].exc_info is None
+    for private in ("私有输入", pattern, detail, "蓝"):
+        assert private not in caplog.text
+
+
 @pytest.mark.parametrize("failure", [RuntimeError, SystemExit], ids=["error", "system-exit"])
 def test_scan_failure_never_breaks_the_turn(tmp_path, declare, monkeypatch, caplog, failure):
     declare("alpha")

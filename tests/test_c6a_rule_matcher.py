@@ -112,6 +112,138 @@ def test_first_match_searches_once_even_on_miss_or_error(matcher, monkeypatch, m
     assert sorted(calls) == sorted((name, 'first_match', text) for name in names)
 
 
+_SECRET_TEXT_MARK = '敏感输入正文标记'
+_SECRET_ERROR_MARK = '敏感异常正文标记'
+
+
+def assert_single_desensitized_error(records, *secrets):
+    """失败隔离口径：恰一条 ERROR，且不携带输入、模式或异常正文。"""
+    errors = [record for record in records if record.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    record, = errors
+    assert record.exc_info is None
+    blob = record.getMessage() + repr(record.args) + str(record.exc_text)
+    for secret in secrets:
+        assert secret not in blob
+
+
+def _fake_patterns(failing, error, api):
+    """返回 (工厂类, 调用记录)；api='matches' 时不提供 first_match（legacy 布尔匹配器）。"""
+    calls = []
+
+    class ModernPatterns:
+        def __init__(self, *, keywords, regexes):
+            self.name, = keywords
+
+        def first_match(self, text):
+            calls.append((self.name, 'first_match', text))
+            if self.name == failing:
+                raise error
+            return self.name if self.name in text else None
+
+        def matches(self, text):
+            calls.append((self.name, 'matches', text))
+            if self.name == failing:
+                raise error
+            return self.name in text
+
+    class LegacyPatterns:
+        def __init__(self, *, keywords, regexes):
+            self.name, = keywords
+
+        def matches(self, text):
+            calls.append((self.name, 'matches', text))
+            if self.name == failing:
+                raise error
+            return self.name in text
+
+    return (LegacyPatterns if api == 'matches' else ModernPatterns), calls
+
+
+@pytest.mark.parametrize('method', ['scan_turn', 'preview', 'scan_history'])
+@pytest.mark.parametrize('api', ['first_match', 'matches'])
+@pytest.mark.parametrize('error_factory', [RuntimeError, SystemExit])
+def test_single_rule_failure_is_isolated_and_logged_once(
+    matcher, monkeypatch, caplog, method, api, error_factory
+):
+    error = error_factory(_SECRET_ERROR_MARK)
+    patterns_cls, calls = _fake_patterns('broken', error, api)
+    monkeypatch.setattr('app.rule_matcher.compile_patterns', patterns_cls)
+    names = ('alpha', 'broken', 'beta')
+    for name in names:
+        assert matcher.register(name, 'topic', keywords=(name,))
+    text = f'alpha {_SECRET_TEXT_MARK} beta'
+
+    with caplog.at_level(logging.DEBUG):
+        if method == 'scan_history':
+            rows, = matcher.scan_history([text])
+            hits = rows
+        else:
+            hits = getattr(matcher, method)(text)
+
+    # 同伴命中不丢，失败规则退化为未命中。
+    assert_hits(hits, ('alpha', 'topic', False), ('beta', 'topic', False))
+    # 每条规则只搜索一次（失败的那条也只搜索一次）。
+    assert sorted(calls) == sorted((name, api, text) for name in names)
+    assert_single_desensitized_error(
+        caplog.records, text, _SECRET_ERROR_MARK, 'alpha', 'beta', 'broken'
+    )
+
+
+@pytest.mark.parametrize('method', ['preview', 'scan_history'])
+def test_failed_preview_and_history_neither_seed_nor_consume_windows(
+    matcher, monkeypatch, caplog, method
+):
+    error = RuntimeError(_SECRET_ERROR_MARK)
+    patterns_cls, calls = _fake_patterns('broken', error, 'first_match')
+    monkeypatch.setattr('app.rule_matcher.compile_patterns', patterns_cls)
+    assert matcher.register('ok', 'topic', keywords=('ok',), carry_turns=2)
+    assert matcher.register('broken', 'topic', keywords=('broken',), carry_turns=2)
+    text = f'ok broken {_SECRET_TEXT_MARK}'
+
+    # 真实命中为 ok 建立窗口；失败规则不得建立窗口。
+    assert_hits(matcher.scan_turn(text), ('ok', 'topic', False))
+    before = len(calls)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        if method == 'scan_history':
+            rows, = matcher.scan_history([text])
+            assert_hits(rows, ('ok', 'topic', False))
+        else:
+            assert_hits(matcher.preview(text), ('ok', 'topic', False))
+    assert sorted(calls[before:]) == sorted(
+        (name, 'first_match', text) for name in ('ok', 'broken')
+    )
+    assert_single_desensitized_error(
+        caplog.records, text, _SECRET_ERROR_MARK, 'ok', 'broken'
+    )
+
+    # 预览/历史既不消耗既有窗口，也不为失败规则新建窗口。
+    assert_hits(matcher.scan_turn('继续'), ('ok', 'topic', True))
+    assert_hits(matcher.scan_turn('继续'), ('ok', 'topic', True))
+    assert matcher.scan_turn('继续') == ()
+
+
+@pytest.mark.parametrize('method', ['scan_turn', 'preview', 'scan_history'])
+def test_healthy_miss_and_empty_registry_emit_no_logs(caplog, method):
+    text = f'无命中 {_SECRET_TEXT_MARK}'
+
+    def run(target):
+        if method == 'scan_history':
+            rows = target.scan_history([text])
+            assert rows in ((), ((),))
+            assert all(row == () for row in rows)
+        else:
+            assert getattr(target, method)(text) == ()
+
+    matcher = RuleMatcher()
+    with caplog.at_level(logging.DEBUG):
+        run(matcher)
+        assert matcher.register('alpha', 'topic', keywords=('甲乙',), carry_turns=1)
+        run(matcher)
+    assert not caplog.records
+
+
 def test_only_direct_hits_restart_the_full_window(matcher):
     assert matcher.register('alpha', 'topic', keywords=('起点',), carry_turns=2)
     direct = ('alpha', 'topic', False)
