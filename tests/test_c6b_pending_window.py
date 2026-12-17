@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from app import memory_pager
+from app.config import ModHostCfg
 from app.embedder import FakeEmbedder
 from app.memory_pager import MemoryPager
 from app.mod_host import PENDING_INBOX_KEY, OutboundMessage
@@ -35,6 +36,11 @@ def small_window(make_core, tmp_path, monkeypatch):
     core.pager = MemoryPager(
         raw_log=core.raw_log, store=core.store, embedder=FakeEmbedder(8), client=core.purify_client,
         config=core.config, clock=_clock, purify_instruction="测试提纯", probe=lambda: False,
+    )
+    # Only the pager's persisted-floor guard is open; coordinator gating remains unchanged.
+    core.pager._config = replace(
+        core.pager._config,
+        mod_host=ModHostCfg(enabled=True, gate_enabled=True, inject_enabled=True),
     )
     return core
 
