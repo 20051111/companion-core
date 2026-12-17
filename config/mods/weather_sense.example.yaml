@@ -1,0 +1,34 @@
+# weather_sense 声明模板（示例）。
+# 使用方法：复制为同目录下的 `weather_sense.yaml` 后才会被宿主加载
+# （模板入库、本地正式声明被 .gitignore 忽略）。
+#
+# 本文件只放身份与开关；宿主对声明字段做严格校验，仅认可
+# enabled / module / snapshot_exclude / requires / optional / network，
+# 未知字段或类型错误会整份拒绝加载，因此这里不得添加任何业务参数。
+#
+# 业务参数（城市坐标、缓存与网络上限、四类气象异动阈值、同类天气冷却与当日防复读窗口等）
+# 不在本声明内，统一外置到 `modsdata/weather_sense/params.yaml`
+# （缺失时由 Mod 原子生成带中文注释的模板）；参数只在进程启动时读取，不热重载，改后须重启。
+# 默认坐标 28.68 / 121.44（台州椒江）即由该 params.yaml 覆盖，不写在本文件里。
+#
+# 开启前提（三项都必须显式打开，缺一即关闭态）：
+#   1) 宿主总开关 `mod_host.enabled`（config.yaml，默认 false）；
+#   2) 动态区注入开关 `mod_host.inject_enabled`（config.yaml，默认 false）；
+#   3) 本 Mod 的 `enabled: true`。
+#
+# 关闭态（默认）：宿主不 import 本 Mod，主链路输出与静态 system_instruction 逐字节不变，
+# 零额外 IO、零日志、零网络。
+#
+# 网络：唯一获批出口为 Open-Meteo（`https://api.open-meteo.com:443/v1/forecast`，
+# 只读 GET、无凭据、禁重定向越界、超时 10s、响应上限 1 MB、缓存 TTL 900s）；
+# 抓取实现见 `mods/weather_sense/net.py` 的自带白名单校验，新增任何域名仍须单独审批。
+# 本 Mod 为纯规则、零 LLM，不实现宿主 CC-08 的网络探索句柄（bind_net_explorer）。
+#
+# 本文件不含任何密钥、凭据或登录态。
+
+enabled: false              # 出厂默认 false；关闭态不注入任何动态块、零额外 IO、零日志、零网络
+module: mods.weather_sense  # 解析后必须落在 <repo_root>/mods/weather_sense/ 内
+network: true               # 显式记录已获批的唯一只读气象出口；仅白名单内的受控 GET，无凭据
+snapshot_exclude:
+  # 定时拉取的原始今明气象预报缓存，可随时重拉，属 L1 缓存；路径相对仓库根。
+  - modsdata/weather_sense/cache
