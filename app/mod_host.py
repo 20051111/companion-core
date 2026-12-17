@@ -39,7 +39,7 @@ from app.media_service import MediaCapabilityError, MediaService
 from app.mod_command_state import ModCommandState
 from app.mod_fast_tasks import FastWorkerJob, validate_fast_task
 from app.mod_rule_state import ModRuleState, RuleView, _Generation as _RuleGeneration
-from app.mod_state import ModStateCache
+from app.mod_state import ModStateCache, validated_snapshot
 from app.rule_matcher import RuleHit
 
 logger = logging.getLogger(__name__)
@@ -104,7 +104,6 @@ MAX_DYNAMIC_BLOCK_CHARS = 2000      # 挂钩 2 单块长度上限（模块常量
 PENDING_INBOX_KEY = "pending_inbox" # system_state 键：推理闸门未回复水位
 _STATE_REFRESH_HOOKS = frozenset({"on_turn_end", "on_process_start"})  # 这些钩子正常返回后刷新 peer_state 缓存
 _MAX_EVENT_DEPTH = 8               # 事件嵌套投递深度上限（防订阅方重入环路）
-_STATE_FAILED = object()           # exposed_state() 经 call() 失败时的哨兵，区别于非法返回值
 
 
 class ReadOnlyView(Protocol):
@@ -432,6 +431,7 @@ class ModHost:
         self._modules: dict[str, ModuleType] = {}
         self._capabilities: frozenset[str] = frozenset()
         self._state_cache = ModStateCache()  # bind_peer may read during initial loading
+        self._state_closed = False
         self._delivering: set[str] = set()
         self._depth = 0
         self._command_state = ModCommandState(self._state_cache.lock)
@@ -957,11 +957,14 @@ class ModHost:
         return self._rule_state.current()
 
     def close(self) -> None:
-        """Revoke command and rule registrations, including any in-flight build.
+        """Revoke peer snapshots, commands and rules, including any in-flight build.
 
         No log line and no IO: closing simply starts a fresh empty generation.
         """
         with self._state_cache.lock:
+            # Retain lifecycle hooks, but switch the sampling registry to an empty generation.
+            self._state_closed = True
+            self._state_cache.clear()
             self._fast_generation = None
             self._command_state.close()
             self._rule_state.close()
@@ -1021,29 +1024,36 @@ class ModHost:
         # ModStateCache calls the registry accessor under the shared lock. During a
         # reload the last committed handlers remain usable, but cannot refill the cache.
         self._state_cache.refresh(
-            lambda: {} if self._command_state.loading_locked() else self._modules,
+            lambda: {} if self._state_closed or self._command_state.loading_locked() else self._modules,
             self._sample_state,
         )
 
     @staticmethod
     def _sample_state(name: str, module: ModuleType) -> dict | None:
-        label = f"mods.{name}.exposed_state"
-        expose = call(label, getattr, module, "exposed_state", None)
-        if not callable(expose):
-            return None
-        state = call(label, expose, default=_STATE_FAILED)
-        if state is _STATE_FAILED:
-            return None
-        snapshot = None
-        if isinstance(state, dict):
+        try:
             try:
-                snapshot = deepcopy(state)
-            except Exception:
-                snapshot = None
-        if snapshot is None:
-            logger.warning("mod_host: exposed_state of %s must return a dict of plain values", _label(name))
-            return {}
-        return snapshot
+                expose = getattr(module, "exposed_state")
+            except AttributeError:
+                # Distinguish a missing hook from a failed getter without invoking it again.
+                missing = object()
+                if inspect.getattr_static(module, "exposed_state", missing) is missing:
+                    return None
+                raise
+            if not callable(expose):
+                return None
+            state = expose()
+            if not isinstance(state, dict):
+                # Legacy contract: an invalid return explicitly clears the snapshot.
+                logger.warning("mod_host: exposed_state of %s must return a dict of plain values", _label(name))
+                return {}
+            return validated_snapshot(deepcopy(state))
+        except MediaCapabilityError:
+            return None  # Already logged by MediaService.
+        except (Exception, SystemExit):
+            # B11 requires exc_info. Never raise this placeholder or attach the mod's traceback.
+            logger.error("mod_host: mods.%s.exposed_state failed", _label(name),
+                         exc_info=(Exception, Exception("***"), None))
+            return None
 
     def collect_dynamic_blocks(self, turn: TurnInfo) -> tuple[str, ...]:
         if not self._config.mod_host.enabled or not self._config.mod_host.inject_enabled:
@@ -1152,7 +1162,7 @@ class ModHost:
                     finally:
                         try:
                             self._refresh_after_job()
-                        except BaseException:
+                        except (Exception, SystemExit):
                             logger.warning("mod_host: fast worker state refresh failed")
 
                 from app.fast_worker_queue import get_fast_worker_queue
@@ -1301,6 +1311,7 @@ class ModHost:
                         blocked, media.blocked = media.blocked, {}
                         media.pending.clear()
                         self._modules = modules
+                        self._state_closed = False
                         self._mods = declarations
                         self._fast_generation = building
                         self._media_build = media

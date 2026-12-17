@@ -6,6 +6,39 @@ from threading import RLock
 from types import ModuleType
 
 
+def validated_snapshot(snapshot: object) -> dict:
+    """Admit only plain values and detach containers a mod's __deepcopy__ may still own."""
+    if type(snapshot) is not dict:
+        raise TypeError
+
+    # An unfinished container marks a cycle; completed ones may be shared safely.
+    containers: dict[int, dict | list | tuple | None] = {}
+
+    def plain(value):
+        cls = type(value)
+        if value is None or cls is bool or cls is int or cls is float or cls is str:
+            return value
+        # Identity checks avoid both a spoofed __class__ and metaclass equality.
+        if cls is not dict and cls is not list and cls is not tuple:
+            raise TypeError
+        key = id(value)
+        if key in containers:
+            if containers[key] is None:
+                raise TypeError
+            return containers[key]
+        containers[key] = None
+        if cls is dict:
+            result = {plain(k): plain(v) for k, v in value.items()}
+        elif cls is list:
+            result = [plain(item) for item in value]
+        else:
+            result = tuple(plain(item) for item in value)
+        containers[key] = result
+        return result
+
+    return plain(snapshot)
+
+
 class ModStateCache:
     def __init__(self) -> None:
         # Registry replacement and cache invalidation share this critical section.
