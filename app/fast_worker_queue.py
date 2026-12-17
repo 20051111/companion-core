@@ -35,6 +35,7 @@ from __future__ import annotations
 import heapq
 import inspect
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -166,11 +167,16 @@ class FastWorkerQueue:
             raise TypeError("callback must be callable")
         rank = self._priority_rank(priority)
         if timeout is not None:
+            # NaN/inf would poison every deadline comparison (``nan`` never expires and
+            # ``Lock.acquire(timeout=inf)`` raises), so they are rejected before anything is queued.
             if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-                raise ValueError("timeout must be a positive number or None")
-            if timeout <= 0:
-                raise ValueError("timeout must be a positive number or None")
-            timeout = float(timeout)
+                raise ValueError("timeout must be a positive finite number or None")
+            try:
+                timeout = float(timeout)
+            except OverflowError:
+                raise ValueError("timeout must be a positive finite number or None") from None
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError("timeout must be a positive finite number or None")
 
         future: Future = _TaskFuture()
         task = _Task(callback, future, timeout)
@@ -267,7 +273,15 @@ class FastWorkerQueue:
                     # Closed and fully drained.
                     return
                 _, _, task = heapq.heappop(self._heap)
-            self._execute(task)
+            try:
+                self._execute(task)
+            except BaseException as exc:  # noqa: BLE001 - the sole worker must never die
+                # A defect in the executor itself must never strand the tasks already accepted:
+                # the loop keeps draining and the broken task still gets an outcome instead of
+                # hanging its caller forever.  Nothing about the exception is logged.
+                logger.debug("fast worker executor loop error")
+                if not task.future.done():
+                    self._settle_exception(task.future, exc)
 
     def _execute(self, task: _Task) -> None:
         future = task.future

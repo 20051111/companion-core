@@ -169,6 +169,15 @@ def _publisher_label(value: object) -> str:
     return _label(value) if isinstance(value, str) else "***"
 
 
+def _error_type(exc: BaseException) -> str:
+    """Exception type label for a log line: never the message, never a raising attribute."""
+    try:
+        name = type(exc).__name__
+        return _label(name) if type(name) is str else "***"
+    except Exception:
+        return "***"
+
+
 def call(name: str, fn: Callable[..., T], *args: object, default: T | None = None) -> T | None:
     try:
         return fn(*args)
@@ -930,7 +939,10 @@ class ModHost:
                 f"{hit.owner}/{hit.rule_id}：{hit.fragment!r}" + ("（顺延）" if hit.carried else "")
                 for hit in hits
             )
-        except (Exception, SystemExit):
+        except (Exception, SystemExit) as exc:
+            # One sanitized line: the command and the exception type, never the payload or the
+            # traceback. The reply stays constant so the adapter never leaks anything either.
+            logger.error("mod_host: /match preview failed: %s", _error_type(exc))
             return "规则测试失败，请稍后重试。"
 
     def register_host_command(self, name: str, handler: Callable[[str], str], *, usage: str = "") -> bool:
