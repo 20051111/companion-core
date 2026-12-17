@@ -34,6 +34,7 @@ import yaml
 from app.capabilities import MEDIA_DESCRIBE, MEDIA_OUT_IMAGE, MEDIA_OUT_TTS
 from app.commands import ModCommandRegistry
 from app.config import Config, ConfigError
+from app.host_turn import HOST_TURN_FAILED, HOST_TURN_REJECTED, HostTurnOutcome
 from app.llm import AgyCliClient, ChatClient
 from app.media import MediaLibrary
 from app.media_service import MediaCapabilityError, MediaService
@@ -116,6 +117,12 @@ PENDING_INBOX_KEY = "pending_inbox" # system_state 键：推理闸门未回复�
 _STATE_REFRESH_HOOKS = frozenset({"on_turn_end", "on_process_start"})  # 这些钩子正常返回后刷新 peer_state 缓存
 _MAX_EVENT_DEPTH = 8               # 事件嵌套投递深度上限（防订阅方重入环路）
 
+# CC-02 / CC-04: the two host-initiated turn kinds a mod may request through HostTurnHandle.
+# ``catchup`` packs the pending_inbox backlog timeline, ``proactive`` carries one brief; the host
+# itself never decides whether a turn should happen - the mod's own anchor protocol does.
+HOST_TURN_CATCHUP = "catchup"
+HOST_TURN_PROACTIVE = "proactive"
+
 
 class ReadOnlyView(Protocol):
     """Implementations must return immutable copies; the host does not copy again."""
@@ -164,6 +171,87 @@ class ReadOnlyViewHandle:
     def _isolated(source: Callable[[], tuple]) -> tuple:
         """Immutable copy; a value that cannot be copied falls back to an empty tuple via call()."""
         return tuple(deepcopy(source()))
+
+
+def _resolved_host_turn(status: str) -> Future:
+    """An already-resolved receipt for a request the host decided without asking the coordinator."""
+    future: Future = Future()
+    future.set_result(HostTurnOutcome(status))
+    return future
+
+
+class HostTurnHandle:
+    """CC-02 / CC-04: non-blocking request port for host-initiated turns.
+
+    Bound to one host, one mod name and one module object (one generation). Contract:
+
+    * ``request_catchup(*, scene="")`` asks for one catch-up turn over the ``pending_inbox``
+      backlog; ``request_proactive(brief, *, scene="")`` hands over one internal brief / reminder
+      and asks for one proactive turn. ``scene`` is passed through verbatim: the host never
+      interprets it, never puts it in a prompt and never logs it.
+    * Both return ``Future[HostTurnOutcome]`` and never block, never raise and never start a
+      thread, so a mod may call them from a hook or a background job without stalling the
+      coordinator. A rejection is an already-resolved future.
+    * Validation is pure attribute checking inside the host state lock: an enabled host, this
+      generation's module object, a registered callable requester and (proactive only) a non-empty
+      plain ``str`` brief. Anything else resolves ``HOST_TURN_REJECTED`` with no IO, no log line
+      and no coordinator call.
+    * The requester is called outside the lock with ``(kind, brief, scene=scene)``. ``None``
+      resolves ``HOST_TURN_REJECTED``; an exception, or a non-``Future`` return, resolves
+      ``HOST_TURN_FAILED`` after exactly one sanitized log line (mod label plus reason token -
+      never the brief, a path or an exception message).
+    * The host never fabricates a user row, never writes into ``system_instruction`` and never
+      judges the business scene: it only executes and isolates.
+    """
+
+    __slots__ = ("_host", "_name", "_module")
+
+    def __init__(self, host: ModHost, name: str, module: ModuleType) -> None:
+        self._host = host
+        self._name = name
+        self._module = module
+
+    def request_catchup(self, *, scene: str = "") -> Future:
+        """Ask for one catch-up turn over the pending backlog; never blocks, never raises."""
+        return self._request(HOST_TURN_CATCHUP, "", scene)
+
+    def request_proactive(self, brief: str, *, scene: str = "") -> Future:
+        """Ask for one proactive turn carrying ``brief``; never blocks, never raises."""
+        return self._request(HOST_TURN_PROACTIVE, brief, scene)
+
+    def _request(self, kind: str, brief: object, scene: object) -> Future:
+        host = self._host
+        try:
+            with host._state_cache.lock:
+                requester = host._host_turn_requester
+                allowed = (
+                    host._config.mod_host.enabled
+                    and host._modules.get(self._name) is self._module
+                    and callable(requester)
+                    and type(scene) is str
+                    and (kind == HOST_TURN_CATCHUP or (type(brief) is str and bool(brief.strip())))
+                )
+        except (Exception, SystemExit) as exc:
+            self._log_failure(_error_type(exc))
+            return _resolved_host_turn(HOST_TURN_FAILED)
+        if not allowed:
+            return _resolved_host_turn(HOST_TURN_REJECTED)
+        # Outside the lock: the coordinator may re-enter the host while queueing the turn.
+        try:
+            result = requester(kind, brief, scene=scene)
+        except (Exception, SystemExit) as exc:
+            self._log_failure(_error_type(exc))
+            return _resolved_host_turn(HOST_TURN_FAILED)
+        if result is None:
+            return _resolved_host_turn(HOST_TURN_REJECTED)
+        if isinstance(result, Future):
+            return result
+        self._log_failure("no-future")
+        return _resolved_host_turn(HOST_TURN_FAILED)
+
+    def _log_failure(self, reason: str) -> None:
+        """Exactly one sanitized line per failing request; the brief and the message stay out."""
+        logger.error("mod_host: mods.%s.host_turn request failed (%s)", _label(self._name), _label(reason))
 
 
 def _label(value: str) -> str:
@@ -480,6 +568,9 @@ class ModHost:
         self._rule_state = ModRuleState(self._state_cache.lock)
         self._mods: dict[str, ModDeclaration] = {}
         self._fast_generation: object | None = None
+        # CC-02 / CC-04: the coordinator registers its host-turn request callable later; storing
+        # it performs no validation, no IO, no thread and no log line.
+        self._host_turn_requester: Callable[..., Future | None] | None = None
         # CC-08: created lazily on the first approved exploration; a closed or unapproved host
         # never constructs it (no import, no directory, no file, no thread, no log).
         self._net_limiter: object | None = None
@@ -941,6 +1032,7 @@ class ModHost:
         call(f"mods.{name}.bind_view", bind_view)
         call(f"mods.{name}.bind_peer", bind_peer)
         call(f"mods.{name}.bind_commands", bind_commands)
+        self._bind_host_turn(name, module)
         try:
             bind = vars(module).get("bind_rules")
             if callable(bind):
@@ -951,6 +1043,38 @@ class ModHost:
         except (Exception, SystemExit) as exc:
             # ModRuleState has already revoked the failed owner's staged handle.
             logger.error("mod_host: mods.%s.bind_rules failed: %s", _label(name), type(exc).__name__)
+
+    def bind_host_turn_requester(self, requester: Callable[..., Future | None] | None) -> None:
+        """CC-02 / CC-04: store the coordinator's host-turn request callable.
+
+        Pure storage under the host state lock: no validation, no IO, no log line and no thread.
+        ``requester`` is called as ``requester(kind, brief, scene=scene)`` and may return
+        ``Future[HostTurnOutcome]`` or ``None`` (nothing was queued). ``None`` clears it, after
+        which every handle rejects without touching anything else.
+        """
+        with self._state_cache.lock:
+            self._host_turn_requester = requester
+
+    def _bind_host_turn(self, name: str, module: ModuleType) -> None:
+        """CC-02 / CC-04: offer the optional ``bind_host_turn(handle)`` hook to an enabled mod.
+
+        Injection only: no requester is required at bind time, no IO, no thread and no log line
+        unless the hook lookup or the hook call itself fails. A module that does not declare the
+        hook is left untouched, and one failing bind never stops the other hooks.
+        """
+        if not self._config.mod_host.enabled:
+            return
+        try:
+            bind = vars(module).get("bind_host_turn")
+        except (Exception, SystemExit):
+            logger.error("mod_host: mods.%s.bind_host_turn lookup failed", _label(name))
+            return
+        if not callable(bind):
+            return
+        try:
+            bind(HostTurnHandle(self, name, module))
+        except (Exception, SystemExit):
+            logger.error("mod_host: mods.%s.bind_host_turn failed", _label(name))
 
     def _bind_module_models(self, name: str, module: ModuleType) -> None:
         call(f"mods.{name}.bind_background_client", self._bind_static_client, name, module)

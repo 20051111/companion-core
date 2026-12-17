@@ -14,7 +14,9 @@ from typing import Any
 
 from app.capabilities import MEDIA_DESCRIBE, MEDIA_IN_AUDIO, declared_capabilities
 from app.core import CompanionCore, CoreError, sanitize_reply
-from app.host_turn import HostTurnRequest
+from app.host_turn import (
+    HOST_TURN_FAILED, HOST_TURN_OK, HOST_TURN_REJECTED, HostTurnOutcome, HostTurnRequest,
+)
 from app.media import (
     AUDIO_UNAVAILABLE_PLACEHOLDER, DIRECT_READ_AUDIO_MIMES, MediaCandidate, MediaError,
     MediaLibrary, MediaRejectionReason, audio_to_wav, gate_media,
@@ -28,6 +30,8 @@ from app.rawlog import RawMessage
 logger = logging.getLogger(__name__)
 
 _PENDING_PROACTIVE_IDS = f"{PENDING_INBOX_KEY}.proactive_ids"
+# CC-02 / CC-04：Mod 可请求的两种宿主回合。除此之外的任何取值（含非 str）一律 rejected。
+_HOST_TURN_KINDS = ("catchup", "proactive")
 SHORT_WINDOW_FACTOR = 0.5
 LONG_WINDOW_FACTOR = 2.0
 DEFAULT_WINDOW_FACTOR = 1.0
@@ -195,6 +199,15 @@ class TurnCoordinator:
         self._idle.set()
         if gate is not None:
             self._restore_pending()
+        # CC-02 / CC-04：宿主主动回合句柄的生产链路注册。纯属性探测：宿主没有该挂钩时
+        # （含 self._host is None）不产生任何行为、IO 或日志，关闭态逐字节不变。
+        if self._host is not None:
+            register = getattr(self._host, "bind_host_turn_requester", None)
+            if callable(register):
+                try:
+                    register(self.request_host_turn)
+                except (Exception, SystemExit):
+                    logger.warning("Host turn requester registration failed")
         self._worker = threading.Thread(target=self._run, name="companion-turn-worker", daemon=True)
         self._worker.start()
 
@@ -378,6 +391,67 @@ class TurnCoordinator:
     def is_busy(self) -> bool:
         with self._lock:
             return self._state != "IDLE" or bool(self._buffer or self._host_jobs or self._submissions.active)
+
+    # ------------------------------------------------------------------ CC-02 / CC-04
+    @staticmethod
+    def _host_turn_outcome(status: str, detail: str = "") -> "Future[HostTurnOutcome]":
+        """An already-resolved receipt future. Pure data, no IO, no log line."""
+        future: Future[HostTurnOutcome] = Future()
+        future.set_result(HostTurnOutcome(status=status, detail=detail))
+        return future
+
+    def request_host_turn(
+        self, kind: str, brief: str = "", *, scene: str = "",
+    ) -> "Future[HostTurnOutcome]":
+        """Mod 可调用的宿主主动回合请求口（唯一入口，复用 ``_host_jobs`` 队列）。
+
+        - ``kind="catchup"``：到点补课回合，打包 ``pending_inbox`` 积压时间线；
+        - ``kind="proactive"``：主动开口回合，``brief`` 只进动态区，绝不进 ``system_instruction``。
+
+        语义：入队被拒（已 stop / 无积压 / 参数非法）→ 立即解析 ``HOST_TURN_REJECTED``
+        （``detail`` 恒为空：关闭态回执统一、零诊断文本、零 IO 零日志）；
+        已入队 → 解析 ``HOST_TURN_OK`` 或 ``HOST_TURN_FAILED``（生成/提交/派发失败）。
+        绝不抛异常、绝不新增日志、绝不伪造 user 行、绝不写 ``system_instruction``。
+        """
+        try:
+            if type(kind) is not str or kind not in _HOST_TURN_KINDS or type(scene) is not str:
+                return self._host_turn_outcome(HOST_TURN_REJECTED)
+            if kind == "proactive":
+                if type(brief) is not str or not brief.strip():
+                    return self._host_turn_outcome(HOST_TURN_REJECTED)
+                brief_text = brief
+            else:
+                brief_text = ""
+            # 入队前快照：与 _enqueue_host 的受理条件同口径，纯内存读，零 IO、零日志。
+            with self._lock:
+                accepted_before = not self._stop and (bool(brief_text) or bool(self._pending))
+            inner = (
+                self._enqueue_proactive(brief, scene=scene)
+                if kind == "proactive"
+                else self._enqueue_catchup(scene=scene)
+            )
+            with self._lock:
+                queued = any(job.future is inner for job in self._host_jobs)
+            if not queued and inner.done() and not accepted_before:
+                # 入队被拒（已 stop / 无积压）：拒绝是可区分结果，不是错误，保持静默。
+                return self._host_turn_outcome(HOST_TURN_REJECTED)
+            outer: Future[HostTurnOutcome] = Future()
+
+            def _settle(done: Future) -> None:
+                try:
+                    status = HOST_TURN_OK if done.result() is True else HOST_TURN_FAILED
+                except (Exception, SystemExit):
+                    status = HOST_TURN_FAILED
+                try:
+                    if not outer.done():
+                        outer.set_result(HostTurnOutcome(status=status))
+                except (Exception, SystemExit):
+                    pass  # A cancelled outer future must never break the worker.
+
+            inner.add_done_callback(_settle)
+            return outer
+        except (Exception, SystemExit):
+            return self._host_turn_outcome(HOST_TURN_FAILED, "request failed")
 
     def _notify_lifecycle(self, name: str, *args: object) -> None:
         if self._lifecycle is not None:
