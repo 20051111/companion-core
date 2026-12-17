@@ -9,24 +9,26 @@
 ## 一、与 `PLAN.md` 现状及 v0.3 规划核对总表（CC-01 ～ CC-11）
 
 > 基线核查时点：v0.2（B1–B5.3）+ v0.3 C0（能力协商）+ 第 11 挂钩（`Peer` 协作口）**已完成**；v0.3 待施工批次为 **C1 → C2a → C2b → C2c → C3 → C4' → C6（本表收口）→ C5**。
+>
+> **状态同步（2026-12-17 L1）**：C6a（CC-01 / 03 / 06 / 07 / 11）与 C6b（CC-02 / 04 / 05）**代码已合入本地 `main`（`383cebf`）**，下表「现状核查」列已按代码事实更新；**仍 ⛔ 未完成的只有 CC-08（C6c）与 CC-09（C6d）**。另有一轮内核收口批次正在逐条复核 G1 / G2 完工门并补齐缺失实现与单测，结论回填 `PLAN.md` §11.20。
 
 ### 1.1 排入 v0.3 末期 · **C6a（后台调度与 `fast_worker` 底座 + 通用 `/指令` 口）**
 
 | 编号 | 改造项 | 依赖方 Mod | 现状核查 | 目标表现概要 |
 | :--- | :--- | :--- | :--- | :--- |
-| **CC-01** | 后台调度期间 Mod 间状态快照实时刷新 | `sleep_rhythm`、`mood_climate`、`mind_spark`、`night_digest` | ⛔ 未完成（现仅 `on_process_start` / `on_turn_end` / `publish` 前刷新） | 后台定时任务更新状态后，其它 Mod 可立即读到最新 `exposed_state()`，不等待下一轮主对话结束 |
-| **CC-03** | 统一的显式管理员 `/指令` Mod 分发口 | 全部周期/条件触发类 Mod（`sleep_rhythm`、`mood_climate`、`mind_spark`、`weather_sense`、`life_calendar`、`night_digest`、`routine_keeper`、`web_surfer` 等） | ⛔ 未完成（现 `commands.py` 仅固定内置命令） | 在内核管理员命令层提供统一的 Mod 子命令注册与受控分发口，供用户在 QQ / CLI 侧直接查看各 Mod 运行状态、跳过周期/冷却立即触发、模拟条件或管理清单，大幅减少调试等待时间；仅管理员生效、零干扰普通对话 |
-| **CC-06** | `fast_worker` 后台模型口支持动态 Schema 与返回 `dict` 对象 | `night_digest`、`mood_climate`、`mind_spark`、`routine_keeper`、`web_surfer` | ⛔ 未完成（`mod_host.py` 加载期静态写死 Schema；`llm.py:575` 仅允 `list`/`str`） | 允许按动态任务卡组合传入合法 Schema，并放宽 `result_key` 解包支持 JSON `dict` 对象，兼容既有静态 Schema |
-| **CC-07** | `fast_worker` 独立串行队列与轻量定时调度解耦 | 全部使用后台模型的 Mod 及内核提纯/摘要 | ⛔ 未完成（`AsyncWorker` 单线程阻塞；`AgyCliClient` 无全局串行锁、共享 `workdir`/`agy.log`） | 将耗时 `agy` 调用剥离出轻量定时循环，纳入独立串行队列（全局串行防并发踩文件、支持高优先级与排队不丢弃、单次超时隔离），不阻塞作息切换与分钟级提醒，修正阻塞后连环追赶毛刺 |
-| **CC-11** | 宿主动态规则匹配总线（第 12 挂钩：Rule Matcher） | `weather_sense`、`life_calendar`、`shared_shelf`、`web_surfer`、`link_reader`、`routine_keeper`、`mind_spark`、`sleep_rhythm`（8 个 Mod 共用） | ⛔ 未完成（现无统一规则注册与安全匹配机制，各 Mod 易重复扫当轮文本及手写追问窗口） | 宿主提供统一的动态规则注册/热更新与安全匹配引擎：内核绝不硬编码业务词表，普通词表自动字面安全转义（防 LLM 吐出特殊字符炸正则）、自定义正则安全校验防 ReDoS；前台单次扫描当轮消息并统一维护 `carry_turns` 追问顺延，后台多条历史按需复用同一引擎；配合 CC-03 提供 `/match test` 全局命中透视，Mod 关闭自动注销规则 |
+| **CC-01** | 后台调度期间 Mod 间状态快照实时刷新 | `sleep_rhythm`、`mood_climate`、`mind_spark`、`night_digest` | ✅ **已完成（C6a，`4a285a2`）**：`app/mod_state.py`；`tests/test_c6a_state_refresh.py` | 后台定时任务更新状态后，其它 Mod 可立即读到最新 `exposed_state()`，不等待下一轮主对话结束 |
+| **CC-03** | 统一的显式管理员 `/指令` Mod 分发口 | 全部周期/条件触发类 Mod（`sleep_rhythm`、`mood_climate`、`mind_spark`、`weather_sense`、`life_calendar`、`night_digest`、`routine_keeper`、`web_surfer` 等） | ✅ **已完成（C6a，`1418ffc`）**：`app/commands.py` + `app/mod_command_state.py`（宿主分配 owner、鉴权先于回调、失败隔离）；`tests/test_c6a_commands.py` 等 | 在内核管理员命令层提供统一的 Mod 子命令注册与受控分发口，供用户在 QQ / CLI 侧直接查看各 Mod 运行状态、跳过周期/冷却立即触发、模拟条件或管理清单，大幅减少调试等待时间；仅管理员生效、零干扰普通对话 |
+| **CC-06** | `fast_worker` 后台模型口支持动态 Schema 与返回 `dict` 对象 | `night_digest`、`mood_climate`、`mind_spark`、`routine_keeper`、`web_surfer` | ✅ **已完成（C6a，`fc8f1f9`）**：`app/mod_fast_tasks.py` + `app/agy_schema.py`（动态 Schema / JSON `dict` 解包，兼容旧静态 Schema）；`tests/test_c6a_dynamic_schema.py` | 允许按动态任务卡组合传入合法 Schema，并放宽 `result_key` 解包支持 JSON `dict` 对象，兼容既有静态 Schema |
+| **CC-07** | `fast_worker` 独立串行队列与轻量定时调度解耦 | 全部使用后台模型的 Mod 及内核提纯/摘要 | ✅ **已完成（C6a，`b793907` / `2e2bb23`）**：`app/fast_worker_queue.py`（进程级串行优先级队列 + 协作式超时 + agy 全局互斥）；`tests/test_c6a_fast_worker_queue.py` / `test_c6a_agy_serialization.py` | 将耗时 `agy` 调用剥离出轻量定时循环，纳入独立串行队列（全局串行防并发踩文件、支持高优先级与排队不丢弃、单次超时隔离），不阻塞作息切换与分钟级提醒，修正阻塞后连环追赶毛刺 |
+| **CC-11** | 宿主动态规则匹配总线（第 12 挂钩：Rule Matcher） | `weather_sense`、`life_calendar`、`shared_shelf`、`web_surfer`、`link_reader`、`routine_keeper`、`mind_spark`、`sleep_rhythm`（8 个 Mod 共用） | ✅ **已完成（C6a，`6dead71` / `4cd107e` / `4a285a2`）**：`app/rule_matcher.py` + `app/rule_patterns.py`（注册 / 热更新 / 字面安全转义 / 正则安全校验 / 单次扫描 / `carry_turns` 顺延 / 关闭注销 / `/match test` 透视）；`tests/test_c6a_rule_*.py` | 宿主提供统一的动态规则注册/热更新与安全匹配引擎：内核绝不硬编码业务词表，普通词表自动字面安全转义（防 LLM 吐出特殊字符炸正则）、自定义正则安全校验防 ReDoS；前台单次扫描当轮消息并统一维护 `carry_turns` 追问顺延，后台多条历史按需复用同一引擎；配合 CC-03 提供 `/match test` 全局命中透视，Mod 关闭自动注销规则 |
 
 ### 1.2 排入 v0.3 末期 · **C6b（宿主主动触发主模型回合统一机制）**
 
 | 编号 | 改造项 | 依赖方 Mod | 现状核查 | 目标表现概要 |
 | :--- | :--- | :--- | :--- | :--- |
-| **CC-02** | 醒来“到点自动补课回合”（主动冲刷 `pending_inbox`） | `sleep_rhythm` | ⛔ 未完成（现挂钩 8 仅支持等用户发新消息被动搭便车） | 切入 `WAKING_UP` 且有离线积压时，由宿主主动触发一次补课回合，打包带时间戳与道别上下文的时间线交主模型一次性连贯回应并推送各端，不重复落盘 user 行，处理好补课期间新消息排队 |
-| **CC-04** | 正规“主动开口回合（Proactive Turn）”通道 | `mind_spark`、`routine_keeper` | ⛔ 未完成（现挂钩 5 `poll_outbound` 仅直投成品文本，不经主模型生成） | Mod 只递交内部念头/提醒简报（仅当次生效的临时动态提示，绝不伪造 user 行、不进静态头），由主模型按完整人设与真实双边语境生成发言，经统一清洗拆条后正式记为 AI 主动发言记录并分发至当前活跃聊天端；支持独立复用、互不耦合 |
-| **CC-05** | 主动出站“文字 + 可选媒体附件”包裹与表达层挂载位 | `mind_spark` | 🟡 **主干已被 v0.3 C4' 覆盖**（C4' 落地出站媒体管道 + `OutboundMessage.media` + 第 10 挂钩） | C6b 的主动开口回合直接对接复用 C4' 的出站包裹形态（当前附件恒为空、全走纯文字），并透传场景性质标记供未来表达型 Mod 挂载 |
+| **CC-02** | 醒来“到点自动补课回合”（主动冲刷 `pending_inbox`） | `sleep_rhythm` | ✅ **已完成（C6b Stage 1–3，`a1d66f0` / `ecae69a` / `383cebf`）**：宿主主动触发补课回合、积压时间线、期间新消息排队不丢不乱序；`tests/test_c6b_catchup_receipt.py` / `test_c6b_pending_*.py` | 切入 `WAKING_UP` 且有离线积压时，由宿主主动触发一次补课回合，打包带时间戳与道别上下文的时间线交主模型一次性连贯回应并推送各端，不重复落盘 user 行，处理好补课期间新消息排队 |
+| **CC-04** | 正规“主动开口回合（Proactive Turn）”通道 | `mind_spark`、`routine_keeper` | ✅ **已完成（C6b Stage 2，`ecae69a`）**：Mod 递交内部念头 → 主模型生成 → 清洗拆条 → 正式落 assistant 行并分发；`tests/test_c6b_execution.py` / `test_c6b_dispatch.py` | Mod 只递交内部念头/提醒简报（仅当次生效的临时动态提示，绝不伪造 user 行、不进静态头），由主模型按完整人设与真实双边语境生成发言，经统一清洗拆条后正式记为 AI 主动发言记录并分发至当前活跃聊天端；支持独立复用、互不耦合 |
+| **CC-05** | 主动出站“文字 + 可选媒体附件”包裹与表达层挂载位 | `mind_spark` | ✅ **已完成（C4' `81cefc2` 主干 + C6b Stage 2 `ecae69a` 对接）**：主动开口回合复用 C4' 出站包裹（文字 + 可选媒体槽，当前附件恒为空）并透传场景性质标记；`tests/test_c6b_envelope.py` | C6b 的主动开口回合直接对接复用 C4' 的出站包裹形态（当前附件恒为空、全走纯文字），并透传场景性质标记供未来表达型 Mod 挂载 |
 
 ### 1.3 排入 v0.3 末期 · **C6c（受控联网探索通道）与 C6d（内核记忆卫生收尾）**
 

@@ -52,6 +52,7 @@
 
 - **跨 Mod 联动**：独立维护于 [LINKAGE.md](./LINKAGE.md)（全局总览见 [MOD_LINKAGE.md](../MOD_LINKAGE.md)）。未启用任何其它 Mod 时，本 Mod 依然可独立提供异常天气被动背景感知与按需气象回答。
 - **内核改造要求**：**无专属业务内核改造**（复用公共宿主动态规则匹配总线 CC-11 与管理员调试口 CC-03，另需天气 API 网络出口白名单合规审批）。
+- **天气数据源（2026-12-17 用户授权 L1 选定，已批准）**：**Open-Meteo**，沿用旧 `ambient_context` 已实跑验证过的通道（历史实现可从 `89f0b0e^` 的 `mods/ambient_context/weather.py` 追溯）。**白名单**：`https://api.open-meteo.com:443`、路径 `/v1/forecast`、只读 GET、无凭据、禁重定向越界；超时 10s、响应上限 1 MB、缓存 TTL 900s；缓存落 `modsdata/weather_sense/cache/` 并默认 `snapshot_exclude`；默认坐标 28.68 / 121.44（台州椒江），由 `config/mods/weather_sense.yaml` 覆盖。裁决全文见 `PLAN.md` §11.9 第 9 条；**新增任何域名仍须单独批**。
 
 ---
 
