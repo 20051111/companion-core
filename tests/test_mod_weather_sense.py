@@ -939,3 +939,615 @@ def test_mod_source_has_no_kernel_or_sibling_mod_imports_and_no_proactive_delive
                 assert node.name not in FORBIDDEN_CALLABLES, source_path
             elif isinstance(node, ast.Attribute):
                 assert node.attr not in FORBIDDEN_CALLABLES, source_path
+
+
+# =========================================================================== Stage 2
+# 气象解析归一（forecast.py）+ 四类异动纯规则层（rules.py）。
+# 全部为纯函数用例：零真实网络、零真实 LLM、零真实 embedding、零文件 IO。
+
+
+from mods.weather_sense import forecast as ws_forecast  # noqa: E402
+from mods.weather_sense import rules as ws_rules  # noqa: E402
+
+
+# --------------------------------------------------------------------------- 解析夹具
+
+
+DAILY_NUMERIC_KEYS = (
+    "temperature_2m_max",
+    "temperature_2m_min",
+    "apparent_temperature_max",
+    "apparent_temperature_min",
+    "precipitation_sum",
+    "wind_speed_10m_max",
+    "relative_humidity_2m_max",
+)
+
+DAILY_ALL_KEYS = DAILY_NUMERIC_KEYS + ("weather_code",)
+
+
+def _row(date, *, tmax, tmin, amax, amin, precip, wind, humidity, code):
+    return {
+        "date": date,
+        "temperature_2m_max": tmax,
+        "temperature_2m_min": tmin,
+        "apparent_temperature_max": amax,
+        "apparent_temperature_min": amin,
+        "precipitation_sum": precip,
+        "wind_speed_10m_max": wind,
+        "relative_humidity_2m_max": humidity,
+        "weather_code": code,
+    }
+
+
+def _payload(rows):
+    daily = {"time": [row["date"] for row in rows]}
+    for key in DAILY_ALL_KEYS:
+        daily[key] = [row[key] for row in rows]
+    return {"daily": daily}
+
+
+_ROW_YESTERDAY = _row("2026-12-16", tmax=18.0, tmin=9.0, amax=18.5, amin=9.5,
+                      precip=0.0, wind=12.0, humidity=55.0, code=0)
+_ROW_TODAY = _row("2026-12-17", tmax=20.0, tmin=11.0, amax=21.0, amin=11.5,
+                  precip=0.0, wind=15.0, humidity=60.0, code=1)
+_ROW_TOMORROW = _row("2026-12-18", tmax=22.0, tmin=13.0, amax=23.0, amin=13.5,
+                     precip=2.5, wind=18.0, humidity=70.0, code=61)
+
+
+def _three_day_payload():
+    return _payload([_ROW_YESTERDAY, _ROW_TODAY, _ROW_TOMORROW])
+
+
+# --------------------------------------------------------------------------- 解析归一
+
+
+def test_parse_forecast_normalizes_today_tomorrow_and_yesterday():
+    forecast = ws_forecast.parse_forecast(_three_day_payload(), past_days=1)
+    assert forecast is not None
+    assert isinstance(forecast, ws_forecast.Forecast)
+    assert forecast.today.date == "2026-12-17"
+    assert forecast.tomorrow.date == "2026-12-18"
+    assert forecast.yesterday is not None and forecast.yesterday.date == "2026-12-16"
+    assert forecast.today.temp_max == pytest.approx(20.0)
+    assert forecast.today.temp_min == pytest.approx(11.0)
+    assert forecast.today.apparent_max == pytest.approx(21.0)
+    assert forecast.today.apparent_min == pytest.approx(11.5)
+    assert forecast.today.precipitation_mm == pytest.approx(0.0)
+    assert forecast.today.wind_max_kmh == pytest.approx(15.0)
+    assert forecast.today.humidity_max == pytest.approx(60.0)
+    assert forecast.today.weather_code == 1
+    assert forecast.today.is_grey is False
+    assert forecast.tomorrow.weather_code == 61
+    assert forecast.tomorrow.is_grey is True
+    assert forecast.delta_max == pytest.approx(2.0)
+    assert forecast.delta_min == pytest.approx(2.0)
+    assert forecast.overcast_streak_days == 0
+    assert type(forecast.today.temp_max) is float
+
+
+def test_parse_forecast_without_past_days_has_no_yesterday_and_no_deltas():
+    forecast = ws_forecast.parse_forecast(_three_day_payload(), past_days=0)
+    assert forecast is not None
+    assert forecast.today.date == "2026-12-16"
+    assert forecast.tomorrow.date == "2026-12-17"
+    assert forecast.yesterday is None
+    assert forecast.delta_max is None
+    assert forecast.delta_min is None
+    assert forecast.overcast_streak_days == 0
+
+
+def test_parse_forecast_counts_the_overcast_streak_backwards_only():
+    rows = [
+        _row("2026-12-14", tmax=20.0, tmin=12.0, amax=21.0, amin=12.5,
+             precip=0.0, wind=10.0, humidity=50.0, code=0),
+        _row("2026-12-15", tmax=18.0, tmin=11.0, amax=19.0, amin=11.5,
+             precip=5.0, wind=12.0, humidity=80.0, code=2),
+        _row("2026-12-16", tmax=17.0, tmin=10.0, amax=18.0, amin=10.5,
+             precip=0.0, wind=12.0, humidity=85.0, code=3),
+        _row("2026-12-17", tmax=16.0, tmin=9.0, amax=17.0, amin=9.5,
+             precip=0.0, wind=14.0, humidity=60.0, code=1),
+        _row("2026-12-18", tmax=18.0, tmin=10.0, amax=19.0, amin=10.5,
+             precip=0.0, wind=11.0, humidity=55.0, code=0),
+    ]
+    forecast = ws_forecast.parse_forecast(_payload(rows), past_days=3)
+    assert forecast is not None
+    assert forecast.today.date == "2026-12-17"
+    assert forecast.tomorrow.date == "2026-12-18"
+    assert forecast.yesterday.date == "2026-12-16"
+    assert forecast.overcast_streak_days == 2
+    assert forecast.delta_max == pytest.approx(-1.0)
+    assert forecast.delta_min == pytest.approx(-1.0)
+
+
+def test_overcast_code_set_and_constants():
+    for code in (0, 1, 2):
+        assert code not in ws_forecast.OVERCAST_CODES
+    for code in (3, 45, 48, 61, 65, 71, 75, 80, 82, 95, 96, 99):
+        assert code in ws_forecast.OVERCAST_CODES
+    assert ws_forecast.GREY_PRECIPITATION_MM == 1.0
+    assert ws_forecast.MAX_PAST_DAYS == 16
+    assert (ws_forecast.WEATHER_CODE_MIN, ws_forecast.WEATHER_CODE_MAX) == (0, 99)
+
+
+def test_is_grey_boundaries_are_deterministic():
+    assert ws_forecast.is_grey(0, 1.0) is True
+    assert ws_forecast.is_grey(0, 0.99) is False
+    assert ws_forecast.is_grey(0, 0.0) is False
+    assert ws_forecast.is_grey(3, 0.0) is True
+    assert ws_forecast.is_grey(2, 0.0) is False
+    assert ws_forecast.is_grey(1, 0.0) is False
+    assert ws_forecast.is_grey(95, 0.0) is True
+    assert ws_forecast.is_grey(True, 0.0) is False
+    assert ws_forecast.is_grey("3", 0.0) is False
+    assert ws_forecast.is_grey(0, "1.0") is False
+    assert ws_forecast.is_grey(0, float("nan")) is False
+    assert ws_forecast.is_grey(0, float("inf")) is False
+    assert ws_forecast.is_grey(0, None) is False
+    assert ws_forecast.is_grey(None, 0.0) is False
+
+
+def test_parse_forecast_grey_boundary_comes_from_precipitation_threshold():
+    payload = _payload([
+        _row("2026-12-16", tmax=18.0, tmin=9.0, amax=18.5, amin=9.5,
+             precip=1.0, wind=12.0, humidity=55.0, code=0),
+        _row("2026-12-17", tmax=20.0, tmin=11.0, amax=21.0, amin=11.5,
+             precip=0.99, wind=15.0, humidity=60.0, code=0),
+        _row("2026-12-18", tmax=22.0, tmin=13.0, amax=23.0, amin=13.5,
+             precip=0.0, wind=18.0, humidity=70.0, code=2),
+    ])
+    forecast = ws_forecast.parse_forecast(payload, past_days=1)
+    assert forecast is not None
+    assert forecast.yesterday.is_grey is True
+    assert forecast.today.is_grey is False
+    assert forecast.tomorrow.is_grey is False
+    assert forecast.overcast_streak_days == 1
+
+
+@pytest.mark.parametrize("key", DAILY_ALL_KEYS + ("time",))
+def test_parse_forecast_rejects_missing_daily_fields(key):
+    payload = _three_day_payload()
+    payload["daily"].pop(key)
+    assert ws_forecast.parse_forecast(payload, past_days=1) is None
+
+
+@pytest.mark.parametrize("key", DAILY_ALL_KEYS)
+def test_parse_forecast_rejects_arrays_of_the_wrong_length(key):
+    payload = _three_day_payload()
+    daily = payload["daily"]
+    values = list(daily[key])
+    daily[key] = values[:2]
+    assert ws_forecast.parse_forecast(payload, past_days=1) is None
+    daily[key] = values + [values[0]]
+    assert ws_forecast.parse_forecast(payload, past_days=1) is None
+
+
+@pytest.mark.parametrize("key,value", [
+    ("temperature_2m_max", "20"),
+    ("temperature_2m_max", True),
+    ("precipitation_sum", None),
+    ("wind_speed_10m_max", [1]),
+    ("relative_humidity_2m_max", {"x": 1}),
+    ("weather_code", 61.0),
+    ("weather_code", True),
+    ("weather_code", "61"),
+    ("weather_code", 100),
+    ("weather_code", -1),
+])
+def test_parse_forecast_rejects_illegal_types(key, value):
+    payload = _three_day_payload()
+    payload["daily"][key][1] = value
+    assert ws_forecast.parse_forecast(payload, past_days=1) is None
+
+
+@pytest.mark.parametrize("key", DAILY_NUMERIC_KEYS)
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_parse_forecast_rejects_non_finite_numbers(key, value):
+    payload = _three_day_payload()
+    payload["daily"][key][1] = value
+    assert ws_forecast.parse_forecast(payload, past_days=1) is None
+
+
+@pytest.mark.parametrize("bad_date", [
+    "2026-13-17",
+    "2026-00-17",
+    "2026-12-32",
+    "2026/12/17",
+    "20261217",
+    "2026-12-17 ",
+    "26-12-17",
+    "２０２６-１２-１７",
+    "",
+    20261217,
+    None,
+    True,
+    ["2026-12-17"],
+])
+def test_parse_forecast_rejects_invalid_dates(bad_date):
+    payload = _three_day_payload()
+    payload["daily"]["time"][1] = bad_date
+    assert ws_forecast.parse_forecast(payload, past_days=1) is None
+
+
+@pytest.mark.parametrize("past_days", [-1, 2, 3, 16, 17, 100, True, 1.0, "1", None, [1]])
+def test_parse_forecast_rejects_out_of_range_past_days(past_days):
+    assert ws_forecast.parse_forecast(_three_day_payload(), past_days=past_days) is None
+
+
+@pytest.mark.parametrize("payload", [
+    None,
+    [],
+    "daily",
+    5,
+    3.5,
+    True,
+    object(),
+    {},
+    {"daily": None},
+    {"daily": []},
+    {"daily": "text"},
+    {"daily": {"time": []}},
+])
+def test_parse_forecast_rejects_non_dict_or_empty_payloads(payload):
+    assert ws_forecast.parse_forecast(payload, past_days=1) is None
+
+
+def test_parse_forecast_never_raises_on_hostile_input():
+    class _ExplodingMapping(dict):
+        def get(self, *args, **kwargs):
+            raise RuntimeError("boom")
+
+    class _ExplodingList(list):
+        def __len__(self):
+            raise RuntimeError("boom")
+
+    assert ws_forecast.parse_forecast(_ExplodingMapping(daily={}), past_days=1) is None
+    payload = _three_day_payload()
+    payload["daily"]["time"] = _ExplodingList(payload["daily"]["time"])
+    assert ws_forecast.parse_forecast(payload, past_days=1) is None
+
+
+def test_parse_forecast_accepts_alternative_field_names():
+    payload = _three_day_payload()
+    daily = payload["daily"]
+    daily["windspeed_10m_max"] = daily.pop("wind_speed_10m_max")
+    daily["weathercode"] = daily.pop("weather_code")
+    forecast = ws_forecast.parse_forecast(payload, past_days=1)
+    assert forecast is not None
+    assert forecast.today.wind_max_kmh == pytest.approx(15.0)
+    assert forecast.today.weather_code == 1
+
+
+# --------------------------------------------------------------------------- 四类异动判定
+
+
+def _facts(**overrides):
+    values = {
+        "date": "2026-12-17",
+        "temp_max": 20.0,
+        "temp_min": 11.0,
+        "apparent_max": 21.0,
+        "apparent_min": 11.5,
+        "precipitation_mm": 0.0,
+        "wind_max_kmh": 15.0,
+        "humidity_max": 60.0,
+        "weather_code": 0,
+        "is_grey": False,
+    }
+    values.update(overrides)
+    return ws_forecast.DayFacts(**values)
+
+
+def _forecast(**overrides):
+    values = {
+        "today": _facts(),
+        "tomorrow": _facts(date="2026-12-18"),
+        "yesterday": _facts(date="2026-12-16"),
+        "overcast_streak_days": 0,
+        "delta_max": 0.0,
+        "delta_min": 0.0,
+    }
+    values.update(overrides)
+    return ws_forecast.Forecast(**values)
+
+
+def _stub(**attributes):
+    return type("Stub", (), attributes)()
+
+
+def test_detect_is_silent_for_ordinary_weather():
+    assert ws_rules.detect(_forecast(), ws_params.DEFAULTS) == ()
+
+
+def test_cliff_drop_is_detected_at_the_threshold():
+    found = ws_rules.detect(_forecast(delta_max=-8.0, delta_min=-2.0), ws_params.DEFAULTS)
+    assert [anomaly.kind for anomaly in found] == ["cliff_drop"]
+    anomaly = found[0]
+    assert anomaly.cooldown_label == "weather:cliff_drop"
+    assert "用户所在地" in anomaly.fact
+    assert len(anomaly.fact) <= ws_rules.FACT_MAX_CHARS
+
+
+def test_cliff_drop_just_below_the_threshold_is_silent():
+    assert ws_rules.detect(_forecast(delta_max=-7.9, delta_min=-2.0), ws_params.DEFAULTS) == ()
+
+
+def test_cliff_rise_is_detected_at_the_threshold():
+    found = ws_rules.detect(_forecast(delta_max=2.0, delta_min=8.0), ws_params.DEFAULTS)
+    assert [anomaly.kind for anomaly in found] == ["cliff_rise"]
+    assert ws_rules.detect(_forecast(delta_max=2.0, delta_min=7.9), ws_params.DEFAULTS) == ()
+
+
+def test_cliff_drop_and_rise_can_coexist():
+    found = ws_rules.detect(_forecast(delta_max=-8.0, delta_min=8.0), ws_params.DEFAULTS)
+    assert [anomaly.kind for anomaly in found] == ["cliff_drop", "cliff_rise"]
+
+
+def test_feels_like_gap_is_detected_in_both_directions():
+    hot = _forecast(today=_facts(apparent_max=25.0))
+    assert [anomaly.kind for anomaly in ws_rules.detect(hot, ws_params.DEFAULTS)] == ["feels_gap"]
+    cold = _forecast(today=_facts(apparent_min=6.0))
+    assert [anomaly.kind for anomaly in ws_rules.detect(cold, ws_params.DEFAULTS)] == ["feels_gap"]
+    assert ws_rules.detect(_forecast(today=_facts(apparent_max=24.9)), ws_params.DEFAULTS) == ()
+
+
+def test_severe_weather_is_detected_by_code_rain_and_wind():
+    by_code = _forecast(today=_facts(weather_code=95, is_grey=True))
+    by_rain = _forecast(today=_facts(precipitation_mm=25.0, is_grey=True))
+    by_wind = _forecast(today=_facts(wind_max_kmh=38.0))
+    for forecast in (by_code, by_rain, by_wind):
+        assert [anomaly.kind for anomaly in ws_rules.detect(forecast, ws_params.DEFAULTS)] == ["severe"]
+
+
+def test_severe_thresholds_are_exclusive_below_the_limit():
+    forecast = _forecast(today=_facts(weather_code=61, precipitation_mm=24.9,
+                                      wind_max_kmh=37.9, is_grey=True))
+    assert ws_rules.detect(forecast, ws_params.DEFAULTS) == ()
+
+
+def test_clearing_after_a_long_grey_streak_is_detected():
+    found = ws_rules.detect(_forecast(overcast_streak_days=3), ws_params.DEFAULTS)
+    assert [anomaly.kind for anomaly in found] == ["clearing"]
+
+
+def test_clearing_needs_enough_grey_days_and_a_clear_today():
+    assert ws_rules.detect(_forecast(overcast_streak_days=2), ws_params.DEFAULTS) == ()
+    grey_today = _forecast(overcast_streak_days=3, today=_facts(is_grey=True))
+    assert ws_rules.detect(grey_today, ws_params.DEFAULTS) == ()
+
+
+def test_thresholds_come_from_params():
+    cliff = _forecast(delta_max=-6.0, delta_min=-6.0)
+    assert ws_rules.detect(cliff, ws_params.DEFAULTS) == ()
+    assert [anomaly.kind for anomaly in
+            ws_rules.detect(cliff, replace(ws_params.DEFAULTS, cliff_delta_celsius=5))] == ["cliff_drop"]
+
+    gap = _forecast(today=_facts(apparent_max=23.0))
+    assert ws_rules.detect(gap, ws_params.DEFAULTS) == ()
+    assert [anomaly.kind for anomaly in
+            ws_rules.detect(gap, replace(ws_params.DEFAULTS, feels_like_gap_celsius=3))] == ["feels_gap"]
+
+    rain = _forecast(today=_facts(precipitation_mm=10.0, is_grey=True))
+    assert ws_rules.detect(rain, ws_params.DEFAULTS) == ()
+    assert [anomaly.kind for anomaly in
+            ws_rules.detect(rain, replace(ws_params.DEFAULTS, severe_precipitation_mm=10))] == ["severe"]
+
+    wind = _forecast(today=_facts(wind_max_kmh=20.0))
+    assert ws_rules.detect(wind, ws_params.DEFAULTS) == ()
+    assert [anomaly.kind for anomaly in
+            ws_rules.detect(wind, replace(ws_params.DEFAULTS, strong_wind_kmh=20))] == ["severe"]
+
+    codes = _forecast(today=_facts(weather_code=3, is_grey=True))
+    assert ws_rules.detect(codes, ws_params.DEFAULTS) == ()
+    assert [anomaly.kind for anomaly in
+            ws_rules.detect(codes, replace(ws_params.DEFAULTS, severe_weather_codes=(3,)))] == ["severe"]
+
+    streak = _forecast(overcast_streak_days=1)
+    assert ws_rules.detect(streak, ws_params.DEFAULTS) == ()
+    assert [anomaly.kind for anomaly in
+            ws_rules.detect(streak, replace(ws_params.DEFAULTS, overcast_streak_days=1))] == ["clearing"]
+
+
+def test_detect_degrades_to_silence_for_missing_or_broken_input():
+    assert ws_rules.detect(None, ws_params.DEFAULTS) == ()
+    assert ws_rules.detect(object(), ws_params.DEFAULTS) == ()
+    assert ws_rules.detect("forecast", ws_params.DEFAULTS) == ()
+    assert ws_rules.detect(_forecast(), None) == ()
+    assert ws_rules.detect(_forecast(), object()) == ()
+    assert ws_rules.detect(_stub(today=None, tomorrow=None, overcast_streak_days=0,
+                                 delta_max=0.0, delta_min=0.0), ws_params.DEFAULTS) == ()
+    assert ws_rules.detect(_stub(today=_facts(), tomorrow=None, overcast_streak_days=0,
+                                 delta_max=0.0, delta_min=0.0), ws_params.DEFAULTS) == ()
+    assert ws_rules.detect(_stub(today=_facts(), tomorrow=_facts(date="2026-12-18"),
+                                 overcast_streak_days=0, delta_max="cold", delta_min=0.0),
+                           ws_params.DEFAULTS) == ()
+    assert ws_rules.detect(_stub(today=_facts(), tomorrow=_facts(date="2026-12-18"),
+                                 overcast_streak_days=-1, delta_max=0.0, delta_min=0.0),
+                           ws_params.DEFAULTS) == ()
+    assert ws_rules.detect(_stub(today=_facts(), tomorrow=_facts(date="2026-12-18"),
+                                 overcast_streak_days=0), ws_params.DEFAULTS) == ()
+
+
+def test_anomaly_kinds_are_stable_identifiers():
+    assert ws_rules.KINDS == ("cliff_drop", "cliff_rise", "feels_gap", "severe", "clearing")
+    for kind in ws_rules.KINDS:
+        anomaly = ws_rules.Anomaly(kind=kind, cooldown_label=ws_rules.cooldown_label_for(kind),
+                                   fact="客观事实")
+        assert anomaly.kind == kind
+        assert anomaly.cooldown_label == f"weather:{kind}"
+
+
+# --------------------------------------------------------------------------- 文本与载荷
+
+
+BANNED_FICTION_PHRASES = (
+    "我",
+    "你",
+    "我这边",
+    "我推开窗",
+    "窗外",
+    "刚忙完",
+    "做噩梦",
+    "今天好累",
+    "刚洗漱",
+    "好冷",
+    "好热",
+    "我觉得",
+    "抱抱",
+)
+
+
+def _cliff_anomaly():
+    return ws_rules.detect(_forecast(delta_max=-8.0, delta_min=-2.0), ws_params.DEFAULTS)[0]
+
+
+def test_anomaly_block_carries_objective_facts_and_the_guard_only():
+    anomaly = _cliff_anomaly()
+    block = ws_rules.anomaly_block(anomaly)
+    assert block
+    assert anomaly.fact in block
+    assert "用户所在地" in block
+    assert "护栏" in block
+    for phrase in BANNED_FICTION_PHRASES:
+        assert phrase not in block, phrase
+    assert len(block) <= 400
+
+
+def test_anomaly_block_stays_silent_without_a_valid_anomaly():
+    assert ws_rules.anomaly_block(None) == ""
+    assert ws_rules.anomaly_block("cliff_drop") == ""
+    assert ws_rules.anomaly_block(_stub(kind="cliff_drop", fact="客观事实")) == ""
+    assert ws_rules.anomaly_block(
+        ws_rules.Anomaly(kind="cliff_drop", cooldown_label="weather:cliff_drop", fact="   ")) == ""
+
+
+def test_on_demand_block_summarises_today_and_tomorrow_only():
+    forecast = _forecast()
+    block = ws_rules.on_demand_block(forecast)
+    assert ws_rules.ON_DEMAND_GUARD in block
+    assert "无关则直接忽略" in block
+    assert "不沉淀进长期历史" in block
+    assert "今日" in block and "明日" in block
+    assert forecast.today.date in block
+    assert forecast.tomorrow.date in block
+    assert forecast.yesterday.date not in block
+    for phrase in BANNED_FICTION_PHRASES:
+        assert phrase not in block, phrase
+    assert len(block) <= 1000
+
+
+def test_on_demand_block_stays_silent_without_valid_weather():
+    assert ws_rules.on_demand_block(None) == ""
+    assert ws_rules.on_demand_block(object()) == ""
+    assert ws_rules.on_demand_block("forecast") == ""
+    assert ws_rules.on_demand_block(_stub(today=None, tomorrow=None, overcast_streak_days=0,
+                                          delta_max=None, delta_min=None)) == ""
+
+
+def test_summary_text_reports_objective_state():
+    forecast = _forecast()
+    text = ws_rules.summary_text(forecast, ())
+    assert "今日" in text and "明日" in text
+    assert "当前异动：无" in text
+    assert ws_rules.summary_text(None, ()) == "气象状态：暂无有效客观气象数据"
+    assert ws_rules.summary_text(object(), None) == "气象状态：暂无有效客观气象数据"
+    anomaly = _cliff_anomaly()
+    assert anomaly.fact in ws_rules.summary_text(forecast, (anomaly,))
+
+
+def test_spark_payload_is_a_pure_json_signal_with_a_bounded_cooldown_label():
+    anomaly = _cliff_anomaly()
+    payload = ws_rules.spark_payload(anomaly, now=NOW)
+    assert isinstance(payload, dict)
+    assert json.loads(json.dumps(payload)) == payload
+    for key in ("signal", "source", "kind", "fact", "cooldown_label",
+                "ttl_seconds", "generated_at", "expires_at", "timeliness"):
+        assert key in payload
+    assert payload["signal"] == ws_rules.SIGNAL_NAME == "spark_signal"
+    assert payload["source"] == ws_rules.SOURCE_NAME == MOD_NAME
+    assert payload["kind"] == "cliff_drop"
+    assert payload["fact"] == anomaly.fact
+    assert payload["cooldown_label"] == anomaly.cooldown_label
+    assert 0 < len(payload["cooldown_label"]) <= ws_rules.LABEL_MAX_CHARS == 40
+    assert payload["cooldown_label"].isprintable()
+    assert payload["ttl_seconds"] == ws_rules.DEFAULT_SPARK_TTL_SECONDS
+    assert payload["generated_at"] == NOW
+    assert payload["expires_at"] == NOW + ws_rules.DEFAULT_SPARK_TTL_SECONDS
+    assert "有效" in payload["timeliness"]
+    for value in payload.values():
+        assert value is None or isinstance(value, (str, int, float, bool, list, dict))
+
+    without_clock = ws_rules.spark_payload(anomaly)
+    assert without_clock["generated_at"] is None
+    assert without_clock["expires_at"] is None
+
+
+def test_spark_payload_stays_empty_without_a_valid_anomaly():
+    assert ws_rules.spark_payload(None) == {}
+    assert ws_rules.spark_payload("cliff_drop") == {}
+    assert ws_rules.spark_payload(ws_rules.Anomaly(kind="x", cooldown_label="y", fact="")) == {}
+
+
+def test_cooldown_labels_are_stable_printable_and_bounded():
+    assert ws_rules.COOLDOWN_LABEL_PREFIX == "weather:"
+    for kind in ws_rules.KINDS:
+        label = ws_rules.cooldown_label_for(kind)
+        assert label == f"weather:{kind}"
+        assert 0 < len(label) <= ws_rules.LABEL_MAX_CHARS
+        assert label.isprintable()
+    dirty = ws_rules.cooldown_label_for("x" * 100 + "\n\x00bad")
+    assert len(dirty) == ws_rules.LABEL_MAX_CHARS
+    assert dirty.isprintable()
+    assert "\n" not in dirty and "\x00" not in dirty
+
+
+def test_facts_are_clipped_to_the_documented_limit():
+    anomaly = ws_rules.Anomaly(kind="cliff_drop", cooldown_label="weather:cliff_drop",
+                               fact="气" * 500)
+    assert len(anomaly.fact) == ws_rules.FACT_MAX_CHARS
+    assert len(ws_rules.anomaly_block(anomaly)) <= 400
+
+
+def test_weather_type_only_reports_objective_types():
+    assert ws_rules.weather_type(0) == "晴"
+    assert ws_rules.weather_type(95) == "雷暴"
+    assert ws_rules.weather_type(7).startswith("天气代码")
+    assert ws_rules.weather_type("3") == ""
+    assert ws_rules.weather_type(True) == ""
+    assert ws_rules.weather_type(None) == ""
+
+
+# --------------------------------------------------------------------------- Stage 2 源码纪律
+
+
+def test_stage2_modules_are_pure_and_free_of_proactive_delivery_paths():
+    forbidden_roots = {"app", "logging", "socket", "urllib", "http", "requests",
+                       "yaml", "os", "pathlib", "time", "random"}
+    forbidden_calls = {"open", "print", "eval", "exec", "__import__"}
+    for name in ("forecast.py", "rules.py"):
+        path = PACKAGE / name
+        assert path.is_file(), name
+        source = path.read_text(encoding="utf-8")
+        lowered = source.lower()
+        for word in FORBIDDEN_WORDS:
+            assert word not in lowered, name
+        for forbidden in FORBIDDEN_CALLABLES:
+            assert forbidden not in lowered, name
+        tree = ast.parse(source, filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                if isinstance(node, ast.ImportFrom) and node.level:
+                    continue
+                for imported in _imported_roots(node):
+                    root = imported.split(".")[0]
+                    assert root != "app", name
+                    assert root not in forbidden_roots, name
+                    if imported.startswith("mods."):
+                        assert imported == "mods.weather_sense" \
+                            or imported.startswith("mods.weather_sense."), name
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                assert node.name not in FORBIDDEN_CALLABLES, name
+            elif isinstance(node, ast.Attribute):
+                assert node.attr not in FORBIDDEN_CALLABLES, name
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                assert node.func.id not in forbidden_calls, name
