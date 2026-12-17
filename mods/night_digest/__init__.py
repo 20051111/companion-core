@@ -42,7 +42,7 @@ from .window import select_batch
 logger = logging.getLogger(__name__)
 
 __all__ = (
-    "ALIAS_COMMAND_NAME", "COMMAND_NAME", "COMMAND_NAMES", "MOD_NAME", "USAGE",
+    "COMMAND_NAME", "COMMAND_NAMES", "MOD_NAME", "USAGE",
     "bind_background_client_factory", "bind_commands",
     "bind_fast_worker", "bind_peer", "bind_view", "clear_digest_cards", "dynamic_blocks",
     "exposed_state", "find_repo_root", "on_event", "on_process_start", "on_process_stop",
@@ -50,14 +50,10 @@ __all__ = (
 )
 
 MOD_NAME = "night_digest"
-COMMAND_NAME = "/digest"  # 设计指定名称；宿主保留表可能拒绝，Mod 永不拥有它。
-# 降级别名：不与宿主保留表/内建命令/其它 Mod 冲突，匹配宿主 `/[A-Za-z0-9][A-Za-z0-9_.-]{0,31}`。
-ALIAS_COMMAND_NAME = "/night_digest"
-COMMAND_NAMES = (COMMAND_NAME, ALIAS_COMMAND_NAME)
-USAGE = (
-    f"{COMMAND_NAME} status | run"
-    f"（{COMMAND_NAME} 被宿主保留名拒绝时改用 {ALIAS_COMMAND_NAME} status | run）"
-)
+# 唯一命令名：宿主允许 Mod 注册的名字，匹配 `/[A-Za-z0-9][A-Za-z0-9_.-]{0,31}`，不在任何保留表内。
+COMMAND_NAME = "/night_digest"
+COMMAND_NAMES = (COMMAND_NAME,)
+USAGE = f"{COMMAND_NAME} status | run"
 _PENDING_TTL = 3600
 
 _view: object | None = None
@@ -321,27 +317,25 @@ def bind_background_client_factory(factory: object | None) -> None:
 
 
 def bind_commands(register: object) -> None:
-    """CC-03 管理员命令；权限与保留名校验由宿主负责，但拒绝绝不静默。
+    """CC-03 管理员命令；权限与名字校验由宿主负责，但拒绝绝不静默。
 
-    依次尝试设计指定名与降级别名，并逐次校验 ``register`` 的返回值：返回假值（宿主拒绝）
-    或抛异常的名字聚合成恰 1 条 WARNING（不逐名刷屏、不吞异常伪装成功）。两个名字都被拒时
-    仍只记 1 条 WARNING 且不向宿主抛异常，后台反刍照常工作。
+    只注册唯一命令名 ``/night_digest``：注册被接受（``register`` 返回真值）时不打任何日志；
+    返回假值（宿主拒绝）或抛异常时记恰 1 条 WARNING（异常时把异常类型与文本拼进同一条文案，
+    不额外打第二条日志），不向宿主抛异常，后台反刍照常工作。
     """
     if not callable(register):
         return
-    rejected: list[str] = []
-    for name in COMMAND_NAMES:
-        try:
-            accepted = register(name, _command, usage=USAGE)
-        except Exception:
-            rejected.append(name)
-            continue
-        if not accepted:
-            rejected.append(name)
-    if rejected:
+    detail = ""
+    try:
+        accepted = register(COMMAND_NAME, _command, usage=USAGE)
+    except Exception as exc:  # 宿主抛异常：仍只聚合为 1 条 WARNING，不向宿主抛出
+        accepted = False
+        detail = f" ({type(exc).__name__}: {exc})"
+    if not accepted:
         logger.warning(
-            "night_digest: host rejected command registration for %s; background operation continues",
-            "、".join(rejected),
+            "night_digest: host rejected command registration for %s%s; background operation continues",
+            COMMAND_NAME,
+            detail,
         )
 
 
