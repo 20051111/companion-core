@@ -1,5 +1,6 @@
 """CC-07: offline contract tests for the serial fast-worker executor."""
 
+import logging
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from threading import Barrier, Event, Lock, Thread, current_thread
 from time import monotonic
@@ -168,7 +169,7 @@ def test_invalid_priority_rejected_without_running_callback(queue):
     assert not called.is_set()
 
 
-@pytest.mark.parametrize('error_type', [ValueError, TimeoutError, SystemExit])
+@pytest.mark.parametrize('error_type', [ValueError, TimeoutError, SystemExit, KeyboardInterrupt])
 def test_failure_reaches_future_without_killing_worker(queue, error_type):
     error = error_type('fake worker failure')
 
@@ -218,6 +219,79 @@ def test_done_callback_system_exit_preserves_outcome_and_drains_queue(queue, fai
     queue.shutdown(wait=True)
     assert not worker.is_alive()
     assert queue.pending() == 0
+
+
+@pytest.mark.parametrize(
+    'timeout',
+    [float('nan'), float('inf'), float('-inf'), 10 ** 400, 0, -1, True, '5'],
+)
+def test_invalid_timeout_is_rejected_before_enqueueing(queue, timeout):
+    called = Event()
+    # A NaN/infinite budget would silently never expire (or break Lock.acquire), so it must be
+    # refused before anything is queued and without touching the worker.
+    with pytest.raises(ValueError):
+        queue.submit(called.set, timeout=timeout)
+    assert queue.pending() == 0
+    assert not called.is_set()
+    assert queue.submit(lambda: 'ok').result(timeout=_TIMEOUT) == 'ok'
+
+
+def test_idle_queue_starts_no_thread_and_logs_nothing(monkeypatch, caplog):
+    starts = []
+    monkeypatch.setattr(Thread, 'start', lambda thread: starts.append(thread))
+    caplog.set_level(logging.DEBUG)
+
+    executor = FastWorkerQueue()
+    assert not executor.closed
+    assert executor.pending() == 0
+    assert executor._thread is None
+    executor.shutdown(wait=True)  # nothing was ever accepted: no thread to join
+    assert executor.closed
+    assert starts == []
+    assert not caplog.records
+
+
+def test_executor_internal_failure_never_strands_accepted_tasks(queue, monkeypatch):
+    error = RuntimeError('fake executor defect')
+    original = queue._execute
+    seen = []
+
+    def flaky(task):
+        seen.append(task)
+        if len(seen) == 1:
+            raise error
+        original(task)
+
+    monkeypatch.setattr(queue, '_execute', flaky)
+    broken = queue.submit(lambda: 'never')
+    survivor = queue.submit(lambda: 'survived')
+    with pytest.raises(RuntimeError) as caught:
+        broken.result(timeout=_TIMEOUT)
+    assert caught.value is error
+    assert survivor.result(timeout=_TIMEOUT) == 'survived'
+    assert len(seen) == 2
+
+
+def test_shutdown_from_the_worker_thread_drains_accepted_tasks(queue):
+    entered, release = Event(), Event()
+
+    def shutdown_from_worker():
+        entered.set()
+        assert release.wait(_TIMEOUT)
+        # wait=True on the worker thread itself must never self-join.
+        queue.shutdown()
+        return current_thread()
+
+    first = queue.submit(shutdown_from_worker)
+    assert entered.wait(_TIMEOUT)
+    tail = queue.submit(lambda: 'tail')
+    release.set()
+    worker = first.result(timeout=_TIMEOUT)
+    assert worker is not current_thread()
+    assert tail.result(timeout=_TIMEOUT) == 'tail'
+    assert queue.closed
+    with pytest.raises(RuntimeError):
+        queue.submit(lambda: None)
 
 
 def test_execution_lock_wait_exhausts_task_timeout(queue):

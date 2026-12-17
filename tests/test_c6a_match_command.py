@@ -278,6 +278,41 @@ def test_preview_failure_is_isolated_without_echoing_payload(tmp_path, declare, 
     _assert_idle((alpha, beta))
 
 
+def test_preview_failure_logs_exactly_one_sanitized_record(tmp_path, declare, monkeypatch, caplog):
+    """Failure isolation still leaves one diagnosable line: command plus exception type only."""
+    caplog.set_level(logging.DEBUG)
+    alpha = declare("alpha", rules=(("weather", {"keywords": ("天气",), "carry_turns": 2}),))
+    host = _host(tmp_path)
+    secret = 'sk-' + 'r' * 32
+
+    def failing(self, text):
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr(RuleMatcher, "preview", failing)
+    caplog.clear()
+    reply = host.dispatch_mod_command("/match", f"test {secret}", is_admin=True)
+
+    assert reply == "规则测试失败，请稍后重试。"
+    assert secret not in reply
+    errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert errors[0].exc_info is None
+    message = errors[0].getMessage()
+    assert "RuntimeError" in message and secret not in message
+    _assert_idle((alpha,))
+
+
+@pytest.mark.parametrize("value", [1, 0, "yes", "", None])
+def test_non_boolean_admin_never_reaches_preview(tmp_path, declare, spy, value):
+    """Authorization is strict: only an exact True unlocks the host extension point."""
+    alpha = declare("alpha", rules=(("weather", {"keywords": ("天气",), "carry_turns": 2}),))
+    host = _host(tmp_path)
+
+    assert host.dispatch_mod_command("/match", _ARGUMENT, is_admin=value) is None
+    assert spy == []
+    _assert_idle((alpha,))
+
+
 @pytest.mark.parametrize("mode", ["disabled", "no-mods", "no-rules"])
 def test_idle_match_path_is_invisible_and_silent(tmp_path, declare, mode, spy, caplog):
     caplog.set_level(logging.DEBUG)
