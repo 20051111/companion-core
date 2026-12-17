@@ -450,6 +450,12 @@ class CompanionCore:
         self, ctx: BuiltContext | None, reply: str, *, media_refs: list[str] | None = None,
     ) -> str:
         """写入清洗后的助手回复并同步补记延后的访问统计，不检查取消。"""
+        return self._commit_reply(ctx, reply, media_refs=media_refs).text
+
+    def _commit_reply(
+        self, ctx: BuiltContext | None, reply: str, *, media_refs: list[str] | None = None,
+    ) -> RawMessage:
+        """返回本次追加的行，供协调器在交错提交时直接记录真实 ID。"""
         self._last_prompt = ctx
         if isinstance(reply, str):
             reply = self._finalize_reply(reply)
@@ -457,12 +463,12 @@ class CompanionCore:
 
     def _store_reply(
         self, ctx: BuiltContext | None, reply: str, *, media_refs: list[str] | None = None,
-    ) -> str:
+    ) -> RawMessage:
         """持久化已清洗的正文，写入成功后才补记访问统计。"""
         try:
             # C1 only exposes the landing slot: refs are forwarded untouched and validated
             # (including Base64 rejection) by RawLog before anything reaches the log file.
-            self.raw_log.append("assistant", reply, media_refs=media_refs)
+            row = self.raw_log.append("assistant", reply, media_refs=media_refs)
         except RawLogError as exc:
             raise CoreError(str(exc)) from exc
         if ctx is not None and ctx.recalled_ids:
@@ -470,11 +476,11 @@ class CompanionCore:
                 self.store.mark_accessed(list(ctx.recalled_ids), accessed_at=self._now())
             except StoreError:
                 logger.warning("deferred mark_accessed failed", exc_info=True)
-        return reply
+        return row
 
     def _generate_host_turn(
         self, request: HostTurnRequest, *, last_msg_id: int | None = None,
-        cancel: threading.Event | None = None,
+        cancel: threading.Event | None = None, excluded_user_ids: frozenset[int] = frozenset(),
     ) -> tuple[BuiltContext, str] | None:
         """只生成宿主回合；协调器在日志锁内复查取消后再提交。"""
         if cancel is not None and cancel.is_set():
@@ -482,8 +488,8 @@ class CompanionCore:
         if not isinstance(request, HostTurnRequest) or not (request.brief or request.pending_ids):
             raise CoreError("host turn requires a brief or pending message IDs")
         try:
-            ctx = self.context_builder.build_host_turn(
-                request, mark_accessed=False, last_msg_id=last_msg_id,
+            ctx = self.context_builder._build_host_turn(
+                request, mark_accessed=False, last_msg_id=last_msg_id, excluded_user_ids=excluded_user_ids,
             )
         except (RawLogError, ContextBuildError, RetrievalError, StoreError) as exc:
             raise CoreError(str(exc)) from exc
@@ -531,6 +537,13 @@ class CompanionCore:
         self, ctx: BuiltContext, reply: str, *, scene: str = "",
     ) -> "OutboundMessage":
         """整轮只落一条助手日志，出站拆条留给分发侧；护栏拒绝时零日志，由协调层记一条。"""
+        message, _ = self._commit_host_reply(ctx, reply, scene=scene)
+        return message
+
+    def _commit_host_reply(
+        self, ctx: BuiltContext, reply: str, *, scene: str,
+    ) -> tuple["OutboundMessage", int]:
+        """提交回执只在宿主内部使用，不向出站包裹添加日志字段。"""
         from app.mod_host import OutboundMessage
 
         # 宿主简报仅当次有效，不留在普通回合的提示词预览中。
@@ -540,8 +553,8 @@ class CompanionCore:
         if not split_bubbles(text):
             raise CoreError("host turn produced no valid bubbles")
         message = OutboundMessage(text=text, media=(), scene=scene)
-        self._store_reply(ctx, text)
-        return message
+        row = self._store_reply(ctx, text)
+        return message, row.msg_id
 
     def stats(self) -> dict[str, int]:
         try:

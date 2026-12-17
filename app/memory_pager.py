@@ -876,6 +876,18 @@ class MemoryPager:
         with self._paging_lock:
             return self._evict(force=force)
 
+    def _cursor_and_pending_floor(self) -> tuple[int, int]:
+        """Read the active cursor and the earliest unanswered input id.
+
+        A real store answers both in one query, so the closed state (no pending input) pays
+        no extra IO. A store double that predates the combined read keeps the old behaviour
+        and simply reports no floor.
+        """
+        reader = getattr(self._store, "get_active_cursor_and_pending_floor", None)
+        if callable(reader):
+            return reader()
+        return self._store.get_active_cursor(), 0
+
     def _evict(self, *, force: bool) -> EvictResult:
         if not force and not self.should_evict():
             return EvictResult(None, 0, (), (), True, "below_threshold", None)
@@ -885,11 +897,18 @@ class MemoryPager:
         except Exception as exc:
             logger.warning("pending memory drain failed before eviction: %s", exc)
 
-        cursor = self._store.get_active_cursor()
+        cursor, pending_floor = self._cursor_and_pending_floor()
         window = self._raw_log.active_window(cursor)
         cut = self.find_boundary(window)
         if cut is None:
             return EvictResult(None, 0, (), (), True, "no_boundary", None)
+        if pending_floor and cut.cut_msg_id >= pending_floor:
+            # C6b: an unanswered input must stay inside the active window. A catch-up request
+            # can only be built from rows that are still in that window, so advancing the
+            # cursor past the earliest unanswered row would make the backlog permanently
+            # unanswerable after a restart. Defer paging instead; nothing is written, archived
+            # or purified, and the next eviction retries once the backlog is answered.
+            return EvictResult(None, 0, (), (), True, "pending_floor", None)
 
         chunk = window[: cut.cut_index]
         try:

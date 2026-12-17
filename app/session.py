@@ -5,20 +5,27 @@ import logging
 import re
 import threading
 import time
+from bisect import bisect_left
+from collections import Counter, deque
 from collections.abc import Callable
+from concurrent.futures import Future
+from dataclasses import dataclass, field
 from typing import Any
 
 from app.capabilities import MEDIA_IN_AUDIO, declared_capabilities
 from app.core import CompanionCore, CoreError, sanitize_reply
+from app.host_turn import HostTurnRequest
 from app.media import (
     AUDIO_UNAVAILABLE_PLACEHOLDER, DIRECT_READ_AUDIO_MIMES, MediaCandidate, MediaError,
     MediaLibrary, MediaRejectionReason, audio_to_wav, gate_media,
 )
 from app.mod_host import PENDING_INBOX_KEY, OutboundMessage, TurnInfo
 from app.outbound_guard import is_sensitive_caption
+from app.rawlog import RawMessage
 
 logger = logging.getLogger(__name__)
 
+_PENDING_PROACTIVE_IDS = f"{PENDING_INBOX_KEY}.proactive_ids"
 SHORT_WINDOW_FACTOR = 0.5
 LONG_WINDOW_FACTOR = 2.0
 DEFAULT_WINDOW_FACTOR = 1.0
@@ -49,6 +56,43 @@ def compute_window(text: str, base_window: float) -> float:
     if stripped.endswith(ENDING_PUNCTUATION) or len(stripped) >= LONG_TEXT_THRESHOLD:
         return SHORT_WINDOW_FACTOR * base_window
     return DEFAULT_WINDOW_FACTOR * base_window
+
+
+class _InboxWriteError(Exception):
+    """State-store details must not reach logs or frontend error callbacks."""
+
+
+@dataclass(slots=True)
+class _ExpectedReply:
+    reply_id: int
+    digest: str
+    # Only an actual crossing needs a durable write-ahead reservation.
+    crossings: dict[int, int] | None = None
+
+
+@dataclass(slots=True)
+class _Submissions:
+    # _log_lock: only successful appends take a ticket. Keep IDs until their batch
+    # starts, including inputs whose notification has not even started yet.
+    issued: int = 0
+    logged: deque[int] = field(default_factory=deque)
+    # Worker only: reply ID -> (answered through, last input already on disk).
+    # Abort retires these provisional crossings along with the submission sequence.
+    late_replies: dict[int, tuple[int, int]] = field(default_factory=dict)
+    # _lock: callbacks may finish out of order, or recursively call submit/barrier.
+    active: Counter[int] = field(default_factory=Counter)
+    ready: dict[int, tuple[str, list[str] | None, int, str, int]] = field(default_factory=dict)
+    next_ticket: int = 1
+    flush_epoch: int = 0
+
+
+@dataclass(slots=True)
+class _HostJob:
+    request: HostTurnRequest
+    dispatch: Callable[[OutboundMessage], object] | None
+    future: Future[bool]
+    after_id: int
+    deadline: float
 
 
 class TurnCoordinator:
@@ -94,8 +138,15 @@ class TurnCoordinator:
         # message ID. They never enter raw_logs; they are forwarded to the context builder
         # through ``media_note`` and dropped once the turn that owns them has been prepared.
         self._notes: dict[int, str] = {}
-        self._pending_max = 0  # Watermark is the FIRST unreplied user ID, not the latest ID.
+        # Recovery starts at the first unanswered input. It can precede the gate:
+        # only denied rows enter _pending and become eligible for a live catch-up.
+        self._pending_max = 0
+        # Confirmed crossings: reply ID -> last answered input (0 for independent sends).
+        self._pending_crossings: dict[int, int] = {}
+        self._stored_markers: str | None = ""  # None means a write had an uncertain outcome.
+        self._submissions = _Submissions()
         self._buffer: list[tuple[str, list[str] | None, int]] = []
+        self._host_jobs: deque[_HostJob] = deque()
         self._lock = threading.Lock()
         # RawLog allocates IDs by reading then appending; never nest these locks.
         self._log_lock = threading.Lock()
@@ -127,54 +178,152 @@ class TurnCoordinator:
         this turn. It is never logged: it reaches the model through the context builder's
         ``media_note`` channel only, and only while media is enabled.
         """
-        with self._log_lock:
-            message = self._core.ingest_user(text, media)
-            if self._media_enabled():
-                # Queue the logged snapshot, never the caller's mutable, unfiltered list.
-                media = list(message.media_refs)
-        self._notify(self._on_user_message, "on_user_message", text)
+        caller = threading.get_ident()
         with self._lock:
-            if self._state == "IN_FLIGHT" and self._cancel is not None and not self._legacy:
-                self._cancel.set()
-            self._buffer.append((text, media, message.msg_id))
-            if media_note and self._media_enabled():
-                self._notes[message.msg_id] = media_note
-            self._deadline = time.monotonic() + (0.0 if self._legacy else compute_window(text, self._base_window))
-            if self._state == "IDLE":
-                self._state = "DEBOUNCING"
+            if self._stop:
+                return
+            queue = self._submissions
+            epoch = queue.flush_epoch
+            queue.active[caller] += 1
             self._idle.clear()
+        ticket = None
+        try:
+            with self._log_lock:
+                message = self._core.ingest_user(text, media)
+                if self._media_enabled():
+                    # Queue the logged snapshot, never the caller's mutable, unfiltered list.
+                    media = list(message.media_refs)
+                else:
+                    media_note = ""
+                queue.logged.append(message.msg_id)
+                queue.issued += 1
+                ticket = queue.issued
+            self._notify(self._on_user_message, "on_user_message", text)
+        finally:
+            with self._lock:
+                # Only abort retires the sequence. Close still drains every accepted ticket.
+                if queue is self._submissions:
+                    queue.active[caller] -= 1
+                    if not queue.active[caller]:
+                        del queue.active[caller]
+                    if ticket is not None:
+                        queue.ready[ticket] = (text, media, message.msg_id, media_note, epoch)
+                        self._publish_locked(queue)
+                    elif not (queue.active or self._buffer or self._host_jobs or self._cancel):
+                        self._idle.set()  # Ingest failed without taking a ticket.
+                        self._wakeup.set()  # A closing worker may be waiting for this submit.
+
+    def _publish_locked(self, queue: _Submissions) -> None:
+        if queue.next_ticket not in queue.ready:
+            return
+        if (
+            self._state == "IN_FLIGHT" and self._cancel is not None
+            and not self._legacy and not self._host_jobs and not self._stop
+        ):
+            self._cancel.set()
+        while queue.next_ticket in queue.ready:
+            text, media, msg_id, note, epoch = queue.ready.pop(queue.next_ticket)
+            queue.next_ticket += 1
+            self._buffer.append((text, media, msg_id))
+            if note:
+                self._notes[msg_id] = note
+        # The last published input owns the debounce window, even if notified first.
+        window = compute_window(text, self._base_window) if epoch == queue.flush_epoch else 0.0
+        self._deadline = time.monotonic() + window
+        if self._state == "IDLE":
+            self._state = "DEBOUNCING"
         self._wakeup.set()
+
+    def _enqueue_catchup(self, *, scene: str = "", dispatch=None) -> Future[bool]:
+        return self._enqueue_host("", scene, dispatch)
+
+    def _enqueue_proactive(self, brief: str, *, scene: str = "", dispatch=None) -> Future[bool]:
+        if type(brief) is not str or not brief.strip():
+            future: Future[bool] = Future()
+            future.set_result(False)
+            return future
+        return self._enqueue_host(brief, scene, dispatch)
+
+    def _enqueue_host(self, brief: str, scene: str, dispatch) -> Future[bool]:
+        future: Future[bool] = Future()
+        with self._lock:
+            # An empty catch-up must not fence a debounce batch or inhibit cancellation.
+            if (
+                not self._stop and (brief or self._pending) and type(scene) is str
+                and (dispatch is None or callable(dispatch))
+            ):
+                # Fence the preceding batch and its debounce window against later submits.
+                self._host_jobs.append(_HostJob(
+                    HostTurnRequest(brief=brief, scene=scene), dispatch, future,
+                    self._buffer[-1][2] if self._buffer else 0, self._deadline or 0.0,
+                ))
+                self._idle.clear()
+                self._wakeup.set()
+                return future
+        future.set_result(False)
+        return future
+
+    def _flush_locked(self) -> None:
+        self._submissions.flush_epoch += 1
+        self._deadline = time.monotonic()
+        for job in self._host_jobs:
+            job.deadline = self._deadline
 
     def flush(self) -> None:
         with self._lock:
-            if not self._buffer and self._state == "IDLE":
+            if not self._buffer and not self._submissions.active and self._state == "IDLE":
                 return
-            self._deadline = time.monotonic()
+            self._flush_locked()
         self._wakeup.set()
+
+    @staticmethod
+    def _reject_jobs(jobs: deque[_HostJob]) -> None:
+        # Future callbacks can re-enter the coordinator. Never resolve under a lock.
+        for job in jobs:
+            if job.future.set_running_or_notify_cancel():
+                job.future.set_result(False)
 
     def barrier(self, *, abort: bool = False) -> None:
         with self._lock:
-            self._deadline = time.monotonic()
+            notifying = threading.get_ident() in self._submissions.active
+            self._flush_locked()
             if abort:
+                self._submissions = _Submissions()
                 if self._cancel is not None:
                     self._cancel.set()
+                rejected, self._host_jobs = self._host_jobs, deque()
+                for _, _, msg_id in self._buffer:
+                    self._notes.pop(msg_id, None)
                 self._buffer.clear()
-                if self._state == "DEBOUNCING":
+                if self._cancel is None:
                     self._state = "IDLE"
                     self._idle.set()
         self._wakeup.set()
-        self._idle.wait()
+        if abort:
+            self._reject_jobs(rejected)
+        if not notifying and threading.current_thread() is not self._worker:
+            self._idle.wait()
 
     def close(self) -> None:
         with self._lock:
             self._stop = True
-            self._deadline = time.monotonic()
+            # A notification may itself call close. It must return to submit's
+            # finally before its ticket (and any ready successors) can be published.
+            notifying = threading.get_ident() in self._submissions.active
+            self._flush_locked()
+            rejected, self._host_jobs = self._host_jobs, deque()
+            if self._state == "HOST" and self._cancel is not None:
+                self._cancel.set()
+            if self._cancel is None and not self._buffer and not self._submissions.active:
+                self._idle.set()
         self._wakeup.set()
-        self._worker.join()
+        self._reject_jobs(rejected)
+        if not notifying and threading.current_thread() is not self._worker:
+            self._worker.join()
 
     def is_busy(self) -> bool:
         with self._lock:
-            return self._state != "IDLE" or bool(self._buffer)
+            return self._state != "IDLE" or bool(self._buffer or self._host_jobs or self._submissions.active)
 
     def _notify_lifecycle(self, name: str, *args: object) -> None:
         if self._lifecycle is not None:
@@ -188,33 +337,109 @@ class TurnCoordinator:
             get_state = getattr(getattr(self._core, "store", None), "get_state", None)
             if get_state is None or (level := int(get_state(PENDING_INBOX_KEY) or 0)) <= 0:
                 return
+            # Legacy bare IDs denote independent sends. A bounded crossing also
+            # records the answered prefix, even if the watermark itself is stale.
+            self._stored_markers = get_state(_PENDING_PROACTIVE_IDS) or ""
+            markers = {}
+            for token in self._stored_markers.split():
+                mid, sep, rest = token.partition(":")
+                boundary, reserved, digest = rest.partition(":")
+                if mid.isdecimal() and (not sep or boundary.isdecimal()):
+                    covered = int(boundary or 0)
+                    if covered < int(mid):
+                        markers[int(mid)] = (covered, digest if reserved else None)
             pending = {}
+            crossed = {}
+            floor = level
             for msg in reversed(self._core.raw_log.read_all()):
-                if msg.msg_id < level:
+                if msg.msg_id < floor:
                     break
-                # Independent media sends do not answer the gated user batch.
-                if msg.role == "assistant" and msg.media_refs:
-                    continue
+                if msg.role == "assistant":
+                    if msg.media_refs:
+                        continue
+                    if msg.msg_id in markers:
+                        covered, digest = markers[msg.msg_id]
+                        # An interrupted reservation is not a receipt. A different
+                        # ordinary reply may since have taken the predicted ID.
+                        if digest is not None and digest != self._reply_digest(msg.text):
+                            break
+                        floor = max(floor, covered + 1)
+                        crossed[msg.msg_id] = covered
+                        continue
                 if msg.role != "user":
                     break  # Never replay users across a completed reply.
                 pending[msg.msg_id] = (msg.text, list(msg.media_refs))
             self._pending = dict(reversed(pending.items()))
             self._pending_max = min(self._pending, default=0)
+            self._pending_crossings = {
+                mid: covered for mid, covered in crossed.items() if self._pending_max and mid > self._pending_max
+            }
+            if self._stored_markers != self._crossing_ids(self._pending_crossings) or floor > level:
+                self._save_pending()
         except Exception:
-            logger.warning("pending inbox watermark not restored", exc_info=True)
+            logger.warning("pending inbox watermark not restored")
 
-    def _save_pending(self) -> None:
+    @staticmethod
+    def _reply_digest(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _crossing_ids(crossings: dict[int, int]) -> str:
+        return " ".join(
+            f"{mid}:{covered}" if covered else str(mid)
+            for mid, covered in sorted(crossings.items())
+        )
+
+    def _write_inbox(self, key: str, value: str) -> None:
+        if key == _PENDING_PROACTIVE_IDS:
+            if self._stored_markers == value:
+                return
+            self._stored_markers = None
         try:
             set_state = getattr(getattr(self._core, "store", None), "set_state", None)
-            if set_state is not None:
-                set_state(PENDING_INBOX_KEY, str(self._pending_max))
-        except Exception:
-            logger.warning("pending inbox watermark not saved", exc_info=True)
+            if set_state is None:
+                return
+            set_state(key, value)
+        except (Exception, SystemExit):
+            raise _InboxWriteError from None
+        if key == _PENDING_PROACTIVE_IDS:
+            self._stored_markers = value
 
-    def _clear_pending(self) -> None:
-        self._pending.clear()
-        self._pending_max = 0
-        self._save_pending()
+    def _save_pending(self) -> None:
+        # Never expose a new floor without its crossings, or remove the last
+        # crossing before retiring the floor. Errors propagate to the turn owner.
+        markers = self._crossing_ids(self._pending_crossings)
+        if markers:
+            self._write_inbox(_PENDING_PROACTIVE_IDS, markers)
+        self._write_inbox(PENDING_INBOX_KEY, str(self._pending_max))
+        if not markers:
+            self._write_inbox(_PENDING_PROACTIVE_IDS, "")
+
+    def _persist_pending_change(self, *, report: bool = True) -> None:
+        """Retry only the snapshot, never the denial, append or in-memory ack."""
+        try:
+            self._save_pending()
+        except _InboxWriteError:
+            try:
+                self._save_pending()
+            except _InboxWriteError:
+                if report:
+                    logger.warning("pending inbox watermark not saved")
+            else:
+                if report:
+                    logger.warning("pending inbox watermark saved after retry")
+
+    def _ack_pending(self, pending_ids: tuple[int, ...], next_input: int) -> None:
+        """Retire only the covered snapshot, preserving any already logged suffix."""
+        with self._lock:
+            for msg_id in pending_ids:
+                self._pending.pop(msg_id, None)
+                self._notes.pop(msg_id, None)
+            self._pending_max = next_input or min(self._pending, default=0)
+        self._pending_crossings = {
+            mid: covered for mid, covered in self._pending_crossings.items()
+            if self._pending_max and mid > self._pending_max
+        }
 
     def _poll_outbound(self, cancel: threading.Event) -> None:
         try:
@@ -284,40 +509,250 @@ class TurnCoordinator:
     def _take_batch(self) -> list[tuple[str, list[str] | None, int]]:
         # Caller owns _lock. A legacy turn keeps the one-message boundary.
         count = 1 if self._legacy else len(self._buffer)
+        if self._host_jobs and not self._legacy:
+            boundary = self._host_jobs[0].after_id
+            count = sum(row[2] <= boundary for row in self._buffer)
         batch = self._buffer[:count]
         del self._buffer[:count]
         self._state = "IN_FLIGHT"
         return batch
 
+    def _can_track_ordinary_reply(self) -> bool:
+        # A gate alone does not imply a store or the private RawMessage contract.
+        # Probe capabilities only; failures inside a writer must still propagate.
+        if not callable(getattr(getattr(self._core, "store", None), "set_state", None)):
+            return False
+        if not callable(getattr(self._core, "_commit_reply", None)):
+            return False
+        log = getattr(self._core, "raw_log", None)
+        return (
+            callable(getattr(log, "max_msg_id", None)) and callable(getattr(log, "read_all", None))
+            and callable(getattr(self._core, "_finalize_reply", None))
+        )
+
+    def _prepare_receipt_locked(
+        self, queue: _Submissions, covered: int, reply: str, first: int,
+    ) -> _ExpectedReply:
+        reserved = self._core.raw_log.max_msg_id() + 1
+        digest = self._reply_digest(self._core._finalize_reply(reply, log_rejection=False))
+        if covered and not first:
+            # Any reply covering backlog without a suffix needs proof, but no marker.
+            return _ExpectedReply(reserved, digest)
+
+        # Keep the OLD floor until append is confirmed. For a first independent
+        # send there is no floor yet, so publish the logged suffix before append.
+        # Include earlier ordinary replies that also overtook this same suffix.
+        crossings = dict(self._pending_crossings)
+        crossings.update((mid, bound) for mid, (bound, _) in queue.late_replies.items())
+        marker = f"{reserved}:{covered}:{digest}"
+        try:
+            self._write_inbox(_PENDING_PROACTIVE_IDS, f"{self._crossing_ids(crossings)} {marker}".lstrip())
+            self._write_inbox(PENDING_INBOX_KEY, str(self._pending_max or first))
+        except _InboxWriteError:
+            # The store may have raised after writing either key.
+            self._save_pending()
+            raise
+        crossings[reserved] = covered
+        return _ExpectedReply(reserved, digest, crossings)
+
+    def _matches_reply(self, row: RawMessage, expected: _ExpectedReply) -> bool:
+        return (
+            row.msg_id == expected.reply_id and row.role == "assistant"
+            and not row.media_refs and self._reply_digest(row.text) == expected.digest
+        )
+
+    def _verify_failed_append_locked(self, expected: _ExpectedReply) -> bool:
+        # fsync can raise after the complete row became visible. Never scan on
+        # success or replace the original exception with a verification failure.
+        try:
+            rows = self._core.raw_log.read_all()
+            if rows and self._matches_reply(rows[-1], expected):
+                return True
+        except (Exception, SystemExit):
+            return False  # Leave any reservation for restart-time verification.
+        if expected.crossings is not None:
+            self._persist_pending_change(report=False)  # Roll back only a real reservation.
+        return False
+
+    def _recover_late_reply_locked(self, queue: _Submissions, covered: int, reply: str) -> None:
+        # Polling can append media after the last input or confirmed ordinary
+        # reply. Reconstruct that suffix only on failure, under the same log lock.
+        last_input = queue.logged[-1]
+        anchor = max(last_input, max(queue.late_replies, default=0))
+        try:
+            rows = self._core.raw_log.read_all()
+            start = bisect_left(rows, anchor, key=lambda row: row.msg_id)
+            if start >= len(rows) - 1 or rows[start].msg_id != anchor:
+                return
+            if anchor == last_input:
+                if rows[start].role != "user":
+                    return
+            elif rows[start].role != "assistant" or rows[start].media_refs:
+                return
+
+            # Never infer the expected ID from the candidate itself or skip an
+            # unknown ordinary reply. Media advances the ID, not the coverage.
+            reply_id = anchor + 1
+            for index in range(start + 1, len(rows) - 1):
+                row = rows[index]
+                if row.msg_id != reply_id or row.role != "assistant" or not row.media_refs:
+                    return
+                reply_id += 1
+            text = self._core._finalize_reply(reply, log_rejection=False)
+            expected = _ExpectedReply(reply_id, self._reply_digest(text))
+            verified = self._matches_reply(rows[-1], expected)
+        except (Exception, SystemExit):
+            return  # Preserve the original commit error even if cleanup fails.
+        if verified:
+            queue.late_replies[reply_id] = (covered, last_input)
+
+    def _commit_with_inbox(
+        self, queue: _Submissions, ctx, reply: str, covered: int, pending_ids: tuple[int, ...],
+        *, host: HostTurnRequest | None = None, cancel: threading.Event | None = None,
+    ) -> OutboundMessage | str | None:
+        """Serialize reservation and append; acknowledge only a real log receipt.
+
+        A host crossing starts a durable chain. While draining that chain, an
+        ordinary reply can itself overtake another input and must carry its own
+        coverage bound. Unrelated ordinary turns still only use in-memory tickets.
+        """
+        committed = verified = False
+        protected = self._gate is not None and (host is not None or bool(self._pending_max))
+        first = 0
+        expected = None
+        try:
+            with self._log_lock:
+                if cancel is not None and cancel.is_set():
+                    return None
+                track_reply = (
+                    self._gate is not None and bool(queue.logged or self._pending_max)
+                    and (host is not None or self._can_track_ordinary_reply())
+                )
+                if protected and track_reply:
+                    first = queue.logged[0] if queue.logged else 0
+                    expected = self._prepare_receipt_locked(queue, covered, reply, first)
+                if cancel is not None and cancel.is_set():
+                    if expected is not None and expected.crossings is not None:
+                        self._save_pending()
+                    return None
+                try:
+                    if host is not None:
+                        result, reply_id = self._core._commit_host_reply(ctx, reply, scene=host.scene)
+                    elif track_reply:
+                        row = self._core._commit_reply(ctx, reply)
+                        result, reply_id = row.text, row.msg_id
+                    else:
+                        result = self._core.commit(ctx, reply)
+                        reply_id = None
+                    if expected is not None and reply_id != expected.reply_id:
+                        raise CoreError("unexpected reply ID")
+                except (Exception, SystemExit):
+                    if expected is not None:
+                        verified = self._verify_failed_append_locked(expected)
+                    elif not protected and track_reply and queue.logged:
+                        self._recover_late_reply_locked(queue, covered, reply)
+                    raise
+                committed = True
+                if not protected and track_reply and queue.logged and reply_id is not None:
+                    queue.late_replies[reply_id] = (covered, queue.logged[-1])
+                return result
+        finally:
+            # Never nest _lock and _log_lock. A verified failed append retires
+            # coverage but still propagates its original error to the turn owner.
+            if (committed or verified) and protected and (expected is not None or self._pending_max):
+                if expected is not None and expected.crossings is not None:
+                    self._pending_crossings = expected.crossings
+                if not covered:
+                    first = self._pending_max or first
+                self._ack_pending(pending_ids, first)
+                self._persist_pending_change(report=committed)
+
+    def _process_host(self, job: _HostJob, cancel: threading.Event, queue: _Submissions) -> bool:
+        phase = "generation"
+        try:
+            request = job.request
+            if cancel.is_set():
+                return False
+            if not request.brief:
+                ids = tuple(sorted(self._pending))
+                if not ids:
+                    return False
+                request = HostTurnRequest(pending_ids=ids, scene=request.scene)
+            on_reply = self._on_reply
+            if job.dispatch is None and not callable(on_reply):
+                logger.warning("Host turn dispatch unavailable")
+                return False
+            excluded_user_ids: frozenset[int] = frozenset()
+            if request.is_catchup:
+                covered = last_id = request.pending_ids[-1]
+            else:
+                covered = 0
+                with self._log_lock:
+                    # Snapshot the tail and all unpublished/unprocessed inputs together.
+                    # Later assistant rows within this boundary are still real history.
+                    last_id = self._core.raw_log.max_msg_id()
+                    excluded_user_ids = frozenset(queue.logged)
+            generated = self._core._generate_host_turn(
+                request, last_msg_id=last_id, cancel=cancel, excluded_user_ids=excluded_user_ids,
+            )
+            if generated is None or cancel.is_set():
+                return False
+            phase = "commit"
+            message = self._commit_with_inbox(
+                queue, *generated, covered, request.pending_ids, host=request, cancel=cancel,
+            )
+            if message is None:
+                return False
+            phase = "dispatch"
+            if job.dispatch is not None:
+                delivered = job.dispatch(message)
+            else:
+                delivered = on_reply(message.text)
+            if delivered is False:
+                logger.warning("Host turn dispatch failed")
+                return False
+            return True
+        except (Exception, SystemExit):
+            logger.warning("Host turn %s failed", phase)
+            return False
+
     def _run(self) -> None:
         while True:
             with self._lock:
-                timeout = None if self._deadline is None else max(0.0, self._deadline - time.monotonic())
-            if timeout is None:
-                self._wakeup.wait()
-            else:
-                self._wakeup.wait(timeout=timeout)
-            self._wakeup.clear()
-            with self._lock:
-                if self._state == "IDLE" and not self._buffer:
-                    if self._stop:
-                        return
-                    # An idle barrier may have set a deadline without queuing work.
-                    self._deadline = None
-                if (
-                    self._state != "DEBOUNCING"
-                    or self._deadline is None
-                    or time.monotonic() < self._deadline
-                ):
-                    continue
-                cancel = self._cancel = threading.Event()
-                # Closing must drain the queue, not keep replenishing it with new work.
-                poll = self._host is not None and not self._stop
-                if poll:
-                    self._state = "POLLING"
+                self._wakeup.clear()
+                queue = self._submissions
+                job = self._host_jobs[0] if self._host_jobs else None
+                if job and (not self._buffer or self._buffer[0][2] > job.after_id):
+                    self._host_jobs.popleft()
+                    self._state = "HOST"
+                    cancel = self._cancel = threading.Event()
+                    timeout = 0.0
+                elif self._buffer:
+                    deadline = job.deadline if job else self._deadline
+                    timeout = max(0.0, (deadline or 0.0) - time.monotonic())
+                    job = None
+                    if not timeout:
+                        cancel = self._cancel = threading.Event()
+                        poll = self._host is not None and not self._stop
+                        if poll:
+                            self._state = "POLLING"
+                        else:
+                            batch = self._take_batch()
+                elif self._stop and not queue.active:
+                    # A gap in ready always belongs to an active submit. Its
+                    # finally either publishes the contiguous prefix or wakes us.
+                    return
                 else:
-                    batch = self._take_batch()
+                    self._deadline = None
+                    timeout = None
+            if timeout != 0.0:
+                self._wakeup.wait(timeout=timeout)
+                continue
             try:
+                if job is not None:
+                    if job.future.set_running_or_notify_cancel():
+                        job.future.set_result(self._process_host(job, cancel, queue))
+                    continue
                 if poll:
                     # The polling hook calls submit(), so neither coordinator lock may be held.
                     self._poll_outbound(cancel)
@@ -325,7 +760,12 @@ class TurnCoordinator:
                         if cancel.is_set():
                             continue  # An abort may have cleared the buffer during the poll.
                         batch = self._take_batch()
-                self._process_batch(batch, cancel)
+                with self._log_lock:
+                    while queue.logged and queue.logged[0] <= batch[-1][2]:
+                        queue.logged.popleft()
+                self._process_batch(batch, cancel, queue)
+            except _InboxWriteError:
+                logger.warning("pending inbox watermark not saved")
             except Exception as exc:
                 self._notify(self._on_error, "on_error", str(exc))
             finally:
@@ -453,12 +893,12 @@ class TurnCoordinator:
         return tuple(elements), AUDIO_UNAVAILABLE_PLACEHOLDER if audio_degraded else ""
 
     def _process_batch(
-        self, batch: list[tuple[str, list[str] | None, int]], cancel: threading.Event,
+        self, batch: list[tuple[str, list[str] | None, int]], cancel: threading.Event, queue: _Submissions,
     ) -> None:
         joined = "\n".join(text for text, _, _ in batch)
         last_msg_id = batch[-1][2]
         turn_msg_ids = tuple(msg_id for _, _, msg_id in batch)
-        note_ids = turn_msg_ids
+        pending_ids: tuple[int, ...] = ()
         turn = None
         blocks: tuple[str, ...] = ()
         if self._gate is not None or self._inject is not None or self._lifecycle is not None:
@@ -470,10 +910,23 @@ class TurnCoordinator:
                 except Exception:
                     logger.error("Turn gate failed; allowing turn", exc_info=True)
                     allowed = True
+                with self._lock:
+                    if queue is not self._submissions:
+                        return  # Aborted while the gate was running.
+                    # A reply can overlap several zero-window batches. Confirm a
+                    # crossing only for denied, uncovered inputs in this sequence.
+                    for reply_id, (covered, last_input) in tuple(queue.late_replies.items()):
+                        if not allowed and covered < turn_msg_ids[0] <= last_input:
+                            self._pending_crossings[reply_id] = covered
+                        if last_msg_id >= last_input:
+                            del queue.late_replies[reply_id]
+                    if not allowed:
+                        self._pending.update((msg_id, (text, media)) for text, media, msg_id in batch)
+                        # A previous crossed input may have passed the gate but
+                        # failed to commit. Only a receipt can advance that floor.
+                        self._pending_max = self._pending_max or turn_msg_ids[0]
                 if not allowed:
-                    self._pending.update((msg_id, (text, media)) for text, media, msg_id in batch)
-                    self._pending_max = min(self._pending)
-                    self._save_pending()
+                    self._persist_pending_change()
                     return
 
             prompt_turn = turn
@@ -483,8 +936,6 @@ class TurnCoordinator:
                 pending_ids = tuple(sorted(self._pending))
                 joined = "\n".join([*(self._pending[msg_id][0] for msg_id in pending_ids), joined])
                 prompt_turn = TurnInfo(msg_ids=(*pending_ids, *turn.msg_ids), text=joined, now=turn.now)
-                note_ids = (*pending_ids, *turn_msg_ids)
-                self._clear_pending()
             if self._inject is not None:
                 try:
                     blocks = self._inject(prompt_turn)
@@ -497,10 +948,10 @@ class TurnCoordinator:
         # the request text through media_note. It never depends on the built context.
         elements, gate_note = self._media_gate(batch)
         if self._media_enabled():
-            # C2b: request-only notes of this batch (deduplicated, order preserved). They are
-            # consumed here so a later turn can never inherit them.
+            # Pending notes belong to the inbox until commit; live notes are single-use.
             with self._lock:
-                notes = [self._notes.pop(msg_id, "") for msg_id in note_ids]
+                notes = [self._notes.get(msg_id, "") for msg_id in pending_ids]
+                notes.extend(self._notes.pop(msg_id, "") for msg_id in turn_msg_ids)
             media_note = " ".join(dict.fromkeys(note for note in (*notes, gate_note) if note))
             # Only this batch is live. History and pending rows keep their placeholders
             # even when _media_gate has no library and can only return a text-only request.
@@ -533,8 +984,7 @@ class TurnCoordinator:
             # Later cancellation signals cannot interrupt the log write or reply.
             if cancel.is_set():
                 return
-        with self._log_lock:
-            reply = self._core.commit(ctx, reply)
+        reply = self._commit_with_inbox(queue, ctx, reply, last_msg_id, pending_ids)
         if turn is not None:
             self._notify_lifecycle("on_turn_end", turn, reply)
         self._notify(self._on_reply, "on_reply", reply)
@@ -551,5 +1001,6 @@ class TurnCoordinator:
             else:
                 self._state = "IDLE"
                 self._deadline = None
-                self._idle.set()
+                if not self._host_jobs and not self._submissions.active:
+                    self._idle.set()
         self._wakeup.set()
