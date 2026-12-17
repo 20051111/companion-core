@@ -19,6 +19,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -1202,13 +1203,23 @@ def test_qq_mod_outbound_is_routed_and_media_is_rejected(
     core.mod_host = Host()
     gateway, ws, _ = attach(core)
     monkeypatch.setattr(core, "handle_turn", lambda *args, **kwargs: pytest.fail("direct handle_turn"))
+    submit = Mock(wraps=gateway.coordinator.submit)
+    monkeypatch.setattr(gateway.coordinator, "submit", submit)
     _receive(gateway, _event(text="trigger"))
     gateway.coordinator.flush()
     _wait_for(gateway.coordinator.barrier)
-    assert _replies(ws) == ["ok"]
+    _receive(gateway, _event(text="second"))
+    _wait_for(gateway.coordinator.barrier)
+    assert _replies(ws) == ["mod says", "ok", "ok"]
     assert [(message.role, message.text) for message in core.history()] == [
-        ("user", "trigger"), ("user", "mod says"), ("assistant", "ok"),
+        ("user", "trigger"), ("assistant", "mod says"), ("assistant", "ok"),
+        ("user", "second"), ("assistant", "ok"),
     ]
+    # The outbound assistant row is delivered before the ordinary reply and never re-enters
+    # submit as a forged user input. It is also absent from the first turn's question.
+    assert [call.args[0] for call in submit.call_args_list] == ["trigger", "second"]
+    assert core.client.call_log[0][2].endswith("\ntrigger")
+    assert "mod says" not in core.client.call_log[0][2]
 
     class MediaHost:
         def collect_outbound(self):

@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from app.config import load_config
+from app.config import ModHostCfg, load_config
 from app.embedder import FakeEmbedder
 from app.llm import LLMError
 from app.media_descriptions import (
@@ -265,6 +265,11 @@ def test_pending_floor_deferral_is_unaffected(tmp_path, example_yaml_path):
     )
     with store:
         _seed(raw, now)
+        # This case pins the OPEN-host deferral contract; closed hosts are covered separately.
+        pager._config = replace(
+            pager._config,
+            mod_host=ModHostCfg(enabled=True, gate_enabled=True, inject_enabled=True),
+        )
         pager._cursor_and_pending_floor = lambda: (0, 1)
         result = pager.evict(force=True)
 

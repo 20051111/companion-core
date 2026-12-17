@@ -597,10 +597,7 @@ class TurnCoordinator:
                 text, refs = message.text, message.media
                 if type(text) is not str or not text or type(refs) is not tuple:
                     raise ValueError
-                if not refs:
-                    self.submit(text, None)
-                    continue
-                if (
+                if refs and (
                     type(message) is not OutboundMessage
                     or _sensitive_caption(text)
                     # The raw body may be clean while the sanitised one is not: ``commit``
@@ -614,24 +611,50 @@ class TurnCoordinator:
                 logger.warning("Outbound message rejected")
                 continue
 
-            # An attachment envelope is a finished reply, not input for another turn.
-            try:
-                with self._log_lock:
-                    if cancel.is_set():
-                        return
-                    reply = self._core.commit(None, text, media_refs=list(refs))
-            except (Exception, SystemExit):
-                logger.warning("Outbound media commit failed")
+            # An outbound message is a finished reply, never input for another turn: it is
+            # committed as a real assistant row and dispatched, without forging a user row and
+            # without passing the sleep gate. Plain text and attachment envelopes share one
+            # commit/dispatch implementation; only the media validation above differs.
+            reply = self._commit_outbound(cancel, text, refs)
+            if reply is None:
                 continue
+            self._dispatch_outbound(reply, refs)
 
-            # Deliver only committed text, outside both locks. Never log transport details.
-            try:
-                if self._on_outbound_media is not None:
-                    self._on_outbound_media(reply, refs)
-                elif self._on_reply is not None:
-                    self._on_reply(reply)
-            except (Exception, SystemExit):
-                logger.warning("Outbound media dispatch failed")
+    def _commit_outbound(
+        self, cancel: threading.Event, text: str, refs: tuple[str, ...],
+    ) -> str | None:
+        """Append one finished outbound reply as an assistant row.
+
+        Returns the committed text, or ``None`` when the turn was cancelled or the append
+        failed (one redacted warning, no text/path/credential ever logged). The append runs
+        under ``_log_lock`` so it can never interleave with a user ingest; the caller must not
+        hold that lock. No user row is written and nothing enters ``system_instruction``.
+        """
+        try:
+            with self._log_lock:
+                if cancel.is_set():
+                    return None
+                if refs:
+                    return self._core.commit(None, text, media_refs=list(refs))
+                return self._core.commit(None, text)
+        except (Exception, SystemExit):
+            logger.warning("Outbound media commit failed" if refs else "Outbound commit failed")
+            return None
+
+    def _dispatch_outbound(self, reply: str, refs: tuple[str, ...]) -> None:
+        """Deliver one already committed reply outside both locks.
+
+        Attachment envelopes prefer the private media channel and fall back to the plain
+        reply callback; plain text always goes to the currently active end. A failure yields
+        exactly one redacted warning and never raises into the worker loop.
+        """
+        try:
+            if refs and self._on_outbound_media is not None:
+                self._on_outbound_media(reply, refs)
+            elif self._on_reply is not None:
+                self._on_reply(reply)
+        except (Exception, SystemExit):
+            logger.warning("Outbound media dispatch failed" if refs else "Outbound dispatch failed")
 
     def _sanitized_preview(self, text: str) -> str:
         """Return the caption as ``core.commit`` would persist it, without any side effect.
@@ -919,7 +942,8 @@ class TurnCoordinator:
                         job.future.set_result(self._process_host(job, cancel, queue))
                     continue
                 if poll:
-                    # The polling hook calls submit(), so neither coordinator lock may be held.
+                    # The polling hook commits and dispatches under _log_lock only, so neither
+                    # coordinator lock may be held while it runs.
                     self._poll_outbound(cancel)
                     with self._lock:
                         if cancel.is_set():

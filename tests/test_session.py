@@ -802,7 +802,7 @@ def test_bad_pending_watermark_warns_and_does_not_prevent_replies(tmp_path, capl
     assert record.levelname == "WARNING" and record.getMessage() == "pending inbox watermark not restored"
 
 
-def test_outbound_text_is_submitted_on_worker_before_taking_batch(session, monkeypatch):
+def test_outbound_text_is_committed_and_dispatched_on_worker_before_taking_batch(session, monkeypatch):
     polls, users, replies, turns, synchronous_calls = [], [], [], [], []
 
     class Host:
@@ -822,10 +822,14 @@ def test_outbound_text_is_submitted_on_worker_before_taking_batch(session, monke
     coordinator.submit("trigger")
     _wait_for(coordinator.barrier)
     assert polls == [coordinator._worker] and synchronous_calls == []
-    assert turns == [TurnInfo((1, 2), "trigger\nhello", _clock())]
-    assert users == ["trigger", "hello"] and replies == ["ok"]
-    assert _transcript(core) == [("user", "trigger"), ("user", "hello"), ("assistant", "ok")]
-    assert core.client.calls == 1 and core.client.call_log[0][2].endswith("\nhello")
+    assert turns == [TurnInfo((1,), "trigger", _clock())]
+    assert users == ["trigger"] and replies == ["hello", "ok"]
+    assert _transcript(core) == [
+        ("user", "trigger"), ("assistant", "hello"), ("assistant", "ok"),
+    ]
+    assert core.client.calls == 1
+    assert core.client.call_log[0][2].endswith("\ntrigger")
+    assert "\nhello" not in core.client.call_log[0][2]
 
 
 @pytest.mark.parametrize(("outbound", "error", "level", "notice"), [
@@ -879,11 +883,13 @@ def test_abort_during_outbound_poll_does_not_create_a_turn(session):
         assert coordinator.is_busy()
         aborted = _background(lambda: coordinator.barrier(abort=True))
         assert coordinator._cancel.wait(timeout=5)
+        cancel = coordinator._cancel
+        assert cancel is not None
         assert not aborted.done()
     finally:
         release_poll.set()
-    aborted.result(timeout=5)
-    assert not coordinator.is_busy()
+    assert coordinator._idle.wait(timeout=5)
+    assert cancel.is_set() and not coordinator.is_busy()
     assert _transcript(core) == [("user", "m1")]
     assert core.client.calls == 0 and not replies
 

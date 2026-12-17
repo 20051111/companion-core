@@ -19,6 +19,7 @@ from dataclasses import replace
 
 import pytest
 
+from app.config import ModHostCfg
 from app.mod_host import PENDING_INBOX_KEY
 from app.session import TurnCoordinator
 from tests.test_core import _clock, make_core  # noqa: F401
@@ -53,6 +54,20 @@ def _seed(core, *, pending: bool = True):
     core.store.set_state(PENDING_INBOX_KEY, "2" if pending else "0")
 
 
+def _open_host_gate(core):
+    """把分页器配置切到「宿主 + 闸门全开」。
+
+    Stage 2 起延后分页只对**开启态**生效：闸门/宿主已关闭时残留的持久化 ``pending_inbox``
+    水位不得再推迟分页（否则会永久锁死活动窗口，见 tests/test_c6b_paging_closed.py）。
+    因此本文件验证延后契约的用例必须显式打开开关；``core.config`` 保持原样，
+    不改变协调器/补课链路的行为。
+    """
+    cfg = core.pager._config
+    core.pager._config = replace(
+        cfg, mod_host=ModHostCfg(enabled=True, gate_enabled=True, inject_enabled=True),
+    )
+
+
 def _force_paging(core):
     """让窗口确实越过硬阈值，且唯一可行切点就是「补课回复 → 丙」。"""
     cfg = core.pager._config
@@ -64,6 +79,7 @@ def _force_paging(core):
 def test_evict_defers_when_the_cut_would_drop_the_earliest_unanswered_row(make_core):
     core = make_core(replies=(RECOVERED,), clock=_clock)
     _seed(core)
+    _open_host_gate(core)
     _force_paging(core)
     before = core.store.get_active_cursor()
 
@@ -84,6 +100,7 @@ def test_evict_defers_when_the_cut_would_drop_the_earliest_unanswered_row(make_c
 def test_restart_after_deferred_paging_still_answers_the_backlog_once(make_core):
     core = make_core(replies=(RECOVERED,), clock=_clock)
     _seed(core)
+    _open_host_gate(core)
     _force_paging(core)
     assert core.pager.evict().reason == "pending_floor"
 

@@ -6,7 +6,7 @@ import logging
 import sys
 from collections import namedtuple
 from dataclasses import replace
-from threading import Event
+from threading import Event, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -188,6 +188,31 @@ class _DerivedMessage(OutboundMessage):
     pass
 
 
+def _outbound_session(host):
+    """Exercise the real outbound helpers with a side-effect-free core double.
+
+    Text-only polls must never need media or config IO. The echoing commit makes the
+    persisted/dispatched value observable while ``submit`` remains a hard-failure sentinel.
+    """
+    session = TurnCoordinator.__new__(TurnCoordinator)
+    session._host = host
+    session._core = SimpleNamespace(
+        commit=Mock(side_effect=lambda _ctx, text, **_kwargs: text),
+    )
+    session._log_lock = Lock()
+    session._on_reply = Mock()
+    session._on_outbound_media = Mock()
+    session.submit = Mock(side_effect=AssertionError('outbound text must not become user input'))
+    return session
+
+
+def _assert_text_outbound(session, *texts):
+    session.submit.assert_not_called()
+    assert session._core.commit.call_args_list == [call(None, text) for text in texts]
+    assert session._on_reply.call_args_list == [call(text) for text in texts]
+    session._on_outbound_media.assert_not_called()
+
+
 @pytest.mark.parametrize('media', [False, True], ids=['media-disabled', 'no-backend'])
 @pytest.mark.parametrize('subclass', ['group', 'message'])
 def test_text_subclasses_pass_through_without_media_io(
@@ -207,7 +232,7 @@ def test_text_subclasses_pass_through_without_media_io(
     else:
         messages = (OutboundMessage(first), _DerivedMessage(second))
     _poll(monkeypatch, host, messages)
-    session = SimpleNamespace(_host=host, submit=Mock())
+    session = _outbound_session(host)
     opened = Mock(side_effect=AssertionError('unexpected file access'))
     caplog.clear()
     caplog.set_level(logging.DEBUG)
@@ -218,7 +243,7 @@ def test_text_subclasses_pass_through_without_media_io(
         TurnCoordinator._poll_outbound(session, Event())
     assert collected == messages
     assert collected[0] is messages[0] and collected[1] is messages[1]
-    assert session.submit.call_args_list == [call(first, None), call(second, None)]
+    _assert_text_outbound(session, first, second)
     assert not caplog.records
     init.assert_not_called()
     lookup.assert_not_called()
@@ -314,9 +339,9 @@ def test_dynamic_or_spoofed_envelope_rejects_only_its_group(route, case, make_ho
         collected, = host.collect_outbound()
         assert collected is later and collected.media == ()
     else:
-        session = SimpleNamespace(_host=host, submit=Mock())
+        session = _outbound_session(host)
         TurnCoordinator._poll_outbound(session, Event())
-        session.submit.assert_called_once_with(later.text, None)
+        _assert_text_outbound(session, later.text)
     hook.assert_called_once_with('poll_outbound')
     warning, = caplog.records
     assert warning.levelno == logging.WARNING
@@ -378,16 +403,14 @@ def test_empty_media_subclass_passes_as_text_without_truth_check(method, make_ho
     message = OutboundMessage(text, refs)
     later = OutboundMessage('后续合法消息')
     _poll(monkeypatch, host, (message,), (later,))
-    session = SimpleNamespace(_host=host, submit=Mock())
-    caplog.clear()
-    caplog.set_level(logging.DEBUG)
     collected, following = host.collect_outbound()
     assert collected is not message
     assert type(collected.media) is tuple and collected.media == ()
     assert collected.text.encode('utf-8') == text.encode('utf-8')
     assert following is later
+    session = _outbound_session(host)
     TurnCoordinator._poll_outbound(session, Event())
-    assert session.submit.call_args_list == [call(text, None), call(later.text, None)]
+    _assert_text_outbound(session, text, later.text)
     assert message.media is refs and message.text == text
     assert not caplog.records
     truth.assert_not_called()
@@ -412,9 +435,9 @@ def test_mixed_text_poll_rejects_empty_only_in_session(media, make_host, tmp_pat
     assert host.collect_outbound() == messages
     assert not caplog.records
 
-    session = SimpleNamespace(_host=host, submit=Mock())
+    session = _outbound_session(host)
     TurnCoordinator._poll_outbound(session, Event())
-    session.submit.assert_called_once_with(text, None)
+    _assert_text_outbound(session, text)
     assert caplog.record_tuples == [('app.session', logging.WARNING, 'Outbound message rejected')]
     init.assert_not_called()
     lookup.assert_not_called()
@@ -444,9 +467,9 @@ def test_bad_text_before_valid_media_rejects_only_its_group(route, case, generat
         collected, = host.collect_outbound()
         assert collected is later
     else:
-        session = SimpleNamespace(_host=host, submit=Mock())
+        session = _outbound_session(host)
         TurnCoordinator._poll_outbound(session, Event())
-        session.submit.assert_called_once_with(later.text, None)
+        _assert_text_outbound(session, later.text)
     hook.assert_called_once_with('poll_outbound')
     truth.assert_not_called()
     validate.assert_not_called()

@@ -237,6 +237,7 @@ class MemoryPager:
         redline: Callable[[str], str | None] | None = None,
         media_library: Any | None = None,
         descriptions: Any | None = None,
+        host_active: Callable[[], bool] | None = None,
     ) -> None:
         self._raw_log = raw_log
         self._store = store
@@ -249,6 +250,9 @@ class MemoryPager:
         self._probe = default_connectivity_probe if probe is None else probe
         self._sleep = time.sleep if sleep is None else sleep
         self._redline = redline
+        # Optional injected predicate for "host/gate currently open". ``None`` keeps the pure
+        # attribute read on ``config.mod_host`` below; either way the check costs no IO.
+        self._host_active = host_active
         # The timer, manual drain and eviction must not process the same archive concurrently.
         self._paging_lock = RLock()
         self._purify_instruction_sha = hashlib.sha256(purify_instruction.encode("utf-8")).hexdigest()[:12]
@@ -925,6 +929,24 @@ class MemoryPager:
             return reader()
         return self._store.get_active_cursor(), 0
 
+    def _pending_floor_may_defer(self) -> bool:
+        """Whether a persisted ``pending_inbox`` watermark may still defer paging.
+
+        Pure attribute reads only — no store/file/network IO, no log line, no state write,
+        so the closed state stays byte-identical. A missing ``mod_host`` section, a missing
+        field or a non-true ``enabled`` / ``gate_enabled`` counts as closed: with the host or
+        the gate off nobody will ever answer the backlog, so a stale watermark must never keep
+        paging deferred forever. An injected predicate (if any) is authoritative instead.
+        """
+        if self._host_active is not None:
+            return bool(self._host_active())
+        host_cfg = getattr(self._config, "mod_host", None)
+        if host_cfg is None:
+            return False
+        return bool(
+            getattr(host_cfg, "enabled", False) and getattr(host_cfg, "gate_enabled", False)
+        )
+
     def _evict(self, *, force: bool) -> EvictResult:
         if not force and not self.should_evict():
             return EvictResult(None, 0, (), (), True, "below_threshold", None)
@@ -939,12 +961,14 @@ class MemoryPager:
         cut = self.find_boundary(window)
         if cut is None:
             return EvictResult(None, 0, (), (), True, "no_boundary", None)
-        if pending_floor and cut.cut_msg_id >= pending_floor:
+        if pending_floor and cut.cut_msg_id >= pending_floor and self._pending_floor_may_defer():
             # C6b: an unanswered input must stay inside the active window. A catch-up request
             # can only be built from rows that are still in that window, so advancing the
             # cursor past the earliest unanswered row would make the backlog permanently
             # unanswerable after a restart. Defer paging instead; nothing is written, archived
             # or purified, and the next eviction retries once the backlog is answered.
+            # Only while the host/gate is open: a residual watermark left behind by a closed
+            # host would otherwise defer paging forever (see ``_pending_floor_may_defer``).
             return EvictResult(None, 0, (), (), True, "pending_floor", None)
 
         chunk = window[: cut.cut_index]

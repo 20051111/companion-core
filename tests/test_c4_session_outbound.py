@@ -79,15 +79,19 @@ def test_mixed_poll_commits_finished_replies_once_and_only_charges_user_media(
         monkeypatch.setattr(core, 'commit', commit)
         _turn(coordinator)
         assert hook.call_args_list == [call('poll_outbound')]
-        assert users == ['触发', '文本输入'] and replies == ['正常回复']
+        # C6b：纯文本出站是一条已完成的 assistant 回复，绝不伪造 user 行。
+        assert users == ['触发'] and replies == ['文本输入', '正常回复']
         assert core.client.calls == 1 and not core.client.rich_calls
-        assert core.client.call_log[0][2].endswith('文本输入')
-        assert commit.call_count == 3
-        assert commit.call_args_list[:2] == [
-            call(None, '  图文  ', media_refs=list(refs)), call(None, '语音', media_refs=[audio]),
+        # 出站文本不得成为本轮输入：请求文本只含真实用户消息。
+        assert core.client.call_log[0][2].endswith('触发')
+        assert '文本输入' not in core.client.call_log[0][2]
+        assert commit.call_count == 4
+        assert commit.call_args_list[:3] == [
+            call(None, '  图文  ', media_refs=list(refs)), call(None, '文本输入'),
+            call(None, '语音', media_refs=[audio]),
         ]
         assert _rows(core) == [
-            ('user', '触发', ()), ('assistant', '图文', refs), ('user', '文本输入', ()),
+            ('user', '触发', ()), ('assistant', '图文', refs), ('assistant', '文本输入', ()),
             ('assistant', '语音', (audio,)), ('assistant', '正常回复', ()),
         ]
         assert delivered == [
@@ -97,7 +101,7 @@ def test_mixed_poll_commits_finished_replies_once_and_only_charges_user_media(
         assert core.stats()['window_tokens'] == sum(core.pager._estimator(text) for _, text, _ in _rows(core))
         prefix = core.raw_log.path.read_bytes()
         _turn(coordinator, '看图', [image])
-        assert core.client.calls == 2 and replies == ['正常回复', '下一轮']
+        assert core.client.calls == 2 and replies == ['文本输入', '正常回复', '下一轮']
         assert _rows(core)[5:] == [('user', '看图', (image,)), ('assistant', '下一轮', ())]
         weight = estimate_media_tokens(library.lookup_many([image])[image])
         assert weight > 0
@@ -106,6 +110,11 @@ def test_mixed_poll_commits_finished_replies_once_and_only_charges_user_media(
         assert elements == ({'kind': 'image', 'data': _png(), 'mime': 'image/png'},)
         assert system == core.context_builder.system_instruction
         assert any('图文' in item['text'] for item in history)
+        # 出站文本作为真实 assistant 历史存在，而不是被伪装成用户输入。
+        assert any(
+            item['role'] == 'assistant' and item['text'] == '文本输入' for item in history
+        )
+        assert not any(item['role'] == 'user' and '文本输入' in item['text'] for item in history)
         _assert_private(repr((system, history, question, core.client.call_log)).encode(), image, audio)
         raw = core.raw_log.path.read_bytes()
         assert raw.startswith(prefix)
@@ -249,10 +258,24 @@ def test_text_only_matches_baseline_without_media_io_or_logs(
             caplog.set_level(logging.DEBUG, logger='app.mod_host')
             coordinator.submit('触发')
             if current is None and enabled:
-                coordinator.submit(text)
+                # C6b：纯文本出站是一条已完成的 assistant 回复，绝不排成 user 行。
+                # 基线用一次显式 assistant 提交复现同一落盘顺序，逐字节对齐。
+                core.commit(None, text)
             _wait_for(coordinator.barrier)
-            assert users == (['触发', text] if enabled else ['触发'])
-            assert replies == ['正常回复'] and core.client.calls == 1
+            rows = _rows(core)
+            # 出站文本绝不触发 on_user_message，也绝不产生 user 行。
+            assert users == ['触发']
+            assert not any(role == 'user' and text in row_text for role, row_text, _ in rows)
+            if enabled:
+                assert [role for role, _, _ in rows] == ['user', 'assistant', 'assistant']
+                assert rows[0][1] == '触发' and rows[2][1] == '正常回复'
+                assert rows[1][1] == text.strip()
+                # 已提交的出站文本分发到当前活跃端；基线无宿主，故不派发。
+                assert replies == (['正常回复'] if current is None else [rows[1][1], '正常回复'])
+            else:
+                assert [role for role, _, _ in rows] == ['user', 'assistant']
+                assert replies == ['正常回复']
+            assert core.client.calls == 1
             results.append((core.raw_log.path.read_bytes(), core.client.call_log, core.stats()))
             assert not caplog.records
     assert results[0] == results[1]
