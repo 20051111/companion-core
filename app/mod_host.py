@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import inspect
+import json
 import keyword
 import logging
 import math
@@ -39,7 +40,7 @@ from app.media_service import MediaCapabilityError, MediaService
 from app.mod_command_state import ModCommandState
 from app.mod_fast_tasks import FastWorkerJob, validate_fast_task
 from app.mod_rule_state import ModRuleState, RuleView, _Generation as _RuleGeneration
-from app.mod_state import ModStateCache
+from app.mod_state import ModStateCache, validated_snapshot
 from app.rule_matcher import RuleHit
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,11 @@ logger = logging.getLogger(__name__)
 _MEDIA_PORTS = frozenset({MEDIA_DESCRIBE, MEDIA_OUT_IMAGE, MEDIA_OUT_TTS})
 _Factories = dict[str, Callable[..., object]]
 _last_bg_warning: dict[str, float] = {}
+# CC-08: fixed reason enum for the sanitized net-explore WARNING. A log line may only carry the
+# mod label plus one of these tokens - never a query, a URL, an exception body or a traceback.
+_NET_REASONS = frozenset({"module", "backend", "config", "schema", "construct", "callback", "submit", "bind"})
+_NET_WARNING_INTERVAL = 600.0
+_last_net_warning: dict[tuple[str, str], float] = {}
 _MISSING_VALIDATOR = object()
 _schema_validator: object = _MISSING_VALIDATOR
 
@@ -69,6 +75,9 @@ class ModDeclaration:
     snapshot_exclude: tuple[str, ...] = ()
     requires: tuple[str, ...] = ()
     optional: tuple[str, ...] = ()
+    # CC-08: explicit, opt-in approval for the read-only network exploration channel.
+    # Absent in config/mods/<name>.yaml means denied; only a real bool is accepted.
+    network: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +104,9 @@ class OutboundMessage:
 
     text: str
     media: tuple[str, ...] = ()
-    scene: str = ""
+    # repr=False keeps the opaque marker out of any repr/str rendering of the envelope, so a
+    # future log line or traceback that formats an envelope can never leak it.
+    scene: str = field(default="", repr=False)
 
 
 GATE_SLEEPING = "sleeping"          # 唯一会触发拦截的 state
@@ -104,7 +115,6 @@ MAX_DYNAMIC_BLOCK_CHARS = 2000      # 挂钩 2 单块长度上限（模块常量
 PENDING_INBOX_KEY = "pending_inbox" # system_state 键：推理闸门未回复水位
 _STATE_REFRESH_HOOKS = frozenset({"on_turn_end", "on_process_start"})  # 这些钩子正常返回后刷新 peer_state 缓存
 _MAX_EVENT_DEPTH = 8               # 事件嵌套投递深度上限（防订阅方重入环路）
-_STATE_FAILED = object()           # exposed_state() 经 call() 失败时的哨兵，区别于非法返回值
 
 
 class ReadOnlyView(Protocol):
@@ -168,6 +178,15 @@ def _relative_label(value: object) -> str:
 
 def _publisher_label(value: object) -> str:
     return _label(value) if isinstance(value, str) else "***"
+
+
+def _error_type(exc: BaseException) -> str:
+    """Exception type label for a log line: never the message, never a raising attribute."""
+    try:
+        name = type(exc).__name__
+        return _label(name) if type(name) is str else "***"
+    except Exception:
+        return "***"
 
 
 def call(name: str, fn: Callable[..., T], *args: object, default: T | None = None) -> T | None:
@@ -247,6 +266,21 @@ def _validate_task_card(json_schema: object, result_key: object) -> dict:
     # Authoritative re-check on the snapshot that is actually handed to the client.
     _require_result_slot(snapshot, result_key, "validated_schema")
     return snapshot
+
+
+def _net_payload(text: object, result_key: str) -> object:
+    """Decode one client result slot into a normalization payload; untrusted data, never executed.
+
+    ``AgyCliClient.chat`` returns the JSON text of the result slot, so a list slot is wrapped back
+    into ``{result_key: [...]}``. Anything that is not JSON text raises and is isolated by the
+    caller; nothing here interprets the content.
+    """
+    if not isinstance(text, str):
+        raise ValueError("net explore result is not text")
+    value = json.loads(text)
+    if isinstance(value, list):
+        return {result_key: value}
+    return value
 
 
 def _linked(path: Path) -> bool:
@@ -337,7 +371,9 @@ class _MediaBuild:
 
 def _declaration(name: str, path: Path) -> tuple[bool, ModDeclaration]:
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict) or set(raw) - {"enabled", "module", "snapshot_exclude", "requires", "optional"}:
+    if not isinstance(raw, dict) or set(raw) - {
+        "enabled", "module", "snapshot_exclude", "requires", "optional", "network",
+    }:
         raise ValueError("invalid declaration")
     enabled, module = raw.get("enabled", False), raw.get("module")
     excludes = raw.get("snapshot_exclude", [])
@@ -351,7 +387,12 @@ def _declaration(name: str, path: Path) -> tuple[bool, ModDeclaration]:
     for key, items in (("requires", requires), ("optional", optional)):
         if not isinstance(items, list) or any(not isinstance(item, str) or not item.strip() for item in items):
             raise ValueError(f"invalid {key}")
-    return enabled, ModDeclaration(name, module, tuple(excludes), tuple(requires), tuple(optional))
+    # CC-08: the only approval source for the network channel. A missing key denies; anything
+    # that is not a real bool rejects the whole declaration, exactly like every other key.
+    network = raw.get("network", False)
+    if not isinstance(network, bool):
+        raise ValueError("invalid network")
+    return enabled, ModDeclaration(name, module, tuple(excludes), tuple(requires), tuple(optional), network)
 
 
 class _LocalFinder:
@@ -432,12 +473,16 @@ class ModHost:
         self._modules: dict[str, ModuleType] = {}
         self._capabilities: frozenset[str] = frozenset()
         self._state_cache = ModStateCache()  # bind_peer may read during initial loading
+        self._state_closed = False
         self._delivering: set[str] = set()
         self._depth = 0
         self._command_state = ModCommandState(self._state_cache.lock)
         self._rule_state = ModRuleState(self._state_cache.lock)
         self._mods: dict[str, ModDeclaration] = {}
         self._fast_generation: object | None = None
+        # CC-08: created lazily on the first approved exploration; a closed or unapproved host
+        # never constructs it (no import, no directory, no file, no thread, no log).
+        self._net_limiter: object | None = None
         self._reload_if_loaded()
 
     def mods(self) -> Mapping[str, ModDeclaration]:
@@ -578,6 +623,173 @@ class ModHost:
             reason = "construct"
         self._warn_background(name, reason)
         return None
+
+    def _warn_net_explore(self, name: str, reason: str) -> None:
+        """CC-08: one sanitized, rate-limited WARNING per mod label and reason enum.
+
+        Only the mod label and a fixed reason token are logged: never a query, a URL, an exception
+        body or a traceback.
+        """
+        label = _label(name) if isinstance(name, str) else "***"
+        token = reason if reason in _NET_REASONS else "unknown"
+        key = (label, token)
+        now = time.time()
+        if now - _last_net_warning.get(key, -math.inf) >= _NET_WARNING_INTERVAL:
+            _last_net_warning[key] = now
+            logger.warning("mod_host: net explore unavailable for %s (%s)", label, token)
+
+    def net_explore_client(self, name: str) -> ChatClient | None:
+        """CC-08: build one read-only network exploration client for an explicitly approved mod.
+
+        Approval comes only from the mod's own declaration (``network: true`` in
+        ``config/mods/<name>.yaml``); an absent key means denied. The client uses the dedicated
+        ``app.net_explore`` settings and workdir subdirectory, so the purify / digest
+        ``agy-settings.json`` is never overwritten and no other channel gains network access.
+
+        A disabled host or worker, an undeclared / unapproved mod, an unusable backend and a
+        construction failure all return ``None``. Only the last three may log, and then exactly one
+        rate-limited sanitized WARNING carrying the mod label and a fixed reason enum. No directory
+        is created and no file is written here: the client only computes paths.
+        """
+        if not self._fast_enabled() or not isinstance(name, str):
+            return None
+        with self._state_cache.lock:
+            declaration = self._mods.get(name)
+        if declaration is None or not declaration.network:
+            return None
+        reason = "construct"
+        try:
+            net_explore = importlib.import_module("app.net_explore")
+            backend = getattr(self._config, "purify_backend", None)
+            models = getattr(self._config, "models", None)
+            if getattr(backend, "kind", None) != "agy_cli":
+                reason = "backend"
+            else:
+                try:
+                    params = net_explore.build_net_client_params(backend=backend, models=models)
+                except Exception:
+                    reason = "config"
+                else:
+                    try:
+                        validated = _validate_task_card(params["json_schema"], params["result_key"])
+                    except Exception:
+                        reason = "schema"
+                    else:
+                        return AgyCliClient(validated_schema=validated, **params)
+        except (Exception, SystemExit):
+            reason = "construct"
+        self._warn_net_explore(name, reason)
+        return None
+
+    def _net_limiter_for(self, net_explore: ModuleType) -> object | None:
+        """Return the per-host rate limiter, creating it on first approved use (no IO)."""
+        with self._state_cache.lock:
+            limiter = self._net_limiter
+            if limiter is None:
+                try:
+                    limiter = self._net_limiter = net_explore.NetExploreLimiter()
+                except (Exception, SystemExit):
+                    return None
+            return limiter
+
+    def _bind_net_explorer(self, name: str, module: ModuleType,
+                           declaration: ModDeclaration | None, generation: object) -> None:
+        """CC-08: offer the read-only network explore handle to an explicitly approved mod only.
+
+        An unapproved declaration, a disabled host or worker and a missing hook do nothing at all:
+        no hook lookup, no directory, no file, no thread and no log line.
+        """
+        if declaration is None or not declaration.network or not self._fast_enabled():
+            return
+        try:
+            bind = getattr(module, "bind_net_explorer", None)
+        except (Exception, SystemExit):
+            logger.error("mod_host: mods.%s.bind_net_explorer lookup failed", _label(name))
+            return
+        if not callable(bind):
+            return
+
+        revoked = False
+
+        def current() -> bool:
+            return (not revoked and self._fast_generation is generation and self._fast_enabled()
+                    and self._modules.get(name) is module
+                    and self._mods.get(name) is declaration and declaration.network)
+
+        def explore(query: object, *, max_results: object = None,
+                    timeout: object = None) -> Future | None:
+            """Queue one read-only network exploration; ``None`` means nothing was enqueued."""
+            with self._state_cache.lock:
+                if not current():
+                    return None
+            try:
+                net_explore = importlib.import_module("app.net_explore")
+            except (Exception, SystemExit):
+                self._warn_net_explore(name, "module")
+                return None
+            # Pure validation first: a rejected request must never consume rate-limit quota.
+            try:
+                prompt = net_explore.build_net_explore_prompt(query)
+                limit = net_explore.MAX_RESULTS if max_results is None else max_results
+                if type(limit) is not int or not 1 <= limit <= net_explore.MAX_RESULTS:
+                    return None
+                budget = net_explore.MAX_TIMEOUT_SECONDS if timeout is None else timeout
+                if type(budget) not in (int, float):
+                    return None
+                seconds = float(budget)
+                if not math.isfinite(seconds) or seconds <= 0:
+                    return None
+                # The host caps every single call; a caller can only ask for less.
+                seconds = min(seconds, float(net_explore.MAX_TIMEOUT_SECONDS))
+            except (Exception, SystemExit):
+                return None
+            limiter = self._net_limiter_for(net_explore)
+            if limiter is None:
+                self._warn_net_explore(name, "module")
+                return None
+            try:
+                allowed = limiter.allow(name)
+            except (Exception, SystemExit):
+                allowed = False
+            if not allowed:
+                return None
+            client = self.net_explore_client(name)
+            if client is None:
+                return None
+
+            def run() -> list:
+                try:
+                    text = client.chat(
+                        system_instruction=prompt.system_instruction, history=[], user_text=prompt.user_text,
+                    )
+                    payload = _net_payload(text, net_explore.NET_EXPLORE_RESULT_KEY)
+                    return net_explore.normalize_net_results(payload)[:limit]
+                except (Exception, SystemExit):
+                    # One sanitized line; the query, the URL and the exception body stay out.
+                    self._warn_net_explore(name, "callback")
+                    return []
+
+            try:
+                from app.fast_worker_queue import get_fast_worker_queue
+                with self._state_cache.lock:
+                    if not current():
+                        return None
+                    return get_fast_worker_queue().submit(
+                        run, priority=net_explore.NET_EXPLORE_QUEUE_PRIORITY, timeout=seconds,
+                    )
+            except (Exception, SystemExit):
+                self._warn_net_explore(name, "submit")
+                return None
+
+        with self._state_cache.lock:
+            if not current():
+                return
+        try:
+            bind(explore)
+        except (Exception, SystemExit):
+            with self._state_cache.lock:
+                revoked = True
+            logger.error("mod_host: mods.%s.bind_net_explorer failed", _label(name))
 
     def _stage_provider(self, name: str, module: ModuleType, media: _MediaBuild) -> None:
         hooks = vars(module)
@@ -930,7 +1142,10 @@ class ModHost:
                 f"{hit.owner}/{hit.rule_id}：{hit.fragment!r}" + ("（顺延）" if hit.carried else "")
                 for hit in hits
             )
-        except (Exception, SystemExit):
+        except (Exception, SystemExit) as exc:
+            # One sanitized line: the command and the exception type, never the payload or the
+            # traceback. The reply stays constant so the adapter never leaks anything either.
+            logger.error("mod_host: /match preview failed: %s", _error_type(exc))
             return "规则测试失败，请稍后重试。"
 
     def register_host_command(self, name: str, handler: Callable[[str], str], *, usage: str = "") -> bool:
@@ -957,11 +1172,14 @@ class ModHost:
         return self._rule_state.current()
 
     def close(self) -> None:
-        """Revoke command and rule registrations, including any in-flight build.
+        """Revoke peer snapshots, commands and rules, including any in-flight build.
 
         No log line and no IO: closing simply starts a fresh empty generation.
         """
         with self._state_cache.lock:
+            # Retain lifecycle hooks, but switch the sampling registry to an empty generation.
+            self._state_closed = True
+            self._state_cache.clear()
             self._fast_generation = None
             self._command_state.close()
             self._rule_state.close()
@@ -1021,29 +1239,36 @@ class ModHost:
         # ModStateCache calls the registry accessor under the shared lock. During a
         # reload the last committed handlers remain usable, but cannot refill the cache.
         self._state_cache.refresh(
-            lambda: {} if self._command_state.loading_locked() else self._modules,
+            lambda: {} if self._state_closed or self._command_state.loading_locked() else self._modules,
             self._sample_state,
         )
 
     @staticmethod
     def _sample_state(name: str, module: ModuleType) -> dict | None:
-        label = f"mods.{name}.exposed_state"
-        expose = call(label, getattr, module, "exposed_state", None)
-        if not callable(expose):
-            return None
-        state = call(label, expose, default=_STATE_FAILED)
-        if state is _STATE_FAILED:
-            return None
-        snapshot = None
-        if isinstance(state, dict):
+        try:
             try:
-                snapshot = deepcopy(state)
-            except Exception:
-                snapshot = None
-        if snapshot is None:
-            logger.warning("mod_host: exposed_state of %s must return a dict of plain values", _label(name))
-            return {}
-        return snapshot
+                expose = getattr(module, "exposed_state")
+            except AttributeError:
+                # Distinguish a missing hook from a failed getter without invoking it again.
+                missing = object()
+                if inspect.getattr_static(module, "exposed_state", missing) is missing:
+                    return None
+                raise
+            if not callable(expose):
+                return None
+            state = expose()
+            if not isinstance(state, dict):
+                # Legacy contract: an invalid return explicitly clears the snapshot.
+                logger.warning("mod_host: exposed_state of %s must return a dict of plain values", _label(name))
+                return {}
+            return validated_snapshot(deepcopy(state))
+        except MediaCapabilityError:
+            return None  # Already logged by MediaService.
+        except (Exception, SystemExit):
+            # B11 requires exc_info. Never raise this placeholder or attach the mod's traceback.
+            logger.error("mod_host: mods.%s.exposed_state failed", _label(name),
+                         exc_info=(Exception, Exception("***"), None))
+            return None
 
     def collect_dynamic_blocks(self, turn: TurnInfo) -> tuple[str, ...]:
         if not self._config.mod_host.enabled or not self._config.mod_host.inject_enabled:
@@ -1152,7 +1377,7 @@ class ModHost:
                     finally:
                         try:
                             self._refresh_after_job()
-                        except BaseException:
+                        except (Exception, SystemExit):
                             logger.warning("mod_host: fast worker state refresh failed")
 
                 from app.fast_worker_queue import get_fast_worker_queue
@@ -1301,6 +1526,7 @@ class ModHost:
                         blocked, media.blocked = media.blocked, {}
                         media.pending.clear()
                         self._modules = modules
+                        self._state_closed = False
                         self._mods = declarations
                         self._fast_generation = building
                         self._media_build = media
@@ -1327,6 +1553,7 @@ class ModHost:
         if modules and self._fast_enabled():
             for name, module in tuple(modules.items()):
                 self._bind_fast_worker(name, module, building)
+                self._bind_net_explorer(name, module, declarations.get(name), building)
 
     def capabilities(self) -> frozenset[str]:
         if not self._media_enabled():

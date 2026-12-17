@@ -548,3 +548,108 @@ def test_empty_catchup_during_in_flight_turn_keeps_cooperative_cancellation(tmp_
         assert _ids(core) == [1, 2, 3]
         assert core.store.get_state(PENDING_INBOX_KEY) is None
         assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+# --- CC-04 边界回归补齐（主动开口回合） -------------------------------------------
+
+
+def test_each_proactive_turn_only_carries_its_own_brief(tmp_path, monkeypatch):
+    """简报仅当次生效：第二次主动开口不得看到第一次的简报，且两次都不伪造 user 行。"""
+    first, second = "第一次内部简报", "第二次内部简报"
+    with _session(tmp_path, (PROACTIVE_REPLY, HOST_REPLY)) as session:
+        core, coordinator = session.core, session.coordinator
+        core.raw_log.append("user", "明天聊吗")
+        core.raw_log.append("assistant", FAREWELL)
+        ingest = Mock(wraps=core.ingest_user)
+        monkeypatch.setattr(core, "ingest_user", ingest)
+
+        assert coordinator._enqueue_proactive(first, scene=SCENE).result(timeout=5) is True
+        assert coordinator._enqueue_proactive(second, scene=SCENE).result(timeout=5) is True
+
+        ingest.assert_not_called()
+        assert session.users == [] and session.errors == []
+        assert session.replies == [PROACTIVE_REPLY, HOST_REPLY]
+        assert _rows(core) == [
+            ("user", "明天聊吗", ()), ("assistant", FAREWELL, ()),
+            ("assistant", PROACTIVE_REPLY, ()), ("assistant", HOST_REPLY, ()),
+        ]
+        assert _ids(core) == [1, 2, 3, 4]
+        raw_text = core.raw_log.path.read_text(encoding="utf-8")
+        assert first not in raw_text and second not in raw_text
+
+        first_call, second_call = core.client.call_log
+        for header, _, _ in (first_call, second_call):
+            assert header == core.context_builder.system_instruction
+            assert first not in header and second not in header
+        # 每次只注入自己那一条简报，且只出现在动态段。
+        assert first_call[2].count(first) == 1 and second not in first_call[2]
+        assert second_call[2].count(second) == 1 and first not in second_call[2]
+        assert all(second not in item["text"] for item in first_call[1])
+        assert all(first not in item["text"] for item in second_call[1])
+        # 第二次主动开口看得到第一次的正式发言（真实历史），但看不到它的简报。
+        assert [item["role"] for item in second_call[1]] == ["user", "assistant", "assistant"]
+        assert second_call[1][-1]["text"] == PROACTIVE_REPLY
+
+
+def test_dispatch_returning_false_reports_once_and_keeps_one_committed_row(tmp_path, caplog):
+    """出站端被调用但返回 False：只报一次、只落一条 assistant 行，主链路照常。"""
+    dispatch = Mock(return_value=False)
+    with _session(tmp_path, (PROACTIVE_REPLY, ORDINARY_REPLY)) as session:
+        core, coordinator = session.core, session.coordinator
+        caplog.clear()
+
+        assert coordinator._enqueue_proactive(
+            BRIEF, scene=SCENE, dispatch=dispatch,
+        ).result(timeout=5) is False
+
+        records = [record for record in caplog.records if record.levelno >= logging.WARNING]
+        assert len(records) == 1
+        assert records[0].name.startswith("app.")
+        assert BRIEF not in caplog.text and SCENE.strip() not in caplog.text
+
+        message = _dispatched(dispatch)
+        assert isinstance(message, OutboundMessage)
+        assert (message.text, message.media, message.scene) == (PROACTIVE_REPLY, (), SCENE)
+        # 已落盘的主动发言不重放、不补 user 行，也不因出站失败而撤回。
+        assert _rows(core) == [("assistant", PROACTIVE_REPLY, ())]
+        assert session.users == [] and session.replies == [] and session.errors == []
+
+        coordinator.submit("普通输入")
+        _wait_for(coordinator.barrier)
+        assert session.replies == [ORDINARY_REPLY]
+        assert session.errors == []
+        assert _rows(core) == [
+            ("assistant", PROACTIVE_REPLY, ()), ("user", "普通输入", ()),
+            ("assistant", ORDINARY_REPLY, ()),
+        ]
+
+
+def test_abort_during_host_generation_leaves_no_half_row(tmp_path):
+    """中止信号在生成期间置位：宿主回合不得留下任何半成品行，也不得派发。"""
+    with _session(
+        tmp_path, (HOST_REPLY, ORDINARY_REPLY), client_type=BlockingClient,
+    ) as session:
+        core, coordinator = session.core, session.coordinator
+        path = core.raw_log.path
+        dispatch = Mock()
+        future = coordinator._enqueue_proactive(BRIEF, scene=SCENE, dispatch=dispatch)
+        assert core.client.started.wait(5), "宿主回合未开始"
+        before = path.read_bytes() if path.exists() else None
+
+        cancel = coordinator._cancel
+        assert cancel is not None
+        abort = _background(lambda: coordinator.barrier(abort=True))
+        # 先确定取消已置位，再放行模型：取消与提交的先后不靠 sleep 猜。
+        assert cancel.wait(5), "中止未置位取消信号"
+        core.client.release.set()
+
+        assert future.result(timeout=5) is False
+        assert future.exception() is None
+        abort.result(timeout=5)
+
+        assert dispatch.call_count == 0
+        assert core.client.calls == 1
+        assert session.users == [] and session.replies == [] and session.errors == []
+        after = path.read_bytes() if path.exists() else None
+        assert after == before
+        assert _rows(core) == []
