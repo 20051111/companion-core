@@ -95,7 +95,9 @@ class OutboundMessage:
 
     text: str
     media: tuple[str, ...] = ()
-    scene: str = ""
+    # repr=False keeps the opaque marker out of any repr/str rendering of the envelope, so a
+    # future log line or traceback that formats an envelope can never leak it.
+    scene: str = field(default="", repr=False)
 
 
 GATE_SLEEPING = "sleeping"          # 唯一会触发拦截的 state
