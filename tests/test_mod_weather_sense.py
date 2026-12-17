@@ -804,13 +804,24 @@ def test_paths_outside_the_mod_data_directory_are_rejected(tmp_path, cache_logs,
 def test_cooldown_round_trip(tmp_path, cache_logs):
     data_dir = _data_dir(tmp_path)
     entries = {
-        "heavy_rain": {"last_sent_at": NOW - 10, "mentioned_day": "2026-12-17"},
-        "cold_snap": {"last_sent_at": 0, "mentioned_day": ""},
+        "heavy_rain": {"last_sent_at": NOW - 10, "last_spark_at": NOW - 20,
+                       "mentioned_day": "2026-12-17"},
+        "cold_snap": {"last_sent_at": 0, "last_spark_at": 0, "mentioned_day": ""},
     }
     assert ws_cache.save_cooldown(data_dir, entries) is True
     assert ws_cache.load_cooldown(data_dir) == entries
     assert _warnings(cache_logs) == []
     assert sorted(path.name for path in data_dir.iterdir()) == ["cooldown.json"]
+
+
+def test_legacy_cooldown_defaults_spark_timestamp_without_migrating_passive_time(tmp_path):
+    data_dir = _data_dir(tmp_path)
+    legacy = {"rain": {"last_sent_at": NOW - 10, "mentioned_day": "2026-12-17"}}
+    assert ws_cache.save_cooldown(data_dir, legacy) is True
+    loaded = ws_cache.load_cooldown(data_dir)
+    assert loaded == {"rain": {"last_sent_at": NOW - 10, "last_spark_at": 0.0,
+                               "mentioned_day": "2026-12-17"}}
+    assert loaded["rain"]["last_sent_at"] == NOW - 10
 
 
 def test_missing_cooldown_state_is_silent(tmp_path, cache_logs):
@@ -823,6 +834,8 @@ def test_missing_cooldown_state_is_silent(tmp_path, cache_logs):
     {"entries": {"rain": []}},
     {"entries": {"rain": {"last_sent_at": -1}}},
     {"entries": {"rain": {"last_sent_at": "soon"}}},
+    {"entries": {"rain": {"last_spark_at": -1}}},
+    {"entries": {"rain": {"last_sent_at": NOW, "last_spark_at": "soon"}}},
     {"entries": {"rain": {"last_sent_at": NOW, "mentioned_day": "2026-13-45"}}},
     {"entries": {"rain": {"last_sent_at": NOW, "mentioned_day": "yesterday"}}},
     {"entries": {"r" * 41: {"last_sent_at": NOW}}},
@@ -856,6 +869,8 @@ def test_oversized_cooldown_file_is_rejected(tmp_path, cache_logs):
 @pytest.mark.parametrize("entries", [
     ["rain"],
     {"rain": {"last_sent_at": -1}},
+    {"rain": {"last_spark_at": -1}},
+    {"rain": {"last_sent_at": NOW, "last_spark_at": "soon"}},
     {"rain": {"last_sent_at": NOW, "mentioned_day": "2026-13-45"}},
     {"r" * 41: {"last_sent_at": NOW}},
     {f"l{index}": {"last_sent_at": NOW}
@@ -874,19 +889,22 @@ def test_prune_cooldown_is_pure_and_keeps_today_and_recent_entries():
         "recent": {"last_sent_at": NOW - 100, "mentioned_day": ""},
         "expired": {"last_sent_at": NOW - 20 * 86400, "mentioned_day": ""},
         "today_only": {"last_sent_at": NOW - 20 * 86400, "mentioned_day": today},
+        "spark_recent": {"last_sent_at": NOW - 20 * 86400,
+                         "last_spark_at": NOW - 50, "mentioned_day": ""},
+        "broken_spark": {"last_sent_at": NOW, "last_spark_at": -1},
         "broken": {"last_sent_at": -1},
         "not_a_dict": [],
     }
     snapshot = copy.deepcopy(entries)
     pruned = ws_cache.prune_cooldown(entries, now=NOW)
-    assert set(pruned) == {"recent", "today_only"}
+    assert set(pruned) == {"recent", "today_only", "spark_recent"}
     assert entries == snapshot
     assert ws_cache.prune_cooldown("nope") == {}
     assert set(ws_cache.prune_cooldown(entries, now=NOW, retention_seconds=0)) == {
-        "recent", "today_only",
+        "recent", "today_only", "spark_recent",
     }
     assert set(ws_cache.prune_cooldown(entries, now=NOW, retention_seconds=30 * 86400)) == {
-        "recent", "expired", "today_only",
+        "recent", "expired", "today_only", "spark_recent",
     }
 
 
@@ -896,6 +914,18 @@ def test_prune_cooldown_caps_the_number_of_labels():
     pruned = ws_cache.prune_cooldown(entries, now=NOW)
     assert len(pruned) == ws_cache.MAX_COOLDOWN_ENTRIES
     assert set(pruned) == {f"label{index:03d}" for index in range(ws_cache.MAX_COOLDOWN_ENTRIES)}
+
+
+def test_prune_cooldown_cap_sorts_by_the_latest_channel_timestamp():
+    entries = {f"label{index:03d}": {"last_sent_at": NOW - 1000 - index,
+                                     "last_spark_at": 0, "mentioned_day": ""}
+               for index in range(ws_cache.MAX_COOLDOWN_ENTRIES)}
+    entries["fresh_spark"] = {"last_sent_at": NOW - 5000,
+                               "last_spark_at": NOW, "mentioned_day": ""}
+    pruned = ws_cache.prune_cooldown(entries, now=NOW)
+    assert len(pruned) == ws_cache.MAX_COOLDOWN_ENTRIES
+    assert "fresh_spark" in pruned
+    assert f"label{ws_cache.MAX_COOLDOWN_ENTRIES - 1:03d}" not in pruned
 
 
 def test_day_key_is_a_local_calendar_day():
@@ -1551,3 +1581,961 @@ def test_stage2_modules_are_pure_and_free_of_proactive_delivery_paths():
                 assert node.attr not in FORBIDDEN_CALLABLES, name
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 assert node.func.id not in forbidden_calls, name
+
+
+# =========================================================================== Stage 3
+# 宿主挂钩与按需 / 引信闭环（__init__.py + runtime.py + vocab.py + 声明模板）。
+# 全部用例：tmp_path 隔离、假 opener、零真实网络 / 零真实 LLM / 零真实 embedding。
+
+
+import mods.weather_sense as ws  # noqa: E402
+from mods.weather_sense import runtime as ws_runtime  # noqa: E402
+from mods.weather_sense import vocab as ws_vocab  # noqa: E402
+
+
+REPO_ROOT = PACKAGE.parents[1]
+DECLARATION = REPO_ROOT / "config" / "mods" / "weather_sense.example.yaml"
+
+
+# --------------------------------------------------------------------------- Stage 3 夹具与假实现
+
+
+class Clock:
+    """可注入时钟：零系统时间依赖。"""
+
+    def __init__(self, now=NOW):
+        self.now = float(now)
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += float(seconds)
+        return self.now
+
+
+class Turn:
+    """最小回合对象：只提供 ``msg_ids`` 与 ``now``（供按需命中指纹使用）。"""
+
+    def __init__(self, *, msg_ids=(1,), now=NOW):
+        self.msg_ids = tuple(msg_ids)
+        self.now = now
+
+
+class FakeView:
+    """只读数据口假实现：``active_window()`` 返回双边对话窗口。"""
+
+    def __init__(self, messages=(), error=None):
+        self.messages = messages
+        self.error = error
+        self.calls = 0
+
+    def active_window(self):
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.messages
+
+
+class FakePeer:
+    """mod 间协作口假实现：记录 ``publish(event, payload)``。"""
+
+    def __init__(self, error=None):
+        self.error = error
+        self.events = []
+
+    def publish(self, event, payload):
+        if self.error is not None:
+            raise self.error
+        self.events.append((event, payload))
+
+
+class FakeRuleHandle:
+    """CC-11 规则总线假实现。"""
+
+    def __init__(self, accepted=True, error=None):
+        self.accepted = accepted
+        self.error = error
+        self.calls = []
+
+    def register(self, rule_id, **kwargs):
+        if self.error is not None:
+            raise self.error
+        self.calls.append((rule_id, kwargs))
+        return self.accepted
+
+
+class FakeCommandRegistrar:
+    """CC-03 管理员命令注册假实现。"""
+
+    def __init__(self, accepted=True, error=None):
+        self.accepted = accepted
+        self.error = error
+        self.calls = []
+
+    def __call__(self, name, handler, **kwargs):
+        if self.error is not None:
+            raise self.error
+        self.calls.append((name, handler, kwargs))
+        return self.accepted
+
+
+@pytest.fixture
+def mod(monkeypatch, tmp_path):
+    """把模块级运行态复位为「未激活」，并把仓库根指向 ``tmp_path``（零真实写入）。"""
+    monkeypatch.setattr(ws, "_view", None)
+    monkeypatch.setattr(ws, "_peer", None)
+    monkeypatch.setattr(ws, "_runtime", None)
+    monkeypatch.setattr(ws, "_hit_key", None)
+    monkeypatch.setattr(ws, "_refresh_interval",
+                        float(ws_params.DEFAULTS.refresh_interval_seconds))
+    monkeypatch.setattr(ws, "find_repo_root", lambda source: tmp_path)
+    return ws
+
+
+@pytest.fixture
+def mod_logs(caplog):
+    caplog.set_level(logging.WARNING)
+    return caplog
+
+
+def _quiet_row(date, **overrides):
+    values = dict(tmax=20.0, tmin=11.0, amax=21.0, amin=11.5,
+                  precip=0.0, wind=12.0, humidity=55.0, code=0)
+    values.update(overrides)
+    return _row(date, **values)
+
+
+def _rows(kind):
+    """构造能稳定触发指定异动的三天客观气象（昨 / 今 / 明）。"""
+    if kind == "ordinary":
+        return [_quiet_row("2026-12-16"), _quiet_row("2026-12-17"), _quiet_row("2026-12-18")]
+    if kind == "cliff_drop":
+        return [
+            _quiet_row("2026-12-16", tmax=30.0, tmin=18.0, amax=30.5, amin=18.5),
+            _quiet_row("2026-12-17", tmax=18.0, tmin=9.0, amax=18.5, amin=9.5),
+            _quiet_row("2026-12-18"),
+        ]
+    if kind == "cliff_rise":
+        return [
+            _quiet_row("2026-12-16", tmax=8.0, tmin=0.0, amax=8.5, amin=0.5),
+            _quiet_row("2026-12-17", tmax=20.0, tmin=11.0, amax=21.0, amin=11.5),
+            _quiet_row("2026-12-18"),
+        ]
+    if kind == "feels_gap":
+        return [
+            _quiet_row("2026-12-16"),
+            _quiet_row("2026-12-17", amax=28.0, amin=16.0),
+            _quiet_row("2026-12-18"),
+        ]
+    if kind == "severe":
+        return [
+            _quiet_row("2026-12-16"),
+            _quiet_row("2026-12-17", code=95, precip=40.0, wind=45.0),
+            _quiet_row("2026-12-18"),
+        ]
+    if kind == "cliff_drop_and_severe":
+        return [
+            _quiet_row("2026-12-16", tmax=30.0, tmin=18.0, amax=30.5, amin=18.5),
+            _quiet_row("2026-12-17", tmax=18.0, tmin=9.0, amax=18.5, amin=9.5,
+                       code=95, precip=40.0, wind=45.0),
+            _quiet_row("2026-12-18"),
+        ]
+    raise AssertionError(f"unknown scenario: {kind}")
+
+
+def _clearing_rows():
+    """连续 3 天阴雨后今日转晴（需 ``past_days = 3``）。"""
+    grey = dict(code=3, precip=5.0, humidity=85.0)
+    return [
+        _quiet_row("2026-12-14", tmax=17.0, tmin=10.0, amax=18.0, amin=10.5, **grey),
+        _quiet_row("2026-12-15", tmax=17.0, tmin=10.0, amax=18.0, amin=10.5, **grey),
+        _quiet_row("2026-12-16", tmax=17.0, tmin=10.0, amax=18.0, amin=10.5, **grey),
+        _quiet_row("2026-12-17", tmax=18.0, tmin=10.0, amax=19.0, amin=10.5),
+        _quiet_row("2026-12-18", tmax=19.0, tmin=11.0, amax=20.0, amin=11.5),
+    ]
+
+
+class PayloadOpener:
+    """每次调用都返回一份**全新**假响应（同一响应体不会被二次读空）。"""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.calls = []
+
+    def __call__(self, request, timeout):
+        self.calls.append((request, timeout))
+        return FakeResponse(json.dumps(_payload(self.rows)).encode("utf-8"))
+
+
+def _opener_for(rows):
+    return PayloadOpener(rows)
+
+
+def _install(monkeypatch, tmp_path, *, opener=None, clock=None, params=None, data_dir=None):
+    """直接装一个可注入的运行态引擎（等价于 on_process_start 成功后的状态）。"""
+    runtime = ws_runtime.Runtime(
+        data_dir if data_dir is not None else _data_dir(tmp_path),
+        params if params is not None else ws_params.DEFAULTS,
+        clock=clock if clock is not None else Clock(),
+        opener=opener,
+    )
+    monkeypatch.setattr(ws, "_runtime", runtime)
+    return runtime
+
+
+def _tick(tmp_path):
+    jobs = ws.scheduled_jobs()
+    assert len(jobs) == 1
+    interval, callback = jobs[0]
+    assert interval > 0
+    callback()
+    return jobs
+
+
+# --------------------------------------------------------------------------- ① 声明模板
+
+
+def test_declaration_template_is_disabled_by_default_and_declares_the_cache_exclusion():
+    assert DECLARATION.is_file()
+    declared = yaml.safe_load(DECLARATION.read_text(encoding="utf-8"))
+    assert isinstance(declared, dict)
+    assert declared["enabled"] is False
+    assert declared["module"] == "mods.weather_sense"
+    assert declared["snapshot_exclude"] == ["modsdata/weather_sense/cache"]
+    text = DECLARATION.read_text(encoding="utf-8")
+    for banned in ("api_key", "apikey", "token", "secret", "password"):
+        assert banned not in text.lower()
+
+
+# --------------------------------------------------------------------------- ② 未激活态
+
+
+def test_inactive_module_returns_safe_defaults_with_zero_logs_and_zero_io(mod, mod_logs, tmp_path):
+    turn = Turn()
+    assert ws.scheduled_jobs() == ()
+    assert ws.dynamic_blocks(turn) == ()
+    assert ws.exposed_state() == {}
+    ws.on_rule_hits(turn, [{"rule_id": ws_vocab.RULE_ID}])
+    assert ws.dynamic_blocks(turn) == ()
+    assert ws.bind_view(FakeView()) is None
+    assert ws.bind_peer(FakePeer()) is None
+    assert ws.on_process_stop() is None
+    assert _warnings(mod_logs) == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_inactive_command_handler_reports_inactive_without_logging(mod, mod_logs):
+    registrar = FakeCommandRegistrar()
+    ws.bind_commands(registrar)
+    assert len(registrar.calls) == 1
+    name, handler, kwargs = registrar.calls[0]
+    assert name == ws.COMMAND_NAME == "/weather"
+    assert kwargs.get("usage") == ws.USAGE
+    assert handler("status") == "weather_sense 未激活"
+    assert handler("refresh") == "weather_sense 未激活"
+    assert _warnings(mod_logs) == []
+
+
+def test_process_start_without_repository_root_keeps_the_module_inactive(mod, mod_logs,
+                                                                       monkeypatch, tmp_path):
+    monkeypatch.setattr(ws, "find_repo_root", lambda source: None)
+    assert ws.on_process_start() is None
+    assert ws.scheduled_jobs() == ()
+    assert ws.dynamic_blocks(Turn()) == ()
+    records = _warnings(mod_logs)
+    assert len(records) == 1
+    assert "inactive" in records[0].getMessage()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_process_start_loads_params_and_process_stop_releases_the_runtime(mod, mod_logs, tmp_path):
+    assert ws.on_process_start() is None
+    assert (_data_dir(tmp_path) / ws_params.PARAMS_FILE_NAME).is_file()
+    jobs = ws.scheduled_jobs()
+    assert len(jobs) == 1
+    assert jobs[0][0] == float(ws_params.DEFAULTS.refresh_interval_seconds)
+    assert _warnings(mod_logs) == []
+    assert ws.on_process_stop() is None
+    assert ws.scheduled_jobs() == ()
+    assert ws.exposed_state() == {}
+
+
+# --------------------------------------------------------------------------- ③ 后台静默刷新
+
+
+def test_scheduled_tick_refreshes_and_persists_the_cache(mod, mod_logs, tmp_path, monkeypatch):
+    opener = _opener_for(_rows("ordinary"))
+    clock = Clock()
+    _install(monkeypatch, tmp_path, opener=opener, clock=clock)
+    _tick(tmp_path)
+
+    assert len(opener.calls) == 1
+    request, timeout = opener.calls[0]
+    assert ws_net.is_allowed_url(request.full_url)
+    assert request.get_method() == "GET"
+    assert timeout == float(ws_params.DEFAULTS.request_timeout_seconds)
+    path = ws_cache.forecast_path(_data_dir(tmp_path))
+    assert path.is_file()
+    payload, fresh = ws_cache.load_forecast(_data_dir(tmp_path), now=clock.now)
+    assert fresh is True
+    assert isinstance(payload, dict) and "daily" in payload
+    assert _warnings(mod_logs) == []
+
+
+def test_scheduled_tick_never_touches_the_network_from_the_dialogue_hooks(mod, mod_logs,
+                                                                         tmp_path, monkeypatch):
+    opener = _opener_for(_rows("ordinary"))
+    clock = Clock()
+    # 零网络预置本地缓存（只写 modsdata/weather_sense/cache/forecast.json，信封 fetched_at 与运行态
+    # 时钟一致 → TTL 内新鲜）：让按需块有客观气象可读，同时对话钩子仍然一次网络都不碰。
+    assert ws_cache.save_forecast(_data_dir(tmp_path), _payload(_rows("ordinary")),
+                                  now=clock.now) is True
+    _install(monkeypatch, tmp_path, opener=opener, clock=clock)
+    assert ws.dynamic_blocks(Turn()) == ()
+    ws.on_rule_hits(Turn(), [{"rule_id": ws_vocab.RULE_ID}])
+    blocks = ws.dynamic_blocks(Turn())
+    assert blocks and all(ws_rules.ON_DEMAND_GUARD in block for block in blocks)
+    assert ws.exposed_state() != {}
+    assert opener.calls == []
+    assert _warnings(mod_logs) == []
+
+
+def test_network_failure_logs_once_and_keeps_the_previous_cache(mod, mod_logs, tmp_path,
+                                                                monkeypatch):
+    clock = Clock()
+    opener = _opener_for(_rows("ordinary"))
+    _install(monkeypatch, tmp_path, opener=opener, clock=clock)
+    _tick(tmp_path)
+    mod_logs.clear()
+
+    broken = FakeOpener(error=TimeoutError("slow"))
+    ws._runtime._opener = broken
+    _tick(tmp_path)
+
+    records = _warnings(mod_logs)
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert records[0].name == ws_net.__name__
+    assert "category=timeout" in records[0].getMessage()
+    assert "slow" not in records[0].getMessage()
+    state = ws.exposed_state()
+    assert state["has_data"] is True
+    assert ws_cache.forecast_path(_data_dir(tmp_path)).is_file()
+
+
+def test_network_failure_without_any_cache_degrades_to_no_data(mod, mod_logs, tmp_path,
+                                                               monkeypatch):
+    opener = FakeOpener(error=urllib.error.URLError("dns boom"))
+    _install(monkeypatch, tmp_path, opener=opener, clock=Clock())
+    _tick(tmp_path)
+    records = _warnings(mod_logs)
+    assert len(records) == 1
+    assert "category=network" in records[0].getMessage()
+    assert "boom" not in records[0].getMessage()
+    assert ws.dynamic_blocks(Turn()) == ()
+    state = ws.exposed_state()
+    assert state["has_data"] is False
+    assert state["anomaly_kinds"] == []
+
+
+def test_corrupted_cache_logs_once_and_degrades_to_silence(mod, mod_logs, tmp_path, monkeypatch):
+    data_dir = _data_dir(tmp_path)
+    path = ws_cache.forecast_path(data_dir)
+    path.parent.mkdir(parents=True)
+    original = b'{"fetched_at": 1, "data": {'
+    path.write_bytes(original)
+
+    opener = FakeOpener(error=TimeoutError("slow"))
+    _install(monkeypatch, tmp_path, opener=opener, clock=Clock())
+    assert ws.dynamic_blocks(Turn()) == ()
+
+    records = _warnings(mod_logs)
+    assert len(records) == 1
+    assert records[0].name == ws_cache.__name__
+    assert "fetched_at" not in records[0].getMessage()
+    assert opener.calls == []
+    assert path.read_bytes() == original
+
+
+def test_unparsable_payload_logs_once_and_keeps_the_module_alive(mod, mod_logs, tmp_path,
+                                                                 monkeypatch):
+    opener = FakeOpener(FakeResponse(b'{"daily": {"time": []}}'))
+    _install(monkeypatch, tmp_path, opener=opener, clock=Clock())
+    _tick(tmp_path)
+    records = _warnings(mod_logs)
+    assert len(records) == 1
+    assert "unparsable_payload" in records[0].getMessage()
+    assert ws.dynamic_blocks(Turn()) == ()
+
+
+# --------------------------------------------------------------------------- ④ 普通天气零注入
+
+
+def test_ordinary_weather_never_injects_anything(mod, mod_logs, tmp_path, monkeypatch):
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("ordinary")), clock=Clock())
+    _tick(tmp_path)
+    assert ws.dynamic_blocks(Turn()) == ()
+    assert ws.dynamic_blocks(Turn()) == ()
+    state = ws.exposed_state()
+    assert state["has_data"] is True
+    assert state["anomaly_kinds"] == []
+    assert _warnings(mod_logs) == []
+
+
+# --------------------------------------------------------------------------- ⑤ 被动注入与防复读
+
+
+@pytest.mark.parametrize("kind", ["cliff_drop", "cliff_rise", "feels_gap", "severe"])
+def test_each_anomaly_kind_injects_an_objective_block_once_per_day(mod, mod_logs, tmp_path,
+                                                                  monkeypatch, kind):
+    clock = Clock()
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows(kind)), clock=clock)
+    _tick(tmp_path)
+
+    turn = Turn(now=int(clock.now))
+    blocks = ws.dynamic_blocks(turn)
+    assert len(blocks) == 1
+    block = blocks[0]
+    assert "用户所在地" in block
+    assert "护栏" in block
+    for phrase in BANNED_FICTION_PHRASES:
+        assert phrase not in block, phrase
+    assert ws.exposed_state()["anomaly_kinds"]
+
+    # 当天再次调用：整日不再重复注入（防复读）
+    assert ws.dynamic_blocks(turn) == ()
+    assert ws.dynamic_blocks(turn) == ()
+    assert _warnings(mod_logs) == []
+
+
+def test_clearing_after_a_long_grey_streak_injects_once_per_day(mod, mod_logs, tmp_path,
+                                                                monkeypatch):
+    monkeypatch.setattr(ws_runtime, "PAST_DAYS", 3)
+    clock = Clock()
+    _install(monkeypatch, tmp_path, opener=_opener_for(_clearing_rows()), clock=clock)
+    _tick(tmp_path)
+
+    turn = Turn(now=int(clock.now))
+    blocks = ws.dynamic_blocks(turn)
+    assert len(blocks) == 1
+    assert "护栏" in blocks[0]
+    assert ws.dynamic_blocks(turn) == ()
+    assert _warnings(mod_logs) == []
+
+
+def test_peer_first_spark_does_not_suppress_the_passive_block(mod, mod_logs, tmp_path,
+                                                              monkeypatch):
+    clock = Clock()
+    peer = FakePeer()
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("cliff_drop")), clock=clock)
+    ws.bind_peer(peer)
+    _tick(tmp_path)
+    assert len(peer.events) == 1
+
+    turn = Turn(now=int(clock.now))
+    assert len(ws.dynamic_blocks(turn)) == 1
+    assert ws.dynamic_blocks(turn) == ()
+    _tick(tmp_path)
+    assert len(peer.events) == 1
+    entry = ws_cache.load_cooldown(_data_dir(tmp_path))["weather:cliff_drop"]
+    assert entry == {"last_sent_at": clock.now, "last_spark_at": clock.now,
+                     "mentioned_day": ws_cache.day_key(clock.now)}
+    assert _warnings(mod_logs) == []
+
+
+def test_passive_first_does_not_suppress_the_first_spark(mod, mod_logs, tmp_path, monkeypatch):
+    clock = Clock()
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("cliff_drop")), clock=clock)
+    _tick(tmp_path)  # 未绑定 peer：只刷新，不消费引信冷却
+    turn = Turn(now=int(clock.now))
+    assert len(ws.dynamic_blocks(turn)) == 1
+    assert ws.dynamic_blocks(turn) == ()
+
+    peer = FakePeer()
+    ws.bind_peer(peer)
+    _tick(tmp_path)
+    assert len(peer.events) == 1
+    assert ws.dynamic_blocks(turn) == ()
+    _tick(tmp_path)
+    assert len(peer.events) == 1
+    entry = ws_cache.load_cooldown(_data_dir(tmp_path))["weather:cliff_drop"]
+    assert entry["last_sent_at"] == clock.now
+    assert entry["last_spark_at"] == clock.now
+    assert entry["mentioned_day"] == ws_cache.day_key(clock.now)
+    assert _warnings(mod_logs) == []
+
+
+def test_legacy_passive_timestamp_does_not_become_a_spark_cooldown(mod, mod_logs, tmp_path,
+                                                                   monkeypatch):
+    clock = Clock()
+    data_dir = _data_dir(tmp_path)
+    assert ws_cache.save_cooldown(data_dir, {"weather:cliff_drop": {
+        "last_sent_at": clock.now, "mentioned_day": "",
+    }}) is True
+    peer = FakePeer()
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("cliff_drop")), clock=clock)
+    ws.bind_peer(peer)
+    _tick(tmp_path)
+    assert len(peer.events) == 1
+    entry = ws_cache.load_cooldown(data_dir)["weather:cliff_drop"]
+    assert entry["last_sent_at"] == clock.now
+    assert entry["last_spark_at"] == clock.now
+    assert _warnings(mod_logs) == []
+
+
+def test_passive_block_can_be_injected_again_on_the_next_day(mod, mod_logs, tmp_path,
+                                                            monkeypatch):
+    clock = Clock()
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("cliff_drop")), clock=clock)
+    _tick(tmp_path)
+
+    first = ws.dynamic_blocks(Turn(now=int(clock.now)))
+    assert len(first) == 1
+    assert ws.dynamic_blocks(Turn(now=int(clock.now))) == ()
+
+    clock.advance(2 * 86400)
+    again = ws.dynamic_blocks(Turn(now=int(clock.now)))
+    assert len(again) == 1
+    assert again[0] == first[0]
+    assert _warnings(mod_logs) == []
+
+
+def test_passive_block_switches_to_another_label_on_the_same_day(mod, mod_logs, tmp_path,
+                                                                 monkeypatch):
+    clock = Clock()
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("cliff_drop_and_severe")),
+             clock=clock)
+    _tick(tmp_path)
+
+    turn = Turn(now=int(clock.now))
+    first = ws.dynamic_blocks(turn)
+    assert len(first) == 1
+    second = ws.dynamic_blocks(turn)
+    assert len(second) == 1
+    assert second[0] != first[0]
+    assert ws.dynamic_blocks(turn) == ()
+    assert _warnings(mod_logs) == []
+
+
+def test_bilateral_view_stops_repeating_when_weather_was_already_discussed(mod, mod_logs,
+                                                                         tmp_path, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(ws, "_now", clock)
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("cliff_drop")), clock=clock)
+    _tick(tmp_path)
+
+    view = FakeView(({"role": "user", "text": "今天天气怎么样", "ts": clock.now},))
+    ws.bind_view(view)
+    assert ws.dynamic_blocks(Turn(now=int(clock.now))) == ()
+    assert view.calls == 1
+    assert ws.dynamic_blocks(Turn(now=int(clock.now))) == ()
+    assert _warnings(mod_logs) == []
+
+
+def test_bilateral_discussion_preserves_both_channel_timestamps(mod, mod_logs, tmp_path,
+                                                               monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(ws, "_now", clock)
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("cliff_drop")), clock=clock)
+    ws.bind_peer(FakePeer())
+    _tick(tmp_path)
+    ws.bind_view(FakeView(({"role": "user", "text": "今天天气怎么样", "ts": clock.now},)))
+    assert ws.dynamic_blocks(Turn(now=int(clock.now))) == ()
+    entry = ws_cache.load_cooldown(_data_dir(tmp_path))["weather:cliff_drop"]
+    assert entry == {"last_sent_at": 0.0, "last_spark_at": clock.now,
+                     "mentioned_day": ws_cache.day_key(clock.now)}
+    assert _warnings(mod_logs) == []
+
+
+def test_bilateral_view_only_counts_messages_from_today(mod, mod_logs, tmp_path, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(ws, "_now", clock)
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("cliff_drop")), clock=clock)
+    _tick(tmp_path)
+
+    ws.bind_view(FakeView(({"role": "user", "text": "前天天气如何", "ts": clock.now - 2 * 86400},)))
+    assert len(ws.dynamic_blocks(Turn(now=int(clock.now)))) == 1
+    assert _warnings(mod_logs) == []
+
+
+def test_bilateral_view_failures_are_isolated(mod, mod_logs, tmp_path, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(ws, "_now", clock)
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("cliff_drop")), clock=clock)
+    _tick(tmp_path)
+
+    ws.bind_view(FakeView(error=RuntimeError("boom")))
+    blocks = ws.dynamic_blocks(Turn(now=int(clock.now)))
+    assert len(blocks) == 1
+    records = _warnings(mod_logs)
+    assert len(records) == 1
+    assert "boom" not in records[0].getMessage()
+
+
+# --------------------------------------------------------------------------- ⑥ 规则总线命中与 carry_turns
+
+
+def test_bind_rules_registers_literal_keywords_with_carry_turns_two(mod, mod_logs):
+    handle = FakeRuleHandle()
+    assert ws.bind_rules(handle) is None
+    assert len(handle.calls) == 1
+    rule_id, kwargs = handle.calls[0]
+    assert rule_id == ws_vocab.RULE_ID
+    assert kwargs["carry_turns"] == ws_vocab.CARRY_TURNS == 2
+    keywords = kwargs["keywords"]
+    assert tuple(keywords) == ws_vocab.RULE_KEYWORDS
+    assert all(isinstance(word, str) and word and not any(char.isspace() for char in word)
+               for word in keywords)
+    for group in (ws_vocab.WEATHER_KEYWORDS, ws_vocab.FEELS_KEYWORDS,
+                  ws_vocab.CLOTHING_KEYWORDS, ws_vocab.OUTDOOR_KEYWORDS):
+        assert set(group) <= set(keywords)
+    assert _warnings(mod_logs) == []
+
+
+def test_vocab_is_a_pure_literal_word_list():
+    assert ws_vocab.CARRY_TURNS == 2
+    assert ws_vocab.RULE_ID.isidentifier()
+    assert len(ws_vocab.RULE_KEYWORDS) == len(set(ws_vocab.RULE_KEYWORDS))
+    assert ws_vocab.mentions_weather("今天天气怎么样") is True
+    assert ws_vocab.mentions_weather("带把伞出门") is True
+    assert ws_vocab.mentions_weather("写代码") is False
+    # 非 ASCII 字节串只能在运行期构造（源码里不允许出现非 ASCII 字节字面量）
+    for value in (None, 1, "天气".encode("utf-8"), [], {}):
+        assert ws_vocab.mentions_weather(value) is False
+    tree = ast.parse((PACKAGE / "vocab.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            assert all(alias.name.split(".")[0] != "re" for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module != "re"
+        elif isinstance(node, ast.Call):
+            func = node.func
+            name = getattr(func, "attr", None) or getattr(func, "id", None)
+            assert name != "compile"
+
+
+def test_bind_rules_failures_are_isolated_with_one_warning(mod, mod_logs):
+    ws.bind_rules(None)
+    assert len(_warnings(mod_logs)) == 1
+    mod_logs.clear()
+    ws.bind_rules(FakeRuleHandle(error=RuntimeError("boom")))
+    assert len(_warnings(mod_logs)) == 1
+    assert "boom" not in _warnings(mod_logs)[0].getMessage()
+    mod_logs.clear()
+    ws.bind_rules(FakeRuleHandle(accepted=False))
+    assert len(_warnings(mod_logs)) == 1
+
+
+def test_rule_hit_injects_the_on_demand_summary_only_for_that_turn(mod, mod_logs, tmp_path,
+                                                                  monkeypatch):
+    clock = Clock()
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("ordinary")), clock=clock)
+    _tick(tmp_path)
+
+    turn = Turn(now=int(clock.now))
+    assert ws.dynamic_blocks(turn) == ()          # 未命中轮：零注入
+
+    ws.on_rule_hits(turn, [{"rule_id": ws_vocab.RULE_ID}])
+    blocks = ws.dynamic_blocks(turn)
+    assert len(blocks) == 1
+    block = blocks[0]
+    assert ws_rules.ON_DEMAND_GUARD in block
+    assert "无关则直接忽略" in block
+    assert "不沉淀进长期历史" in block
+    assert "今日" in block and "明日" in block
+    for phrase in BANNED_FICTION_PHRASES:
+        assert phrase not in block, phrase
+
+    # 标记绝不跨轮残留
+    assert ws.dynamic_blocks(turn) == ()
+    assert _warnings(mod_logs) == []
+
+
+def test_rule_hit_marker_is_dropped_when_the_turn_fingerprint_differs(mod, mod_logs, tmp_path,
+                                                                      monkeypatch):
+    clock = Clock()
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("ordinary")), clock=clock)
+    _tick(tmp_path)
+
+    ws.on_rule_hits(Turn(msg_ids=(1,), now=int(clock.now)),
+                    [{"rule_id": ws_vocab.RULE_ID}])
+    assert ws.dynamic_blocks(Turn(msg_ids=(2,), now=int(clock.now))) == ()
+    assert _warnings(mod_logs) == []
+
+
+def test_rule_hits_from_other_rules_are_ignored(mod, mod_logs, tmp_path, monkeypatch):
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("ordinary")), clock=Clock())
+    _tick(tmp_path)
+    turn = Turn()
+    ws.on_rule_hits(turn, [{"rule_id": "other_mod_rule"}])
+    assert ws.dynamic_blocks(turn) == ()
+    ws.on_rule_hits(turn, [{}])
+    assert ws.dynamic_blocks(turn) == ()
+    ws.on_rule_hits(turn, "not a sequence")
+    assert ws.dynamic_blocks(turn) == ()
+    assert _warnings(mod_logs) == []
+
+
+def test_on_demand_block_stays_silent_without_weather_data(mod, mod_logs, tmp_path, monkeypatch):
+    _install(monkeypatch, tmp_path, opener=FakeOpener(error=TimeoutError("slow")), clock=Clock())
+    turn = Turn()
+    ws.on_rule_hits(turn, [{"rule_id": ws_vocab.RULE_ID}])
+    assert ws.dynamic_blocks(turn) == ()
+
+
+# --------------------------------------------------------------------------- ⑦ spark_signal 投递
+
+
+def test_spark_signal_is_published_as_pure_json(mod, mod_logs, tmp_path, monkeypatch):
+    clock = Clock()
+    peer = FakePeer()
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("cliff_drop")), clock=clock)
+    ws.bind_peer(peer)
+    _tick(tmp_path)
+
+    assert len(peer.events) == 1
+    event, payload = peer.events[0]
+    assert event == ws.SPARK_EVENT == ws_rules.SIGNAL_NAME == "spark_signal"
+    assert json.loads(json.dumps(payload)) == payload
+    assert payload["source"] == MOD_NAME
+    assert payload["cooldown_label"] == ws_rules.cooldown_label_for(payload["kind"])
+    assert payload["ttl_seconds"] == ws_rules.DEFAULT_SPARK_TTL_SECONDS
+    assert payload["generated_at"] == clock.now
+    assert payload["expires_at"] == clock.now + ws_rules.DEFAULT_SPARK_TTL_SECONDS
+    assert _warnings(mod_logs) == []
+
+
+def test_spark_signal_is_not_republished_inside_the_cooldown(mod, mod_logs, tmp_path,
+                                                            monkeypatch):
+    clock = Clock()
+    peer = FakePeer()
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("cliff_drop")), clock=clock)
+    ws.bind_peer(peer)
+    _tick(tmp_path)
+    assert len(peer.events) == 1
+
+    _tick(tmp_path)
+    assert len(peer.events) == 1
+
+    clock.advance(ws_params.DEFAULTS.anomaly_cooldown_seconds + 1)
+    _tick(tmp_path)
+    assert len(peer.events) == 2
+    assert _warnings(mod_logs) == []
+
+
+def test_spark_delivery_degrades_silently_without_a_peer(mod, mod_logs, tmp_path, monkeypatch):
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("cliff_drop")), clock=Clock())
+    assert ws.bind_peer(None) is None
+    _tick(tmp_path)
+    assert _warnings(mod_logs) == []
+
+
+def test_spark_publish_failure_is_isolated_with_one_warning(mod, mod_logs, tmp_path, monkeypatch):
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("cliff_drop")), clock=Clock())
+    ws.bind_peer(FakePeer(error=RuntimeError("boom")))
+    _tick(tmp_path)
+    records = _warnings(mod_logs)
+    assert len(records) == 1
+    assert "boom" not in records[0].getMessage()
+
+
+def test_ordinary_weather_publishes_no_spark_signal(mod, mod_logs, tmp_path, monkeypatch):
+    peer = FakePeer()
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("ordinary")), clock=Clock())
+    ws.bind_peer(peer)
+    _tick(tmp_path)
+    assert peer.events == []
+    assert _warnings(mod_logs) == []
+
+
+# --------------------------------------------------------------------------- ⑧ 管理员指令三态
+
+
+def test_admin_command_status_refresh_and_sim(mod, mod_logs, tmp_path, monkeypatch):
+    clock = Clock()
+    opener = _opener_for(_rows("ordinary"))
+    _install(monkeypatch, tmp_path, opener=opener, clock=clock)
+    _tick(tmp_path)
+
+    registrar = FakeCommandRegistrar()
+    ws.bind_commands(registrar)
+    assert len(registrar.calls) == 1
+    handler = registrar.calls[0][1]
+
+    status = handler("status")
+    assert isinstance(status, str) and status
+    assert "气象状态" in status and "缓存" in status
+
+    calls_before = len(opener.calls)
+    refreshed = handler("refresh")
+    assert isinstance(refreshed, str) and "已立即刷新一次气象缓存" in refreshed
+    assert len(opener.calls) == calls_before + 1
+
+    calls_before = len(opener.calls)
+    simulated = handler("sim cliff_drop")
+    assert isinstance(simulated, str) and "模拟 cliff_drop" in simulated
+    assert len(opener.calls) == calls_before      # sim 绝不触网
+    assert _warnings(mod_logs) == []
+
+
+def test_admin_command_usage_and_unknown_arguments(mod, mod_logs, tmp_path, monkeypatch):
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("ordinary")), clock=Clock())
+    registrar = FakeCommandRegistrar()
+    ws.bind_commands(registrar)
+    handler = registrar.calls[0][1]
+    for argument in ("", "   ", "sim", "sim unknown_kind", "bogus", None, 42):
+        assert handler(argument) == ws.USAGE
+    assert _warnings(mod_logs) == []
+
+
+def test_admin_command_sim_restores_the_runtime_state(mod, mod_logs, tmp_path, monkeypatch):
+    clock = Clock()
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("ordinary")), clock=clock)
+    _tick(tmp_path)
+    before = ws.exposed_state()
+
+    registrar = FakeCommandRegistrar()
+    ws.bind_commands(registrar)
+    handler = registrar.calls[0][1]
+    assert "命中异动 cliff_drop" in handler("sim 断崖降温")
+
+    after = ws.exposed_state()
+    assert after["anomaly_kinds"] == before["anomaly_kinds"] == []
+    assert _warnings(mod_logs) == []
+
+
+def test_admin_command_registration_failures_are_isolated(mod, mod_logs):
+    ws.bind_commands(None)
+    assert len(_warnings(mod_logs)) == 1
+    mod_logs.clear()
+    ws.bind_commands(FakeCommandRegistrar(error=RuntimeError("boom")))
+    records = _warnings(mod_logs)
+    assert len(records) == 1
+    assert "boom" not in records[0].getMessage()
+    mod_logs.clear()
+    ws.bind_commands(FakeCommandRegistrar(accepted=False))
+    assert len(_warnings(mod_logs)) == 1
+
+
+# --------------------------------------------------------------------------- ⑨ 异常隔离
+
+
+def test_dynamic_blocks_failure_is_isolated_with_one_warning(mod, mod_logs, tmp_path,
+                                                            monkeypatch):
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("cliff_drop")), clock=Clock())
+
+    def boom(self):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ws_runtime.Runtime, "passive_block", boom)
+    assert ws.dynamic_blocks(Turn()) == ()
+    records = _warnings(mod_logs)
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert "boom" not in records[0].getMessage()
+
+
+def test_scheduled_tick_failure_is_isolated_with_one_warning(mod, mod_logs, tmp_path,
+                                                            monkeypatch):
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("ordinary")), clock=Clock())
+
+    def boom(self):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ws_runtime.Runtime, "refresh", boom)
+    _tick(tmp_path)
+    records = _warnings(mod_logs)
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert "boom" not in records[0].getMessage()
+
+
+def test_exposed_state_failure_is_isolated_with_one_warning(mod, mod_logs, tmp_path,
+                                                            monkeypatch):
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("ordinary")), clock=Clock())
+
+    def boom(self):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ws_runtime.Runtime, "exposed", boom)
+    assert ws.exposed_state() == {}
+    records = _warnings(mod_logs)
+    assert len(records) == 1
+    assert "boom" not in records[0].getMessage()
+
+
+def test_rule_hit_failure_is_isolated_with_one_warning(mod, mod_logs, tmp_path, monkeypatch):
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("ordinary")), clock=Clock())
+
+    def boom(self):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ws_runtime.Runtime, "mark_rule_hit", boom)
+    assert ws.on_rule_hits(Turn(), [{"rule_id": ws_vocab.RULE_ID}]) is None
+    records = _warnings(mod_logs)
+    assert len(records) == 1
+    assert "boom" not in records[0].getMessage()
+
+
+def test_command_failure_returns_a_string_and_logs_once(mod, mod_logs, tmp_path, monkeypatch):
+    _install(monkeypatch, tmp_path, opener=_opener_for(_rows("ordinary")), clock=Clock())
+    registrar = FakeCommandRegistrar()
+    ws.bind_commands(registrar)
+    handler = registrar.calls[0][1]
+
+    def boom(self):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ws_runtime.Runtime, "exposed", boom)
+    result = handler("status")
+    assert isinstance(result, str)
+    records = _warnings(mod_logs)
+    assert len(records) == 1
+    assert "boom" not in records[0].getMessage()
+
+
+def test_runtime_never_raises_on_hostile_params_and_clock(mod, mod_logs, tmp_path, monkeypatch):
+    runtime = ws_runtime.Runtime(_data_dir(tmp_path), "not params", clock="not callable",
+                                 opener=None)
+    monkeypatch.setattr(ws, "_runtime", runtime)
+    assert ws.dynamic_blocks(Turn()) == ()
+    assert isinstance(ws.exposed_state(), dict)
+    assert ws.scheduled_jobs() == () or len(ws.scheduled_jobs()) == 1
+
+
+# --------------------------------------------------------------------------- ⑩ Stage 3 源码纪律
+
+
+def test_stage3_modules_stay_inside_the_mod_and_free_of_proactive_delivery():
+    names = {path.name for path in PACKAGE.glob("*.py")}
+    assert {"__init__.py", "runtime.py", "vocab.py"} <= names
+    for source_path in sorted(PACKAGE.glob("*.py")):
+        source = source_path.read_text(encoding="utf-8")
+        lowered = source.lower()
+        for word in FORBIDDEN_WORDS:
+            assert word not in lowered, source_path
+        for forbidden in FORBIDDEN_CALLABLES:
+            assert forbidden not in source, source_path
+        tree = ast.parse(source, filename=str(source_path))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                if isinstance(node, ast.ImportFrom) and node.level:
+                    continue
+                for imported in _imported_roots(node):
+                    assert imported.split(".")[0] != "app", source_path
+                    if imported.startswith("mods."):
+                        assert imported == "mods.weather_sense" \
+                            or imported.startswith("mods.weather_sense."), source_path
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                assert node.name not in FORBIDDEN_CALLABLES, source_path
+            elif isinstance(node, ast.Attribute):
+                assert node.attr not in FORBIDDEN_CALLABLES, source_path
+
+
+def test_vocab_module_has_no_runtime_imports_and_no_side_effects():
+    tree = ast.parse((PACKAGE / "vocab.py").read_text(encoding="utf-8"))
+    imports = [node for node in ast.walk(tree)
+               if isinstance(node, (ast.Import, ast.ImportFrom))
+               and not (isinstance(node, ast.ImportFrom) and node.module == "__future__")]
+    assert imports == []

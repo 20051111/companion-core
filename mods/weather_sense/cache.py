@@ -4,7 +4,9 @@
 
 - ``cache/forecast.json``：后台静默拉取的**原始**今明客观气象缓存，带 ``fetched_at``；
   读取返回 ``(数据, 是否新鲜)``，TTL 默认 900s。
-- ``cooldown.json``：同类天气冷却标签 → 最近投递时间 + 当日已提及标记（防复读）。
+- ``cooldown.json``：同类天气冷却标签 → 被动注入时间、引信投递时间 + 当日已提及标记。
+  ``last_sent_at`` 与 ``last_spark_at`` 分别服务两种去向，互不抑制；``mentioned_day`` 只做
+  当日被动防复读。清理与条目上限排序均按两个时间戳中的最近值计算。
 
 口径对齐 ``mods/mood_climate/store.py``：
 
@@ -188,13 +190,15 @@ def _cooldown_entries(data: object) -> dict[str, dict] | None:
         if not isinstance(item, dict):
             return None
         last_sent_at = item.get("last_sent_at", 0)
-        if not _number(last_sent_at):
+        last_spark_at = item.get("last_spark_at", 0)
+        if not _number(last_sent_at) or not _number(last_spark_at):
             return None
         mentioned_day = item.get("mentioned_day", "")
         if mentioned_day != "" and not _valid_day(mentioned_day):
             return None
         entries[label] = {
             "last_sent_at": float(last_sent_at),  # type: ignore[arg-type]
+            "last_spark_at": float(last_spark_at),  # type: ignore[arg-type]
             "mentioned_day": mentioned_day,
         }
     return entries
@@ -367,26 +371,27 @@ def prune_cooldown(
     now: float | None = None,
     retention_seconds: float = DEFAULT_RETENTION_SECONDS,
 ) -> dict[str, dict]:
-    """纯函数清理：丢弃既过期又非当日已提及的标签条目（不做任何 IO；非映射输入返回空）。"""
+    """纯函数清理：按两个时间戳的最近值保留条目并排序（无 IO；非映射输入返回空）。"""
     if not isinstance(entries, dict):
         return {}
     stamp = _now(now)
     keep = float(retention_seconds) if _number(retention_seconds) and float(retention_seconds) > 0 else float(DEFAULT_RETENTION_SECONDS)
     today = day_key(stamp)
     kept: dict[str, dict] = {}
+    recent: dict[str, float] = {}
     for label, item in entries.items():
         if not isinstance(item, dict):
             continue
         last_sent_at = item.get("last_sent_at", 0)
-        if not _number(last_sent_at):
+        last_spark_at = item.get("last_spark_at", 0)
+        if not _number(last_sent_at) or not _number(last_spark_at):
             continue
         mentioned_day = item.get("mentioned_day", "")
-        if mentioned_day == today:
+        latest = max(float(last_sent_at), float(last_spark_at))  # type: ignore[arg-type]
+        if mentioned_day == today or stamp - latest <= keep:
             kept[label] = item
-            continue
-        if stamp - float(last_sent_at) <= keep:  # type: ignore[arg-type]
-            kept[label] = item
+            recent[label] = latest
     if len(kept) > MAX_COOLDOWN_ENTRIES:
-        kept = dict(sorted(kept.items(), key=lambda pair: pair[1].get("last_sent_at", 0), reverse=True))
-        kept = dict(list(kept.items())[:MAX_COOLDOWN_ENTRIES])
+        ordered = sorted(kept, key=lambda label: recent[label], reverse=True)
+        kept = {label: kept[label] for label in ordered[:MAX_COOLDOWN_ENTRIES]}
     return kept
