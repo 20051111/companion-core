@@ -829,7 +829,6 @@ def run_repl(
     # The closed state forwards no extra keyword at all, so the coordinator construction call
     # stays exactly what it was before C4'.
     outbound_kwargs = {"on_outbound_media": outbound_media} if outbound_media is not None else {}
-
     coordinator = TurnCoordinator(
         core, base_window=base_window, on_user_message=on_user_message, on_reply=on_reply, on_error=on_error,
         gate=getattr(core, "gate", None), inject=getattr(core, "inject", None),
