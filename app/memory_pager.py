@@ -28,6 +28,7 @@ import tiktoken
 
 from app.embedder import Embedder
 from app.llm import NON_RETRYABLE_KINDS, ChatClient, LLMError
+from app.media_descriptions import render_purify_media_line
 from app.rawlog import RawLog, RawLogError, RawMessage
 from app.retrieval import cosine
 from app.store import Store
@@ -235,6 +236,7 @@ class MemoryPager:
         sleep: Callable[[float], None] | None = None,
         redline: Callable[[str], str | None] | None = None,
         media_library: Any | None = None,
+        descriptions: Any | None = None,
     ) -> None:
         self._raw_log = raw_log
         self._store = store
@@ -261,6 +263,9 @@ class MemoryPager:
         media_config = getattr(config, "media", None)
         enabled = media_config is not None and getattr(media_config, "enabled", False) is True
         self._media_library = media_library if enabled and media_library is not None else None
+        # Same rule for the C3 short-description log: with media disabled the pager stays
+        # byte-identical to a media-free build and never touches the description file.
+        self._descriptions = descriptions if enabled and descriptions is not None else None
 
     def set_redline(self, checker: Callable[[str], str | None] | None) -> None:
         self._redline = checker
@@ -513,8 +518,40 @@ class MemoryPager:
         outcome = self._purify_with_attempts(chunk)
         return (outcome.facts, outcome.raw) if outcome.ok else None
 
+    def _purify_material(self, chunk: list[RawMessage]) -> str:
+        """Serialize one chunk into the purify material.
+
+        With no description log (the closed state) this is byte-identical to the
+        text-only form and performs no IO at all. With one, every row that carries
+        ``media_refs`` is followed by one placeholder line per reference: the media
+        original is never re-sent, and the short description is labelled
+        machine-generated so it can never be read as the user's own words. A chunk
+        without media references never queries the log.
+        """
+        descriptions = self._descriptions
+        if descriptions is None:
+            return "\n".join(f"[{message.role}] {message.text}" for message in chunk)
+        refs = [ref for message in chunk for ref in message.media_refs]
+        known: dict[str, str] = {}
+        if refs:
+            try:
+                found = descriptions.lookup_many(refs)
+            except Exception:
+                found = None
+            if isinstance(found, dict):
+                known = {
+                    ref: text for ref, text in found.items()
+                    if isinstance(ref, str) and isinstance(text, str)
+                }
+        lines: list[str] = []
+        for message in chunk:
+            lines.append(f"[{message.role}] {message.text}")
+            for ref in message.media_refs:
+                lines.append(render_purify_media_line(ref, known.get(ref)))
+        return "\n".join(lines)
+
     def _purify_with_attempts(self, chunk: list[RawMessage]) -> _PurifyOutcome:
-        serialized = "\n".join(f"[{message.role}] {message.text}" for message in chunk)
+        serialized = self._purify_material(chunk)
         backend = self._config.purify_backend
         self._last_purify_raw = self._last_purify_error = None
         for attempt in range(1, backend.max_attempts + 1):
