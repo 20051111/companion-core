@@ -394,6 +394,80 @@ def test_force_without_complete_new_bilateral_slice_has_zero_model_calls(wired_m
     assert env.mod.exposed_state()["cursor"] == 0
 
 
+def test_eval_reply_distinguishes_every_rejection_reason(wired_mod):
+    """``/mood eval`` 未投递时必须回报**真实原因**，不得再混成一句笼统的「评估未提交」。"""
+    env = wired_mod
+
+    env.view.messages = ()
+    reply = env.mod._command("eval")
+    assert "未提交" in reply and "窗口为空" in reply
+    assert env.queue.jobs == []
+
+    env.mod.bind_view(None)
+    reply = env.mod._command("eval")
+    assert "未提交" in reply and "视图未绑定" in reply
+    env.mod.bind_view(env.view)
+
+    def broken_view():
+        raise RuntimeError("host view offline")
+    original = env.view.active_window
+    env.view.active_window = broken_view
+    reply = env.mod._command("eval")
+    assert "未提交" in reply and "读取失败" in reply
+    env.view.active_window = original
+
+    env.view.messages = _turn(1, 2, NOW - 1000)
+    env.mod.bind_fast_worker(None)
+    reply = env.mod._command("eval")
+    assert "未提交" in reply and "队列不可用" in reply
+    env.mod.bind_fast_worker(env.queue.submit)
+
+    env.view.messages = _turn(1, 2, NOW - 1000)[:1]
+    reply = env.mod._command("eval")
+    assert "未提交" in reply and "完整双边轮次" in reply
+    assert env.queue.jobs == [] and env.factory.calls == []
+
+    env.view.messages = _turn(1, 2, NOW - 1000)
+    assert "已提交" in env.mod._command("eval")
+    assert len(env.queue.jobs) == 1
+    reply = env.mod._command("eval")
+    assert "未提交" in reply and "排队" in reply
+    env.queue.run_next()
+    assert len(env.factory.calls) == 1
+
+    reply = env.mod._command("eval")
+    assert "未提交" in reply and "无新增" in reply
+    assert env.queue.jobs == [] and len(env.factory.calls) == 1
+
+
+def test_eval_reports_queue_rejection_and_never_sticks(wired_mod, caplog):
+    """宿主队列拒投 / 抛异常时回报原因，且不得把 pending 水位卡死。"""
+    env = wired_mod
+    env.view.messages = _turn(1, 2, NOW - 1000)
+
+    def no_handle(job, *, priority):
+        assert priority == "low"
+        return None
+    env.mod.bind_fast_worker(no_handle)
+    reply = env.mod._command("eval")
+    assert "未提交" in reply and "未返回任务句柄" in reply
+
+    def raising(job, *, priority):
+        raise RuntimeError("queue closed")
+    env.mod.bind_fast_worker(raising)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=env.mod.__name__):
+        reply = env.mod._command("eval")
+    assert "未提交" in reply and "拒绝" in reply
+    assert len(caplog.records) == 1
+
+    env.mod.bind_fast_worker(env.queue.submit)
+    assert "已提交" in env.mod._command("eval")
+    env.queue.run_next()
+    assert len(env.factory.calls) == 1
+    assert env.mod.exposed_state()["cursor"] == 2
+
+
 def test_scheduled_tick_honours_cooldown_and_defers_model_to_queue(wired_mod):
     env = wired_mod
     before = env.mod.exposed_state()
