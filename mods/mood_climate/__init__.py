@@ -63,6 +63,20 @@ _CLINGINESS_LABELS = {"贴近": 1, "常态": 0, "收着": -1}
 #: 排队中的评估任务最长保留时间；超时视为队列已丢弃，允许重新提交（防永久卡死）。
 _PENDING_TTL_SECONDS = 1800
 
+#: ``/mood eval`` 未投递时的**原因码 → 即时回复**（每条都必须含「未提交」，便于联调定位）。
+_EVAL_REJECT_TEXT = {
+    "queued": "评估未提交（已有一次评估在排队，未过保留期）",
+    "no_queue": "评估未提交（宿主后台队列不可用：未注入 fast_worker 提交句柄）",
+    "no_view": "评估未提交（宿主只读视图未绑定）",
+    "unavailable": "评估未提交（宿主活跃窗口读取失败或返回值不可用）",
+    "empty_window": "评估未提交（宿主活跃窗口为空：宿主游标已推进，窗口外历史不可重读）",
+    "no_new": "评估未提交（无新增双边对话：窗口内消息均不高于当前水位）",
+    "no_bilateral": "评估未提交（新增消息尚未构成完整双边轮次）",
+    "not_ready": "评估未提交（未到冷却 / 长聊阈值）",
+    "submit_failed": "评估未提交（宿主队列拒绝了本次投递）",
+    "rejected": "评估未提交（宿主队列未返回任务句柄）",
+}
+
 #: 已提示过「无后台模型」之后不再重复刷日志。
 _model_warned = False
 
@@ -107,16 +121,30 @@ class _Runtime:
         self.blocked_end_id = 0
 
     # ------------------------------------------------------------------ 只读视图
-    def window(self) -> tuple:
+    def window_state(self) -> tuple[tuple, str]:
+        """读一次宿主活跃窗口，返回 ``(消息元组, 状态码)``。
+
+        状态码：``ok`` / ``no_view``（宿主未注入只读视图）/ ``unavailable``（读取抛异常或返回值不可用）。
+        失败一律按空窗口降级，**绝不**自造读取通道；状态码只用于把真实原因回报给管理员命令。
+        """
         view = _view
         if view is None:
-            return ()
+            return (), "no_view"
         try:
             messages = view.active_window()
         except Exception:
             logger.warning("mood_climate: active_window() failed; treating window as empty")
-            return ()
-        return messages if isinstance(messages, tuple) else tuple(messages or ())
+            return (), "unavailable"
+        if messages is None:
+            return (), "unavailable"
+        try:
+            return (messages if isinstance(messages, tuple) else tuple(messages)), "ok"
+        except TypeError:
+            logger.warning("mood_climate: active_window() returned an unusable value; treating window as empty")
+            return (), "unavailable"
+
+    def window(self) -> tuple:
+        return self.window_state()[0]
 
     def current(self, now: float) -> ClimateState:
         """按客观时间结算自然衰减后的**临时副本**（不落盘、不改游标）。"""
@@ -235,26 +263,35 @@ class _Runtime:
             abandon()
             logger.warning("mood_climate: background evaluation job failed; round abandoned")
 
-    def request_evaluation(self, *, force: bool, window: tuple | None = None) -> bool:
-        """把一次评估投递到宿主串行队列；``False`` = 未投递（无新增 / 未就绪 / 队列不可用 / 排队中）。"""
+    def submit_evaluation(self, *, force: bool, window: tuple | None = None,
+                          window_status: str = "ok") -> str:
+        """把一次评估投递到宿主串行队列，返回**原因码**（``submitted`` = 已投递）。
+
+        ``request_evaluation`` 只保留布尔契约；本方法额外区分未投递的真实原因，供 ``/mood eval``
+        即时回报，避免「评估未提交」把宿主侧窗口为空 / 队列未注入 / 排队中混为一谈。
+        """
         now = _now()
         pending = self.pending_since
         if pending and now - pending < _PENDING_TTL_SECONDS:
-            return False
+            return "queued"
         submit = _submit
         if not callable(submit):
-            return False
+            return "no_queue"
         if window is None:
-            window = self.window()
+            window, window_status = self.window_state()
+        if window_status != "ok":
+            return window_status
+        if not window:
+            return "empty_window"
         if not self.has_new(window):
-            return False
-        if not force:
-            # 投递前就绪预检：纯函数、零模型调用、零写盘、零日志；未就绪则队列保持为空。
-            try:
-                if self.select(window, now, force=False) is None:
-                    return False
-            except Exception:
-                return False
+            return "no_new"
+        # 投递前就绪预检：纯函数、零模型调用、零写盘、零日志；未就绪则队列保持为空。
+        # 预检与任务内用**完全相同**的参数（force 档位一致），因此不会误报「已提交」。
+        try:
+            if self.select(window, now, force=force) is None:
+                return "no_bilateral" if force else "not_ready"
+        except Exception:
+            return "not_ready"
         self.pending_since = now
 
         def job() -> None:
@@ -271,11 +308,15 @@ class _Runtime:
         except Exception:
             self.pending_since = 0.0
             logger.warning("mood_climate: fast worker submission failed")
-            return False
+            return "submit_failed"
         if future is None:
             self.pending_since = 0.0
-            return False
-        return True
+            return "rejected"
+        return "submitted"
+
+    def request_evaluation(self, *, force: bool, window: tuple | None = None) -> bool:
+        """把一次评估投递到宿主串行队列；``False`` = 未投递（无新增 / 未就绪 / 队列不可用 / 排队中）。"""
+        return self.submit_evaluation(force=force, window=window) == "submitted"
 
     # ------------------------------------------------------------------ 定时轻量检查
     def tick(self) -> None:
@@ -288,8 +329,8 @@ class _Runtime:
                 self.settle(now)
             except Exception:
                 logger.warning("mood_climate: scheduled overnight settle failed")
-        window = self.window()
-        self.request_evaluation(force=False, window=window)
+        window, status = self.window_state()
+        self.submit_evaluation(force=False, window=window, window_status=status)
 
 
 # ---------------------------------------------------------------------- 宿主句柄注入
@@ -462,11 +503,11 @@ def _command(argument: object) -> str:
         )
 
     if action == "eval":
-        window = runtime.window()
-        accepted = runtime.request_evaluation(force=True, window=window)
-        if not accepted:
-            return "评估未提交（无新增双边对话 / 队列不可用 / 已在排队）"
-        return "已提交一次增量评估（跳过冷却等待）"
+        window, status = runtime.window_state()
+        code = runtime.submit_evaluation(force=True, window=window, window_status=status)
+        if code == "submitted":
+            return "已提交一次增量评估（跳过冷却等待）"
+        return _EVAL_REJECT_TEXT.get(code, "评估未提交（原因未知）")
 
     if action == "set":
         if len(parts) < 3:

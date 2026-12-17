@@ -15,6 +15,8 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from app import mod_host
+from app.config import load_config
 from app.rawlog import RawMessage
 
 NOW = 1_800_000_000
@@ -689,3 +691,166 @@ def test_store_rejects_forbidden_paths_and_non_whitelisted_suffixes(tmp_path, ca
             assert function(*args) is False
         assert len(caplog.records) == 1
     assert not (tmp_path / "memory").exists() and not (tmp_path / "data").exists()
+
+
+# --- 真实宿主加载回归（app.mod_host 真加载 mods.night_digest，零 mock 宿主加载链） ---
+
+
+class _HostView:
+    """只读数据口替身：宿主只要求三个只读方法，绝不写入。"""
+
+    def __init__(self):
+        self.messages = ()
+
+    def active_window(self):
+        return tuple(self.messages)
+
+    def last_recalled(self):
+        return ()
+
+    def system_state(self, key):
+        return None
+
+
+def _purge_mods_modules():
+    saved = {
+        name: module for name, module in sys.modules.items()
+        if name == "mods" or name.startswith("mods.")
+    }
+    for name in saved:
+        sys.modules.pop(name, None)
+    return saved
+
+
+def _restore_mods_modules(saved):
+    for name in [name for name in sys.modules if name == "mods" or name.startswith("mods.")]:
+        del sys.modules[name]
+    sys.modules.update(saved)
+
+
+def _repo_snapshot(repo_root):
+    """仓库内可能被本次加载触碰的两棵目录树的文件清单（不存在记 None）。"""
+    snapshot = {}
+    for relative in ("mods/night_digest", "modsdata"):
+        base = repo_root / relative
+        if base.exists():
+            snapshot[relative] = sorted(path.relative_to(repo_root).as_posix() for path in base.rglob("*"))
+        else:
+            snapshot[relative] = None
+    return snapshot
+
+
+@pytest.fixture
+def real_host_factory(tmp_path, repo_root, example_yaml_path):
+    """真实 ModHost + 真实 load_config + 真实 mods/night_digest 源码；只把声明/数据指向 tmp_path。"""
+    saved = _purge_mods_modules()
+    before = _repo_snapshot(repo_root)
+    config_dir = tmp_path / "config" / "mods"
+    config_dir.mkdir(parents=True, exist_ok=True)
+
+    def build(*, enabled=True, host_enabled=True, async_worker=True):
+        declaration = {
+            "enabled": enabled,
+            "module": "mods.night_digest",
+            "snapshot_exclude": ["modsdata/night_digest/cache"],
+        }
+        (config_dir / "night_digest.yaml").write_text(yaml.safe_dump(declaration), encoding="utf-8")
+        raw = yaml.safe_load(example_yaml_path.read_text(encoding="utf-8"))
+        raw["mod_host"].update(
+            enabled=host_enabled,
+            config_dir=str(config_dir),
+            data_dir=str(tmp_path / "modsdata"),
+            inject_enabled=True,
+            gate_enabled=True,
+        )
+        raw["async_worker"]["enabled"] = async_worker
+        (tmp_path / "config.yaml").write_text(yaml.safe_dump(raw), encoding="utf-8")
+        config = load_config("config.yaml", repo_root=tmp_path)
+        return mod_host.ModHost(repo_root, config, view=_HostView())
+
+    try:
+        yield build
+    finally:
+        _restore_mods_modules(saved)
+        # 加载与钩子不得在仓库内留下任何新文件（modsdata/night_digest 也不许被真实写入）。
+        assert _repo_snapshot(repo_root) == before
+
+
+def test_real_host_load_binds_every_hook_with_single_command_and_zero_warnings(
+    real_host_factory, tmp_path, repo_root, caplog, monkeypatch
+):
+    caplog.set_level(logging.DEBUG)
+    host = real_host_factory()
+
+    # ① 真实声明解析：snapshot_exclude 被宿主接受。
+    assert dict(host.mods()) == {
+        "night_digest": mod_host.ModDeclaration(
+            "night_digest", "mods.night_digest", ("modsdata/night_digest/cache",)
+        ),
+    }
+    declaration = host.mods()["night_digest"]
+    assert declaration.snapshot_exclude == ("modsdata/night_digest/cache",)
+
+    # ② 真实 import：模块来自仓库源码，不是替身。
+    module = sys.modules["mods.night_digest"]
+    assert host._modules["night_digest"] is module
+    assert Path(module.__file__).resolve() == (repo_root / "mods" / "night_digest" / "__init__.py").resolve()
+
+    # ③ 命令注册恰 1 条 /night_digest；加载期零 WARNING/ERROR，尤其不得出现保留名告警。
+    assert host.mod_command_names() == ("/night_digest",)
+    assert "/digest" not in host.mod_command_names()
+    assert host.dispatch_mod_command("/night_digest", "status", is_admin=True) == "night_digest 未激活"
+    assert host.dispatch_mod_command("/night_digest", "status", is_admin=False) is None
+    assert host.dispatch_mod_command("/digest", "status", is_admin=True) is None
+    assert [record for record in caplog.records if record.levelno >= logging.WARNING] == []
+    assert "host rejected command registration" not in caplog.text
+
+    # ④ 真实绑定：view / peer / fast worker / 动态任务卡工厂。
+    assert isinstance(module._view, mod_host.ReadOnlyViewHandle)
+    assert isinstance(module._peer, mod_host.Peer)
+    assert callable(module._submit)
+    assert callable(module._factory)
+
+    # ⑤ 生命周期钩子与只读状态面全部可用；未声明的 on_turn_end 保持零调用、零日志。
+    for hook in ("on_process_start", "on_process_stop", "on_event", "dynamic_blocks", "exposed_state", "scheduled_jobs"):
+        assert callable(getattr(module, hook, None)), hook
+    assert not hasattr(module, "on_turn_end")
+    turn = mod_host.TurnInfo((1, 2), "hello", 42)
+    assert host.call_hook("on_turn_end", turn) == ()
+
+    monkeypatch.setattr(module, "find_repo_root", lambda source: tmp_path)
+    assert host.call_hook("on_process_start") == ()
+    jobs = host.scheduled_jobs()
+    assert len(jobs) == 1 and jobs[0][0] == 60.0 and callable(jobs[0][1])
+    assert host.peer_state("night_digest")["cursor"] == 0
+    assert isinstance(module.exposed_state(), dict)
+    assert host.call_hook("dynamic_blocks", turn) == ((),)  # 钩子真实被派发（当前零注入）。
+    assert host.collect_dynamic_blocks(turn) == ()
+    assert host.call_hook("on_event", "unrelated_event", {}) == ()
+    host.publish("host_probe", "unrelated_event", {})
+    assert host.call_hook("on_process_stop") == ()
+    assert host.scheduled_jobs() == ()
+    assert [record for record in caplog.records if record.levelno >= logging.WARNING] == []
+    assert (tmp_path / "modsdata" / "night_digest" / "params.yaml").is_file()
+
+
+def test_real_host_disabled_declaration_is_not_imported_and_changes_nothing(real_host_factory, tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    host = real_host_factory(enabled=False)
+
+    assert dict(host.mods()) == {}
+    assert "mods" not in sys.modules and "mods.night_digest" not in sys.modules
+    assert host.mod_command_names() == ()
+    assert host.dispatch_mod_command("/night_digest", "status", is_admin=True) is None
+    turn = mod_host.TurnInfo((1, 2), "hello", 42)
+    assert host.call_hook("on_process_start") == ()
+    assert host.call_hook("on_turn_end", turn) == ()
+    assert host.call_hook("on_event", "on_entering_sleep", {}) == ()
+    assert host.call_hook("dynamic_blocks", turn) == ()
+    assert host.scheduled_jobs() == ()
+    assert host.collect_dynamic_blocks(turn) == ()
+    assert host.peer_state("night_digest") == {}
+    host.publish("host_probe", "on_entering_sleep", {})
+    assert host.active_window() == () and host.last_recalled() == () and host.system_state("k") is None
+    assert caplog.records == []
+    assert not (tmp_path / "modsdata").exists()

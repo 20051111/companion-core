@@ -131,3 +131,17 @@
 3. **失败隔离**：任何异常（参数/状态读写、后台评估、任务卡解包、命令回调）均**只记 1 条日志**并就地降级，绝不向宿主抛出，主链路输出不受影响、进程不死；不得吞异常伪装成功。
 4. **关闭态零变更**：`enabled: false`（或宿主 `mod_host.enabled` / `mod_host.inject_enabled` 未开）时，模块级零 import 副作用、零额外 IO、零日志、零动态块注入，主链路输出与静态头 `system_instruction` 逐字节不变。
 5. **动态注入位置**：所有情绪底色块只走动态区尾部注入，**绝不进入 `system_instruction`**（Prompt Cache 字节锁死）；平稳区零注入。
+6. **`/mood eval` 恒「评估未提交」的根因判定（2026-12-14 定位，宿主侧，不改 `app/**`）**：
+   - **判定**：属**宿主侧**行为，mod 侧无法修复（本 mod 不得自开 `raw_logs.jsonl` / `episodic.db`，也不得自造绕过宿主的读取通道）。
+   - **证据链（file:line）**：
+     - `app/rawlog.py:122-125` —— `active_window(active_cursor_id)` 只返回 `msg_id > active_cursor_id` 的消息；
+     - `app/cli_chat.py:77-84` —— `_CoreView.active_window()` 传入 `self._core.store.get_active_cursor()`，异常时返回 `()`；
+     - `app/store.py:365-372` —— `get_active_cursor()` 读 `system_state.active_cursor_id`（缺省 0）；
+     - `app/memory_pager.py:947-950` —— 记忆页每次裁剪/提纯后把 `active_cursor_id` 推进到 `cut.cut_msg_id`。
+   - **结论**：一旦宿主记忆页推进过 `active_cursor_id`（服务器上 `raw_logs` 已有 1049 条而本 mod `state.json` 的 `cursor` 仍为 0，正是「mod 从未消费过任何消息」的形态），`host.active_window()` 就会只剩**尚未被提纯裁剪的尾部**，甚至为空；mod 侧 `has_new()`（要求存在 `msg_id > watermark` 的消息）随即恒假，`/mood eval` 永远返回未提交。**这是宿主「活跃窗口」语义（只给未归档尾部）与 mod「增量游标」语义（想看全部未评估历史）的口径差**，不属于 mod 缺陷。
+   - **附带宿主侧门槛（同样会让 `/mood eval` 未提交）**：`app/mod_host.py:482-485`（`mod_host.enabled` 关闭或视图未绑定时 `active_window()` 直接返回 `()`）、`app/mod_host.py:1126-1129` + `1327-1329`（`async_worker.enabled` 为假时不注入 `bind_fast_worker`）、`app/mod_host.py:1136-1149`（句柄被撤销/代际失效时 `submit()` 返回 `None`）。以上均由 mod 侧新增的原因码如实回报，不再混成一句笼统提示。
+7. **mod 侧已做的可诊断性加固（2026-12-14，本轮已落地）**：
+   - `_Runtime.window_state()` 区分 `ok` / `no_view`（宿主未注入只读视图）/ `unavailable`（`active_window()` 抛异常或返回值不可用），失败仍按空窗口降级、仍只记 1 条日志；
+   - `_Runtime.submit_evaluation()` 返回**原因码**（`submitted` / `queued` / `no_queue` / `no_view` / `unavailable` / `empty_window` / `no_new` / `no_bilateral` / `not_ready` / `submit_failed` / `rejected`），`request_evaluation()` 保留原布尔契约不变；
+   - `/mood eval` 即时回复按原因码给出**可区分**的原因（每条仍含「未提交」字样）；`force=True` 也走与任务内**完全同参数**的预检，杜绝「回复已提交、实际零模型调用」的假成功；
+   - 回归断言见 `tests/test_mod_mood_climate.py::test_eval_reply_distinguishes_every_rejection_reason` 与 `::test_eval_reports_queue_rejection_and_never_sticks`。
