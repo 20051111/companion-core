@@ -1,5 +1,16 @@
 """M1 双轴演化与活跃窗口切片：固定时钟，纯离线。"""
 
+import ast
+import copy
+import importlib
+import inspect
+import json
+import logging
+import re
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
 
 from app.rawlog import RawMessage
@@ -217,3 +228,484 @@ def test_invalid_evaluation_times_are_rejected(params, bad):
     assert select_batch(pair, cursor=0, now=NOW, last_eval_at=bad, force=True) is None
     with pytest.raises(ValueError):
         apply_assessment(initial_state(params, NOW), params, _assessment(0, 0), 2, bad)
+
+
+class _FakeQueue:
+    """可控的 CC-07 队列：只排队，由测试显式执行，不起线程。"""
+
+    def __init__(self):
+        self.jobs = []
+
+    def submit(self, job, *, priority):
+        self.jobs.append((job, priority))
+        return object()
+
+    def run_next(self):
+        assert self.jobs
+        job, priority = self.jobs.pop(0)
+        assert priority == "low"
+        job()
+
+    def run_all(self):
+        while self.jobs:
+            self.run_next()
+
+
+class _FakeClient:
+    def __init__(self, payload):
+        self.payload = payload
+        self.calls = []
+
+    def chat(self, *, system_instruction, history, user_text):
+        self.calls.append({
+            "system_instruction": system_instruction,
+            "history": history,
+            "user_text": user_text,
+        })
+        if isinstance(self.payload, BaseException):
+            raise self.payload
+        return copy.deepcopy(self.payload)
+
+
+class _FakeFactory:
+    def __init__(self):
+        self.payload = _assessment(1, -1)
+        self.kwargs = []
+        self.clients = []
+
+    def __call__(self, **kwargs):
+        self.kwargs.append(copy.deepcopy(kwargs))
+        client = _FakeClient(self.payload)
+        self.clients.append(client)
+        return client
+
+    @property
+    def calls(self):
+        return [call for client in self.clients for call in client.calls]
+
+
+@pytest.fixture
+def wired_mod(tmp_path, monkeypatch):
+    """完整接线，但仓库根、时钟、窗口、模型与队列全部为隔离 Fake。"""
+    module = importlib.import_module("mods.mood_climate")
+    module.on_process_stop()
+    monkeypatch.setattr(module, "find_repo_root", lambda source: tmp_path)
+    clock = SimpleNamespace(value=NOW)
+    monkeypatch.setattr(module, "_now", lambda: clock.value)
+    view = SimpleNamespace(messages=())
+    view.active_window = lambda: tuple(view.messages)
+    view.system_state = lambda key: None
+    queue = _FakeQueue()
+    factory = _FakeFactory()
+    module.on_process_start()
+    module.bind_view(view)
+    module.bind_fast_worker(queue.submit)
+    module.bind_background_client_factory(factory)
+    env = SimpleNamespace(
+        mod=module, root=tmp_path, clock=clock, view=view, queue=queue, factory=factory,
+        params_path=tmp_path / "modsdata" / "mood_climate" / "params.yaml",
+        state_path=tmp_path / "modsdata" / "mood_climate" / "state.json",
+    )
+    try:
+        yield env
+    finally:
+        module.on_process_stop()
+        module.bind_view(None)
+        module.bind_fast_worker(None)
+        module.bind_background_client_factory(None)
+        module.bind_peer(None)
+
+
+def test_import_and_uninitialized_hooks_are_inert(monkeypatch, caplog):
+    """关闭态不 import mod；重导入与未启动挂钩均无 IO、日志或隐式启动。"""
+    module_name = "mods.mood_climate"
+    existing = {
+        name: item for name, item in sys.modules.items()
+        if name == module_name or name.startswith(module_name + ".")
+    }
+    for name in existing:
+        sys.modules.pop(name, None)
+    forbidden = {"open", "read_text", "read_bytes", "write_text", "write_bytes", "mkdir", "replace"}
+    originals = {name: getattr(Path, name) for name in forbidden}
+    for name in originals:
+        def blocked(self, *args, **kwargs):
+            raise AssertionError("module import attempted file IO")
+        monkeypatch.setattr(Path, name, blocked)
+    caplog.clear()
+    try:
+        module = importlib.import_module(module_name)
+        assert not caplog.records
+        assert module.dynamic_blocks(object()) == ()
+        assert module.scheduled_jobs() == ()
+        assert module.exposed_state() == {}
+        assert caplog.records == []
+    finally:
+        sys.modules.pop(module_name, None)
+        sys.modules.update(existing)
+
+
+def test_host_evaluation_advances_cursor_once_and_never_repeats(wired_mod):
+    env = wired_mod
+    env.factory.payload = _assessment(1, -1)
+    pair = _turn(1, 2, NOW - 1000)
+    env.view.messages = pair
+
+    reply = env.mod._command("eval")
+    assert "已提交" in reply and len(env.queue.jobs) == 1
+    assert env.factory.calls == []  # 同步命令只投递，模型只在 CC-07 任务内调用
+    env.queue.run_next()
+    first = env.mod.exposed_state()
+    assert first["cursor"] == 2
+    assert (first["valence_value"], first["clinginess_value"]) == (54, 43)
+    assert len(env.factory.calls) == 1
+    assert json.loads(env.state_path.read_text(encoding="utf-8"))["cursor"] == 2
+
+    before = copy.deepcopy(first)
+    assert "未提交" in env.mod._command("eval")
+    env.queue.run_all()
+    assert env.mod.exposed_state() == before
+    assert len(env.factory.calls) == 1
+
+    env.view.messages = pair + _turn(3, 4, NOW - 800)
+    env.mod._command("eval")
+    env.queue.run_all()
+    assert env.mod.exposed_state()["cursor"] == 4
+    assert len(env.factory.calls) == 2
+    first_prompt, second_prompt = (call["user_text"] for call in env.factory.calls)
+    first_new = first_prompt.split("【本次新增双边片段", 1)[1]
+    second_new = second_prompt.split("【本次新增双边片段", 1)[1]
+    assert "#1 用户" in first_new and "#2 我" in first_new
+    assert "#3 用户" in second_new and "#4 我" in second_new
+    assert "#1 用户" not in second_new and "#2 我" not in second_new
+    assert "#1 用户" in second_prompt.split("【本次新增双边片段", 1)[0]  # 仅作只读前情
+
+
+@pytest.mark.parametrize("messages", [
+    [],
+    _turn(1, 2, NOW - 1000)[:1],
+    _turn(1, 2, NOW - 1000)[1:],
+])
+def test_force_without_complete_new_bilateral_slice_has_zero_model_calls(wired_mod, messages):
+    env = wired_mod
+    env.view.messages = messages
+    env.mod._command("eval")
+    env.queue.run_all()
+    assert env.factory.calls == []
+    assert env.mod.exposed_state()["cursor"] == 0
+
+
+def test_scheduled_tick_honours_cooldown_and_defers_model_to_queue(wired_mod):
+    env = wired_mod
+    before = env.mod.exposed_state()
+    env.view.messages = _turn(1, 2, NOW - 30) + _turn(3, 4, NOW)
+    jobs = env.mod.scheduled_jobs()
+    assert len(jobs) == 1
+    interval, tick = jobs[0]
+    assert interval == 60 and callable(tick)
+
+    tick()
+    env.clock.value = NOW + 899
+    tick()
+    assert env.queue.jobs == [] and env.factory.calls == []
+    env.clock.value = NOW + 900
+    tick()
+    assert len(env.queue.jobs) == 1 and env.factory.calls == []
+    tick()  # 排队期间不重复投递
+    assert len(env.queue.jobs) == 1
+    env.queue.run_next()
+    assert len(env.factory.calls) == 1
+    assert env.mod.exposed_state()["cursor"] == 4
+    env.clock.value += 3600
+    tick()  # 已消费的水位不因后续冷却重新计分
+    assert env.queue.jobs == []
+    assert env.mod.exposed_state() != before
+
+
+def test_long_chat_fallback_submits_only_after_interval_and_turn_threshold(wired_mod):
+    env = wired_mod
+    for index in range(8):
+        env.view.messages += tuple(_turn(2 * index + 1, 2 * index + 2, NOW + index * 450))
+    jobs = env.mod.scheduled_jobs()
+    assert len(jobs) == 1
+    interval, tick = jobs[0]
+    assert interval == 60 and callable(tick)
+    env.clock.value = NOW + 3599
+    tick()
+    assert env.queue.jobs == []
+    env.clock.value = NOW + 3600
+    tick()
+    assert len(env.queue.jobs) == 1
+    env.queue.run_next()
+    assert env.mod.exposed_state()["cursor"] == 16
+    assert len(env.factory.calls) == 1
+
+    # force 跳过等待，不跳过游标；等待新的完整双边轮次后立即可评。
+    assert "未提交" in env.mod._command("eval")
+    env.view.messages += tuple(_turn(17, 18, NOW + 4000))
+    env.mod._command("eval")
+    env.queue.run_next()
+    assert env.mod.exposed_state()["cursor"] == 18
+    assert len(env.factory.calls) == 2
+
+
+def test_cc06_task_card_schema_and_dict_or_list_results(wired_mod):
+    env = wired_mod
+    env.view.messages = _turn(1, 2, NOW - 1000)
+    card = env.mod.evaluator.build_task_card()
+    assert card["type"] == "object" and card["additionalProperties"] is False
+    assert card["required"] == [env.mod.evaluator.RESULT_KEY]
+    slot = card["properties"][env.mod.evaluator.RESULT_KEY]
+    assert slot["type"] == "object"
+    assert slot["properties"]["valence"]["minimum"] == -2
+    assert slot["properties"]["valence"]["maximum"] == 2
+
+    for end, payload in ((2, _assessment(2, -2)), (4, [_assessment(-2, 1)])):
+        if end == 4:
+            env.view.messages += tuple(_turn(3, 4, NOW - 800))
+        env.factory.payload = payload
+        env.mod._command("eval")
+        env.queue.run_next()
+        assert env.mod.exposed_state()["cursor"] == end
+    assert len(env.factory.kwargs) == 2
+    for kwargs in env.factory.kwargs:
+        assert kwargs["json_schema"] == card
+        assert kwargs["result_key"] == "assessment"
+        assert kwargs["tail"] == ""
+    for call in env.factory.calls:
+        assert call["history"] == []
+        assert "本次新增双边片段" in call["user_text"]
+        assert "valence_value" not in call["system_instruction"]
+
+
+@pytest.mark.parametrize("payload", [
+    {},
+    {"valence": 1, "clinginess": 0},
+    {"valence": 3, "clinginess": 0, "reason": REASON},
+    {"valence": 0, "clinginess": -3, "reason": REASON},
+    {"valence": 1, "clinginess": 0, "reason": []},
+    {"valence": 1, "clinginess": 0, "reason": "长" * 61},
+    [_assessment(1, 0), _assessment(0, 1)],
+    {"valence": 1, "clinginess": 0, "reason": ""},
+])
+def test_invalid_cc06_results_abandon_round_without_state_or_cursor_change(wired_mod, payload, caplog):
+    env = wired_mod
+    env.view.messages = _turn(1, 2, NOW - 1000)
+    before = env.mod.exposed_state()
+    env.factory.payload = payload
+    caplog.clear()
+    env.mod._command("eval")
+    with caplog.at_level(logging.WARNING, logger=env.mod.evaluator.__name__):
+        env.queue.run_next()
+    assert len(caplog.records) == 1
+    assert len(env.factory.calls) == 1
+    assert env.mod.exposed_state() == before
+    assert not env.state_path.exists()
+    assert "未提交" in env.mod._command("eval")
+
+
+def test_command_overnight_is_pure_rules_and_preserves_deep_residue(wired_mod, monkeypatch, caplog):
+    env = wired_mod
+    assert "已设定" in env.mod._command("set 10 10 对方明确提出暂停聊天")
+    assert env.mod._command("overnight") == "已执行一次隔夜沉淀"
+    deep = env.mod.exposed_state()
+    assert deep["mood"] == "闷" and deep["clinginess"] == "收着"
+    assert deep["reason"] == REASON
+    assert env.factory.calls == [] and env.queue.jobs == []
+
+    def no_model(*args, **kwargs):
+        raise AssertionError("overnight must not invoke a model")
+    monkeypatch.setattr(env.mod.evaluator, "evaluate", no_model)
+    caplog.clear()
+    mild = env.mod._command("set 平 贴近 对方认真回应了刚才的话题")
+    assert mild.startswith("已设定")
+    before = env.mod.exposed_state()
+    assert before["clinginess"] == "贴近"
+    assert env.mod._command("overnight") == "已执行一次隔夜沉淀"
+    after = env.mod.exposed_state()
+    assert after["mood"] == "平" and after["clinginess"] == "常态"
+    assert after["reason"] == "" and after["cursor"] == before["cursor"]
+    assert not env.state_path.read_text(encoding="utf-8").count("_wal")
+    assert env.factory.calls == [] and caplog.records == []
+
+
+def test_woke_up_event_is_isolated_and_model_free(wired_mod):
+    env = wired_mod
+    env.mod._command("set 10 10 对方明确提出暂停聊天")
+    env.mod.on_event("on_woke_up", {})
+    settled = env.mod.exposed_state()
+    assert settled["mood"] == "闷" and settled["clinginess"] == "收着"
+    assert settled["reason"] and settled["cursor"] == 0
+    env.mod.on_event("unrelated", {})
+    assert env.mod.exposed_state() == settled
+    assert env.factory.calls == [] and env.queue.jobs == []
+
+
+def test_exposed_state_is_deepcopyable_detached_and_machine_consumable(wired_mod):
+    env = wired_mod
+    assert isinstance(env.mod.exposed_state(), dict)
+    env.mod._command("set 闷 收着 对方明确提出暂停聊天")
+    state = env.mod.exposed_state()
+    assert (state["mood"], state["clinginess"]) == ("闷", "收着")
+    assert state["reason"] == REASON and state["cursor"] == 0
+    assert isinstance(state["updated_at"], (int, float))
+    json.dumps(state, ensure_ascii=False, allow_nan=False)
+    detached = copy.deepcopy(state)
+    detached["mood"] = "暖"
+    detached["reason"] = "伪造原因"
+    detached["cursor"] = 999
+    assert env.mod.exposed_state() == state
+
+
+def test_dynamic_blocks_only_expose_real_reason_and_no_numbers(wired_mod):
+    env = wired_mod
+    assert env.mod.dynamic_blocks(object()) == ()
+    assert "已设定" in env.mod._command("set 闷 收着 对方明确提出暂停聊天")
+    blocks = env.mod.dynamic_blocks(object())
+    assert isinstance(blocks, tuple) and len(blocks) == 1
+    assert REASON in blocks[0] and not any(char.isdigit() for char in blocks[0])
+    assert "不揣测心理" in blocks[0]
+
+    task = env.mod.evaluator.build_task_card()
+    system_instruction, _ = env.mod.evaluator.build_prompt(
+        context=(), new=_turn(1, 2, NOW), state_view=env.mod.exposed_state(),
+    )
+    assert blocks[0] not in system_instruction
+    assert "valence_value" not in system_instruction
+    assert task["type"] == "object" and task["additionalProperties"] is False
+
+
+def test_dynamic_block_failure_is_contained_with_one_log(wired_mod, monkeypatch, caplog):
+    env = wired_mod
+    monkeypatch.setattr(env.mod, "_climate_blocks", lambda *args: (_ for _ in ()).throw(RuntimeError()))
+    with caplog.at_level(logging.WARNING, logger=env.mod.__name__):
+        assert env.mod.dynamic_blocks(object()) == ()
+    assert len(caplog.records) == 1
+    assert env.mod.exposed_state()["mood"] == "平"
+
+
+def test_command_registration_and_all_admin_actions_return_strings(wired_mod):
+    env = wired_mod
+    registrations = []
+
+    def register(name, handler, *, usage):
+        registrations.append((name, handler, usage))
+    env.mod.bind_commands(register)
+    assert len(registrations) == 1
+    name, handler, usage = registrations[0]
+    assert name == "/mood" and re.fullmatch(r"/[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", name)
+    assert usage == env.mod.USAGE and callable(handler)
+    env.view.messages = _turn(1, 2, NOW - 1000)
+    for argument in ("status", "eval", "set 闷 收着 对方明确提出暂停聊天", "overnight"):
+        result = handler(argument)
+        assert isinstance(result, str) and result
+    env.queue.run_next()
+    assert len(env.factory.calls) == 1
+    source = inspect.getsource(env.mod.bind_commands) + inspect.getsource(env.mod._command)
+    assert "is_admin" not in source and "admin_id" not in source
+
+
+def test_background_client_exception_is_contained_and_cursor_stays(wired_mod, caplog):
+    env = wired_mod
+    env.view.messages = _turn(1, 2, NOW - 1000)
+    env.factory.payload = RuntimeError("offline fake failure")
+    before = env.mod.exposed_state()
+    env.mod._command("eval")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=env.mod.evaluator.__name__):
+        env.queue.run_next()
+    assert len(caplog.records) == 1
+    assert env.mod.exposed_state() == before
+    assert env.mod.scheduled_jobs() and env.mod._command("status")
+
+
+def test_store_failure_preserves_state_cursor_and_allows_following_hooks(wired_mod, monkeypatch, caplog):
+    env = wired_mod
+    env.view.messages = _turn(1, 2, NOW - 1000)
+    monkeypatch.setattr(env.mod, "save_state", lambda path, state: False)
+    before = env.mod.exposed_state()
+    env.mod._command("eval")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=env.mod.__name__):
+        env.queue.run_next()
+    assert len(caplog.records) == 1
+    assert env.mod.exposed_state() == before
+    assert env.mod.exposed_state()["cursor"] == 0
+    assert env.mod.dynamic_blocks(object()) == ()
+    assert "写入失败" in env.mod._command("set 闷 收着 对方明确提出暂停聊天")
+
+
+def test_corrupt_params_fall_back_without_overwriting_or_raising(tmp_path, monkeypatch, caplog):
+    module = importlib.import_module("mods.mood_climate")
+    module.on_process_stop()
+    data_dir = tmp_path / "modsdata" / "mood_climate"
+    data_dir.mkdir(parents=True)
+    params_path = data_dir / "params.yaml"
+    params_path.write_text("cooldown_seconds: [损坏", encoding="utf-8")
+    params_bytes = params_path.read_bytes()
+    monkeypatch.setattr(module, "find_repo_root", lambda source: tmp_path)
+    monkeypatch.setattr(module, "_now", lambda: NOW)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        module.on_process_start()
+    try:
+        assert len(caplog.records) == 1
+        assert module.exposed_state()["mood"] == "平"
+        assert module.dynamic_blocks(object()) == ()
+        assert params_path.read_bytes() == params_bytes
+        assert not (data_dir / "state.json").exists()
+    finally:
+        module.on_process_stop()
+
+
+def test_corrupt_state_falls_back_once_without_overwriting(tmp_path, caplog):
+    module = importlib.import_module("mods.mood_climate")
+    path = tmp_path / "modsdata" / "mood_climate" / "state.json"
+    path.parent.mkdir(parents=True)
+    path.write_text('{"cursor":', encoding="utf-8")
+    original = path.read_bytes()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=module.__name__):
+        state = module.load_state(path, ClimateParams(), NOW)
+    assert state.cursor == 0 and state.valence == 50
+    assert path.read_bytes() == original
+    assert len(caplog.records) == 1
+
+
+def test_mod_source_has_no_proactive_delivery_or_kernel_imports():
+    package = Path(__file__).parents[1] / "mods" / "mood_climate"
+    for source_path in package.glob("*.py"):
+        source = source_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(source_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                assert all(not alias.name.split(".")[0] == "app" for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                assert node.level or (node.module or "").split(".")[0] != "app"
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                assert node.name not in {"poll_outbound", "gate_signal", "collect_outbound"}
+            elif isinstance(node, ast.Attribute):
+                assert node.attr not in {"poll_outbound", "collect_outbound", "gate_signal"}
+
+
+def test_atomic_params_template_and_state_round_trip(wired_mod):
+    env = wired_mod
+    assert env.params_path.is_file()
+    text = env.params_path.read_text(encoding="utf-8")
+    assert "# 心情基线" in text and "cooldown_seconds: 900" in text
+    env.mod._command("set 闷 收着 对方明确提出暂停聊天")
+    assert env.state_path.suffix == ".json"
+    assert sorted(path.name for path in env.state_path.parent.iterdir()) == ["params.yaml", "state.json"]
+    saved = json.loads(env.state_path.read_text(encoding="utf-8"))
+    restored = env.mod.load_state(env.state_path, env.mod._runtime.climate, NOW)
+    assert restored.cursor == saved["cursor"]
+    assert restored.reason == REASON
+    assert list(env.state_path.parent.glob("*.sqlite*")) == []
+
+
+def test_store_rejects_forbidden_paths_and_non_json_suffix(tmp_path, caplog):
+    module = importlib.import_module("mods.mood_climate")
+    for path in (tmp_path / "memory" / "state.json", tmp_path / "data" / "state.json",
+                 tmp_path / "modsdata" / "mood_climate" / "state.sqlite"):
+        caplog.clear()
+        assert module.save_state(path, ClimateState()) is False
+        assert not path.exists() and len(caplog.records) == 1
