@@ -1,0 +1,10 @@
+# night_digest 声明模板。复制为 night_digest.yaml 后才可被宿主加载。
+# 声明只接受 enabled / module / snapshot_exclude / requires / optional；业务参数在
+# modsdata/night_digest/params.yaml，缺失时启动生成中文模板，重启后生效。
+# 出厂默认关闭：宿主不会 import 本 Mod，主链路与静态 system_instruction 零变化。
+
+enabled: false
+module: mods.night_digest
+snapshot_exclude:
+  # 联合反刍的分组中间文件与各槽位定向回传结果；可从模型重新提取，属 L1 缓存。
+  - modsdata/night_digest/cache
