@@ -17,6 +17,7 @@ import pytest
 import yaml
 
 from app import llm, mod_host
+from app.agy_schema import schema_allows_object_slot
 from app.config import ConfigError, load_config
 from app.llm import AgyCliClient, LLMError
 from app.prompts import PURIFY_JSON_SCHEMA
@@ -962,3 +963,218 @@ def test_non_bmp_card_overflows_the_escaped_windows_command_line(make_host, monk
     assert "command line" in str(caught.value)
     assert not (tmp_path_for(host) / "agy-work").exists()
     assert _warnings(caplog) == []
+
+
+# --- CC-06 hardening: the validator's own contract (root, references, shapes, snapshot, slots) ---
+
+
+@pytest.mark.parametrize("card", [
+    {},
+    {"properties": {"result": {"type": "object"}}},
+    {"type": []},
+])
+def test_root_without_an_explicit_type_is_rejected(card):
+    with pytest.raises(ConfigError) as caught:
+        llm.validate_agy_schema(card)
+    assert "type" in str(caught.value)
+
+
+@pytest.mark.parametrize("card", [
+    {"type": "array", "items": {"type": "string"}},
+    {"type": "string"},
+    {"type": ["object", "array"]},
+])
+def test_root_must_declare_type_object_exactly(card):
+    with pytest.raises(ConfigError) as caught:
+        llm.validate_agy_schema(card)
+    assert 'root must declare type "object"' in str(caught.value)
+
+
+@pytest.mark.parametrize("card", [
+    {"type": "object", "$defs": {"result": {"type": "object"}}},
+    {"type": "object", "$schema": "https://example.invalid/schema"},
+    {"type": "object", "properties": {"result": {"type": "object", "$ref": "#/$defs/result"}}},
+    {"type": "object", "properties": {"result": {"type": "array", "items": {"$ref": "#/x"}}}},
+])
+def test_references_are_rejected_at_every_level(card):
+    with pytest.raises(ConfigError) as caught:
+        llm.validate_agy_schema(card)
+    assert "references are not supported" in str(caught.value)
+
+
+@pytest.mark.parametrize(("card", "reason"), [
+    (
+        {"type": "object", "properties": {"result": True}},
+        "schema node must be a JSON object",
+    ),
+    (
+        {"type": "object", "properties": {"result": {"type": "object", "additionalProperties": "no"}}},
+        "expected a boolean",
+    ),
+    (
+        {"type": "object", "properties": {"result": {"type": "array", "items": [{"type": "string"}]}}},
+        "schema node must be a JSON object",
+    ),
+    (
+        {"type": "object", "properties": {"result": {"type": "object", "required": "x"}}},
+        "expected a list of strings",
+    ),
+    ({"type": "object", "properties": []}, "expected a JSON object"),
+    (
+        {"type": "object", "properties": {"result": {"type": ["string", "string"]}}},
+        "duplicate type",
+    ),
+    ({"type": "object", "properties": {"result": {"type": "imaginary"}}}, "unsupported type"),
+    (
+        {"type": "object", "properties": {"result": {"type": 5}}},
+        "expected a string or a list of strings",
+    ),
+    ({"type": "string", "properties": {}}, 'object keywords require type "object"'),
+    (
+        {"type": "object", "properties": {"result": {"type": "string", "items": {"type": "string"}}}},
+        'requires type "array"',
+    ),
+    ({"type": "object", "allOf": []}, "unsupported keyword"),
+    (
+        {"type": "object", "properties": {"result": {"type": "string", "enum": []}}},
+        "expected a non-empty list",
+    ),
+    (
+        {"type": "object", "properties": {"result": {"type": "string", "minLength": -1}}},
+        "expected a non-negative integer",
+    ),
+    (
+        {"type": "object", "properties": {"result": {"type": "number", "minimum": float("nan")}}},
+        "expected a finite number",
+    ),
+])
+def test_illegal_keyword_shapes_are_rejected(card, reason):
+    with pytest.raises(ConfigError) as caught:
+        llm.validate_agy_schema(card)
+    assert reason in str(caught.value)
+
+
+def test_empty_static_schema_keeps_the_legacy_path_and_locks_object_slots(tmp_path, monkeypatch):
+    # The empty schema stays a static-only compatibility special case: the validator rejects it and
+    # the client falls back to the byte-identical legacy dispatch with the object slot locked.
+    with pytest.raises(ConfigError) as caught:
+        llm.validate_agy_schema({})
+    assert "missing explicit" in str(caught.value)
+
+    client = _direct_client(tmp_path, {}, result_key="result")
+    fake = _FakeAgy(monkeypatch, {"result": "legacy text"})
+    assert json.loads(_chat(client)) == "legacy text"
+    assert _sent_schema(fake.calls[0]) == {}
+
+    client = _direct_client(tmp_path, {}, result_key="result")
+    _FakeAgy(monkeypatch, {"result": {"value": "locked"}})
+    with pytest.raises(LLMError) as caught:
+        _chat(client)
+    assert caught.value.kind == "bad_output"
+
+
+def test_snapshot_is_an_isolated_deep_copy():
+    card = _schema()
+    card["properties"]["result"]["enum"] = [{"a": [1, 2]}]
+    card["properties"]["result"]["default"] = {"nested": ["x"]}
+    card["properties"]["result"]["examples"] = [["y"]]
+
+    snapshot = llm.validate_agy_schema(card)
+    assert snapshot == card
+    assert snapshot is not card
+    assert snapshot["properties"] is not card["properties"]
+    assert snapshot["properties"]["result"] is not card["properties"]["result"]
+    assert snapshot["properties"]["result"]["enum"][0] is not card["properties"]["result"]["enum"][0]
+    assert (
+        snapshot["properties"]["result"]["enum"][0]["a"]
+        is not card["properties"]["result"]["enum"][0]["a"]
+    )
+    assert (
+        snapshot["properties"]["result"]["default"]["nested"]
+        is not card["properties"]["result"]["default"]["nested"]
+    )
+    assert (
+        snapshot["properties"]["result"]["examples"][0]
+        is not card["properties"]["result"]["examples"][0]
+    )
+
+    # Mutating either side after validation must never reach the other (TOCTOU).
+    card["properties"]["result"]["default"]["nested"].append("mutated")
+    card["properties"]["result"]["enum"][0]["a"].append(3)
+    assert snapshot["properties"]["result"]["default"] == {"nested": ["x"]}
+    assert snapshot["properties"]["result"]["enum"] == [{"a": [1, 2]}]
+
+    snapshot["properties"]["result"]["examples"][0].append("z")
+    assert card["properties"]["result"]["examples"] == [["y"]]
+
+
+@pytest.mark.parametrize(("schema", "key", "allowed"), [
+    (_schema("result", result_type="object"), "result", True),
+    (_schema("result", result_type="string"), "result", False),
+    (_schema("result", result_type="array"), "result", False),
+    (_schema("night"), "result", False),
+    ({"type": "object", "properties": {"result": ["object"]}}, "result", False),
+    ({"type": "object", "properties": {"result": {"type": ["string", "object"]}}}, "result", True),
+    ({"type": "object", "properties": {"result": {"type": ["string", "array"]}}}, "result", False),
+    ({"type": "object", "properties": {"result": {"description": "no type"}}}, "result", False),
+    ({"type": "object", "properties": {"result": {"type": 5}}}, "result", False),
+    ({"type": "object"}, "result", False),
+    ([], "result", False),
+    (None, "result", False),
+    (_schema(), "", False),
+    (_schema(), 5, False),
+])
+def test_object_slot_requires_an_explicit_object_declaration(schema, key, allowed):
+    assert schema_allows_object_slot(schema, key) is allowed
+
+
+def test_cycles_inside_values_are_rejected():
+    card = _schema()
+    nested = {"self": None}
+    nested["self"] = nested
+    card["properties"]["result"]["default"] = nested
+
+    with pytest.raises(ConfigError) as caught:
+        llm.validate_agy_schema(card)
+    assert "circular reference" in str(caught.value)
+
+
+@pytest.mark.parametrize(("value", "reason"), [
+    ((1, 2), "is not valid JSON"),
+    (b"bytes", "is not valid JSON"),
+    (float("nan"), "non-finite number is not valid JSON"),
+    (float("inf"), "non-finite number is not valid JSON"),
+    ({1: "x"}, "object keys must be strings"),
+])
+def test_non_json_values_are_rejected(value, reason):
+    card = _schema()
+    card["properties"]["result"]["default"] = value
+
+    with pytest.raises(ConfigError) as caught:
+        llm.validate_agy_schema(card)
+    assert reason in str(caught.value)
+
+
+def test_serialized_size_limit_is_enforced():
+    oversized = _schema()
+    oversized["properties"]["result"]["properties"]["value"]["description"] = "x" * 40000
+    with pytest.raises(ConfigError) as caught:
+        llm.validate_agy_schema(oversized)
+    assert "serialized schema" in str(caught.value)
+
+    small = _schema()
+    small["properties"]["result"]["properties"]["value"]["description"] = "x" * 1000
+    assert llm.validate_agy_schema(small) == small
+
+
+def test_empty_card_is_rejected_on_the_dynamic_host_path(make_host, monkeypatch, caplog):
+    host = make_host()
+    monkeypatch.setattr(llm.subprocess, "run", lambda *args, **kwargs: pytest.fail("model started"))
+
+    assert host.background_task_client("nightly", json_schema={}, result_key="result") is None
+    assert not (tmp_path_for(host) / "agy-work").exists()
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert warnings[0].getMessage() == (
+        "mod_host: background client unavailable for nightly (schema)"
+    )

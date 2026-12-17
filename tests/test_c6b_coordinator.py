@@ -11,7 +11,7 @@ import pytest
 
 from app.host_turn import HostTurnRequest
 from app.llm import LLMError
-from app.mod_host import OutboundMessage
+from app.mod_host import PENDING_INBOX_KEY, OutboundMessage
 from app.session import TurnCoordinator
 from tests.test_core import _clock, make_core  # noqa: F401
 
@@ -205,6 +205,11 @@ def test_empty_catchup_is_silent_and_does_not_persist(make_core, monkeypatch, ca
     before = core.raw_log.path.read_bytes()
     write = Mock(wraps=core.store.set_state)
     monkeypatch.setattr(core.store, "set_state", write)
+    # 关闭态零额外 IO：既不得多写 system_state，也不得为「找积压」多读 raw_logs。
+    scan_all = Mock(wraps=core.raw_log.read_all)
+    scan_max = Mock(wraps=core.raw_log.max_msg_id)
+    monkeypatch.setattr(core.raw_log, "read_all", scan_all)
+    monkeypatch.setattr(core.raw_log, "max_msg_id", scan_max)
     sent = []
     with closing(TurnCoordinator(core, gate=lambda turn: True)) as coordinator:
         caplog.clear()
@@ -213,7 +218,34 @@ def test_empty_catchup_is_silent_and_does_not_persist(make_core, monkeypatch, ca
     assert not caplog.records
     assert core.client.calls == 0 and not sent
     write.assert_not_called()
+    scan_all.assert_not_called()
+    scan_max.assert_not_called()
     assert core.raw_log.path.read_bytes() == before
+
+
+def test_closed_state_ordinary_turn_writes_no_inbox_state(make_core, monkeypatch):
+    """无积压、无宿主请求时，普通回合不得写 system_state，也不得留下任何积压痕迹。"""
+    core = make_core(replies=("普通回复",), clock=_clock)
+    write = Mock(wraps=core.store.set_state)
+    monkeypatch.setattr(core.store, "set_state", write)
+    replies, errors = [], []
+    with closing(TurnCoordinator(
+        core, base_window=0, gate=lambda turn: True, on_reply=replies.append, on_error=errors.append,
+    )) as coordinator:
+        coordinator.submit("普通输入")
+        coordinator.barrier()
+        assert coordinator._pending == {}
+        assert coordinator._pending_max == 0
+        assert coordinator._pending_crossings == {}
+        assert not coordinator._host_jobs
+    assert not errors
+    assert replies == ["普通回复"]
+    assert _rows(core) == [("user", "普通输入"), ("assistant", "普通回复")]
+    assert core.client.calls == 1
+    # 关闭态零额外写：水位与跨越标记一个字节都没写。
+    write.assert_not_called()
+    assert core.store.get_state(PENDING_INBOX_KEY) in (None, "", "0")
+    assert core.store.get_state(f"{PENDING_INBOX_KEY}.proactive_ids") in (None, "")
 
 
 def test_model_failure_keeps_backlog_for_retry(make_core, monkeypatch, caplog):
@@ -227,7 +259,12 @@ def test_model_failure_keeps_backlog_for_retry(make_core, monkeypatch, caplog):
             patch.setattr(core.client, "chat", fail)
             assert coordinator._enqueue_catchup(dispatch=sent.append).result(WAIT) is False
         fail.assert_called_once()
-        assert len([r for r in caplog.records if r.levelno >= logging.WARNING]) == 1
+        warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert len(warnings) == 1
+        # 失败隔离：恰一条脱敏日志，不带异常栈，也不泄露模型侧错误细节。
+        assert warnings[0].getMessage() == "Host turn generation failed"
+        assert warnings[0].exc_info is None
+        assert "offline model failure" not in caplog.text
         assert not sent and core.raw_log.path.read_bytes() == before
         assert core.store.get_state("pending_inbox") == "3"
         assert coordinator._enqueue_catchup(dispatch=sent.append).result(WAIT) is True

@@ -117,7 +117,7 @@ class ModCommandRegistry:
             return _MOD_COMMAND_FAILED
         except (Exception, SystemExit) as exc:
             # The exception text never leaves the process: only the command and the type name.
-            logger.error("mod command %s failed: %s", _safe(name), _safe(type(exc).__name__))
+            logger.error("mod command %s failed: %s", _safe(name), _safe_type(exc))
             return _MOD_COMMAND_FAILED
         if not isinstance(result, str):
             logger.error("mod command %s returned an invalid result", _safe(name))
@@ -135,6 +135,26 @@ class ModCommandRegistry:
 
 
 def _safe(value: object) -> str:
-    """Log-safe label: control characters are dropped so a mod cannot forge log lines."""
-    text = value if isinstance(value, str) else str(value)
-    return "".join(char for char in text if char.isprintable())[:64] or "***"
+    """Log-safe label: control characters are dropped so a mod cannot forge log lines.
+
+    Total by construction: a hostile ``__str__`` or a non-str label must never turn an already
+    isolated command failure into an exception that escapes :meth:`ModCommandRegistry.dispatch`.
+    """
+    try:
+        text = value if type(value) is str else str(value)
+        if type(text) is not str:
+            return "***"
+        # Bound the work before scanning: a label can never legitimately be this long.
+        cleaned = "".join(char for char in text[:256] if type(char) is str and char.isprintable())
+    except Exception:
+        return "***"
+    return cleaned[:64] or "***"
+
+
+def _safe_type(exc: object) -> str:
+    """Exception type label for a log line; never the message and never a raising attribute."""
+    try:
+        name = type(exc).__name__
+    except Exception:
+        return "***"
+    return _safe(name)
