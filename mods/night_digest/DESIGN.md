@@ -78,8 +78,9 @@
   - **L0 必推 GitHub**（`modsdata/night_digest/`）：`params.yaml`、`impressions.json`（滚动更新的近 3–5 日客观阶段印象与上次复盘游标水位）、`history.jsonl`（精简历史日结留档，控制体积）；
   - **L1 必写 `snapshot_exclude`**：`modsdata/night_digest/cache`（超长对话分批处理的中间临时文件）。
 - **QQ 侧调试 `/指令`（经 CC-03 统一分发，仅管理员生效）**：
-  - `/digest status`（宿主保留名被拒时的生效别名：`/night_digest status`）：查看上次夜间反刍时间、游标水位、当前已挂载的外部 Mod 提示词槽位列表与最新近几日客观印象；
-  - `/digest run`（同上别名：`/night_digest run`）：无需等到半夜入睡或固定时段，立刻触发一次全生态联合反刍并在 QQ 回报各槽位提取摘要与异常隔离情况。
+  - 本 Mod **只注册一个命令名 `/night_digest`**（宿主 `app/command_names.py` 的 `BUILTIN_COMMAND_NAMES` 保留 `/digest`，Mod 永不再尝试注册该保留名，因此启动期不再产生保留名拒绝告警）；
+  - `/night_digest status`：查看上次夜间反刍时间、游标水位、当前已挂载的外部 Mod 提示词槽位列表与最新近几日客观印象；
+  - `/night_digest run`：无需等到半夜入睡或固定时段，立刻触发一次全生态联合反刍并在 QQ 回报各槽位提取摘要与异常隔离情况。
 
 ---
 
@@ -99,12 +100,12 @@
 - **已知窗口限制**：只使用 `host.active_window()`。若历史已退出宿主活跃窗口，无法重读，游标只覆盖窗口内可见新增；不猜测缺文、不自行打开 `raw_logs.jsonl` / SQLite。超长窗口的提示词有字符上限，省略项明确标注，当前未额外实现跨段合并。
 - 本 Mod **零主动回合、零出站投递、零内核主记忆库写入**；默认 `enabled: false` 时宿主不 import，关闭态主链路、静态头、IO 与日志均零变化。运行期异常就地记录并降级，不抛给主链路。
 
-### 8.3 宿主命令名冲突（已降级为别名，零 `app/**` 改动）
+### 8.3 宿主命令名冲突（收敛为单名 `/night_digest`，零 `app/**` 改动）
 
-宿主 `app/command_names.py` 把 `/digest` 列为内建保留名，`app/commands.py` 的 `ModCommandRegistry.register` 对保留名直接返回 `False`，且 `app/adapters/qq_gateway.py` 先查内建命令再落 Mod 派发 —— 因此 **Mod 永远拿不到 `/digest`**，本轮又不得修改 `app/**`。结论：命令名是可降级的实现细节（需求实质是“经 CC-03 拿到仅管理员的查看状态 / 跳过等待 / 条件模拟指令”，见 `mods/AGENTS.md` §15），故降级为别名：
+宿主 `app/command_names.py` 把 `/digest` 列为内建保留名，`app/commands.py` 的 `ModCommandRegistry.register` 对保留名直接返回 `False`，且 `app/adapters/qq_gateway.py` 先查内建命令再落 Mod 派发 —— 因此 **Mod 永远拿不到 `/digest`**，本轮又不得修改 `app/**`。结论：命令名是可降级的实现细节（需求实质是“经 CC-03 拿到仅管理员的查看状态 / 跳过等待 / 条件模拟指令”，见 `mods/AGENTS.md` §15），故收敛为宿主允许的单名：
 
-- `bind_commands(register)` 依次尝试规范名 `/digest`（前向兼容，宿主若释放该名即可直接生效）与别名 `/night_digest`（匹配宿主正则 `/[A-Za-z0-9][A-Za-z0-9_.-]{0,31}`，不在任何保留表内）；
-- 每次注册都**校验返回值**：返回假值（宿主拒绝）或抛异常的名字聚合成**恰 1 条** WARNING（不逐名刷屏、不吞异常伪装成功、不向宿主抛异常）；全部被拒时仍只记 1 条，后台反刍照常工作；
+- `bind_commands(register)` **只调用一次** `register("/night_digest", ...)`（匹配宿主正则 `/[A-Za-z0-9][A-Za-z0-9_.-]{0,31}`，不在任何保留表内），**不再尝试注册保留名 `/digest`**（保留名永远被宿主拒绝，属于无效尝试且每次启动产生一条告警）；
+- 注册**校验返回值**：返回假值（宿主拒绝）或抛异常时，聚合成**恰 1 条** WARNING（不吞异常伪装成功、不向宿主抛异常），后台反刍照常工作；注册成功时**零 WARNING**，启动期不再出现保留名拒绝告警；
 - 实际生效的管理员指令为 **`/night_digest status | run`**，仍 100% 经 CC-03、权限完全由宿主判定（Mod 源码不含 `is_admin` / `admin_id`），不自造绕过 CC-03 的第二命令通道；
-- `USAGE` 与命令帮助文本同时给出两个名字；`run` 是异步投递：即时文本只说明是否入队，完成后的各槽位摘要由 `status`、`exposed_state` 与 `on_night_digest_done` 提供。
-- **遗留**：宿主若释放 `/digest` 或授权 Mod 使用该名，可直接切回规范名（代码已保留该注册尝试）。
+- `USAGE` 与命令帮助文本为单名口径；`run` 是异步投递：即时文本只说明是否入队，完成后的各槽位摘要由 `status`、`exposed_state` 与 `on_night_digest_done` 提供。
+- **已移除注册尝试；如需启用 `/digest` 须由宿主侧释放保留名后再另行立项。**（本条仅为命令名口径说明，与任何宿主原生崩溃无关：沙箱侧无法复现或判定该崩溃，不得据此声称“已修复”。）

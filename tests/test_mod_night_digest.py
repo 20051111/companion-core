@@ -499,27 +499,30 @@ def test_digest_command_registration_status_and_force_run(wired_mod, caplog):
     env = wired_mod
     from app.command_names import RESERVED_COMMAND_NAMES
 
+    attempted = []
     registrations = []
-    reserved = {env.mod.COMMAND_NAME}  # 宿主保留表语义：保留名直接拒绝，其余名字返回 True。
 
     def register(name, handler, *, usage):
-        if name in reserved:
-            return False
+        attempted.append(name)
         registrations.append((name, handler, usage))
         return True
 
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="mods.night_digest"):
         assert env.mod.bind_commands(register) is None
-    # 规范名被宿主保留表拒绝时别名仍可用；被拒的名字聚合成恰 1 条 WARNING，不逐名刷屏。
-    assert len(caplog.records) == 1
-    assert [name for name, _, _ in registrations] == [env.mod.ALIAS_COMMAND_NAME]
+    # 单名契约：只尝试注册宿主允许的 /night_digest（不再尝试保留名 /digest）；
+    # 注册被接受时启动期零 WARNING。
+    assert attempted == [env.mod.COMMAND_NAME]
+    assert env.mod.COMMAND_NAME == "/night_digest"
+    assert len(registrations) == 1
+    assert caplog.records == []
     name, handler, usage = registrations[0]
     assert name == "/night_digest" and re.fullmatch(r"/[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", name)
     assert name not in RESERVED_COMMAND_NAMES
     assert re.fullmatch(r"/[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", env.mod.COMMAND_NAME)
+    assert env.mod.COMMAND_NAMES == ("/night_digest",)
     assert usage == env.mod.USAGE and callable(handler)
-    assert env.mod.COMMAND_NAME in usage and env.mod.ALIAS_COMMAND_NAME in usage
+    assert env.mod.COMMAND_NAME in usage and "/digest" not in usage
     assert isinstance(handler("status"), str)
     assert handler("unknown") == usage
     env.view.messages = _turn(1, 2, NOW)
@@ -530,16 +533,28 @@ def test_digest_command_registration_status_and_force_run(wired_mod, caplog):
     source = inspect.getsource(env.mod.bind_commands) + inspect.getsource(env.mod._command)
     assert "is_admin" not in source and "admin_id" not in source
 
-    # 宿主对两个名字都拒绝（一个抛异常、一个返回 False）时仍恰 1 条 WARNING 且不抛异常。
-    def reject_all(command_name, handler, *, usage):
-        if command_name == env.mod.COMMAND_NAME:
-            raise RuntimeError("host registry unavailable")
+    # 宿主拒绝（register 返回 False）时：仍只尝试 1 次、恰 1 条 WARNING、不向宿主抛异常。
+    refused = []
+
+    def reject(command_name, handler, *, usage):
+        refused.append(command_name)
         return False
 
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="mods.night_digest"):
-        assert env.mod.bind_commands(reject_all) is None
+        assert env.mod.bind_commands(reject) is None
+    assert refused == [env.mod.COMMAND_NAME]
     assert len(caplog.records) == 1
+
+    # 宿主抛异常时同样恰 1 条 WARNING、不向宿主抛异常，后台反刍照常可用。
+    def explode(command_name, handler, *, usage):
+        raise RuntimeError("host registry unavailable")
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="mods.night_digest"):
+        assert env.mod.bind_commands(explode) is None
+    assert len(caplog.records) == 1
+    assert env.mod.scheduled_jobs() and isinstance(env.mod._command("status"), str)
 
 
 def test_import_default_disabled_and_uninitialized_hooks_have_zero_io_or_logs(monkeypatch, caplog):
