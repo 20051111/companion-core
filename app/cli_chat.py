@@ -26,13 +26,14 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.async_worker import AsyncWorker
-from app.capabilities import declared_capabilities
+from app.capabilities import MEDIA_DESCRIBE, declared_capabilities
 from app.config import Config, ConfigError, LoggingCfg, find_repo_root, load_config
 from app.context_builder import ContextBuildError, ContextBuilder, format_local_time
 from app.core import CompanionCore, CoreError, split_bubbles
 from app.embedder import Embedder, FastEmbedEmbedder
 from app.llm import AgyCliClient, ChatClient, GeminiClient, LLMError, OpenAICompatClient, build_fallback_client
 from app.media import MediaLibrary
+from app.media_descriptions import MediaDescriptionLog
 from app.memory_pager import EvictResult, MemoryPager, PURIFY_DRAIN_INTERVAL_SECONDS
 from app.mod_host import ModHost
 from app.rawlog import RawLog, RawLogError, RawMessage
@@ -175,6 +176,19 @@ def build_core(
         max_image_bytes=cfg.media.max_image_bytes, max_audio_bytes=cfg.media.max_audio_bytes,
         max_image_pixels=cfg.media.max_image_pixels, max_audio_seconds=cfg.media.max_audio_seconds,
     ) if cfg.media.enabled else None
+    # C3: the short-description log is wired only when a mod actually registered a
+    # ``media.describe`` backend. The probe is a pure registry lookup (no import, no file,
+    # no directory), so a media-enabled build without a describing mod keeps the purify
+    # material byte-identical and performs zero extra IO. Without a registered backend the
+    # keyword is not forwarded at all and the pager stays in its closed state.
+    media_descriptions = None
+    if cfg.media.enabled:
+        try:
+            service = getattr(mod_host, "media_service", None)
+            if callable(getattr(service, "has", None)) and service.has(MEDIA_DESCRIBE):
+                media_descriptions = MediaDescriptionLog(memory_dir)
+        except (Exception, SystemExit):
+            media_descriptions = None
     raw_log = RawLog(memory_dir / "raw_logs.jsonl", clock=_now)
     store = Store(cfg.paths.db_path, categories=cfg.pager.categories, clock=_now)
     try:
@@ -190,10 +204,14 @@ def build_core(
             # a disabled config keeps the prompt byte-identical to the pre-C2a build.
             media_placeholder=cfg.media.enabled,
         )
+        # The closed state forwards no extra keyword at all, so the pager construction call
+        # stays exactly what it was before C3.
+        descriptions_kwargs = {"descriptions": media_descriptions} if media_descriptions is not None else {}
         pager = MemoryPager(
             raw_log=raw_log, store=store, embedder=embedder, client=purify_client,
             config=cfg, clock=_now, purify_instruction=PURIFY_INSTRUCTION,
             alert_callback=_alert, probe=None, media_library=media_library,
+            **descriptions_kwargs,
         )
         hooks_on = cfg.mod_host.enabled
         gate = mod_host.gate_decision if hooks_on and cfg.mod_host.gate_enabled else None
@@ -811,6 +829,7 @@ def run_repl(
     # The closed state forwards no extra keyword at all, so the coordinator construction call
     # stays exactly what it was before C4'.
     outbound_kwargs = {"on_outbound_media": outbound_media} if outbound_media is not None else {}
+
     coordinator = TurnCoordinator(
         core, base_window=base_window, on_user_message=on_user_message, on_reply=on_reply, on_error=on_error,
         gate=getattr(core, "gate", None), inject=getattr(core, "inject", None),

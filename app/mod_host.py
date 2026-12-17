@@ -1270,6 +1270,29 @@ class ModHost:
                          exc_info=(Exception, Exception("***"), None))
             return None
 
+    def delegate_read_request(self, turn: TurnInfo) -> tuple[str, ...]:
+        """C3: collect the media refs a mod explicitly asks the kernel to delegate-read.
+
+        Only an enabled host with both the reasoning gate (hook 8) and the dynamic injection
+        slot (hook 2) enabled collects anything; every other state returns an empty tuple with
+        no hook call, no file, no thread and no log line. The host never interprets the request
+        and never decides any business scene on its own.
+        """
+        if not (self._config.mod_host.enabled and self._config.mod_host.gate_enabled
+                and self._config.mod_host.inject_enabled):
+            return ()
+        refs: list[str] = []
+        for result in self.call_hook("delegate_read_request", turn):
+            if not isinstance(result, tuple) or any(
+                type(ref) is not str or not ref.strip() for ref in result
+            ):
+                logger.warning("mod_host: delegate_read_request must return a tuple of strings")
+                continue
+            for ref in result:
+                if ref not in refs:
+                    refs.append(ref)
+        return tuple(refs)
+
     def collect_dynamic_blocks(self, turn: TurnInfo) -> tuple[str, ...]:
         if not self._config.mod_host.enabled or not self._config.mod_host.inject_enabled:
             return ()
