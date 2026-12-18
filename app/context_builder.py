@@ -20,6 +20,7 @@ from app.retrieval import Retriever
 from app.store import Store
 
 if TYPE_CHECKING:
+    from app.hard_facts import HardFactStore
     from app.rawlog import RawMessage
 
 logger = logging.getLogger(__name__)
@@ -237,10 +238,12 @@ class ContextBuilder:
         turn_diagnostics: bool = False,
         bubble_contract: bool = False,
         media_placeholder: bool = False,
+        hard_facts: HardFactStore | None = None,
     ) -> None:
         self._raw_log = raw_log
         self._store = store
         self._retriever = retriever
+        self._hard_facts = hard_facts
         self._memory_dir = Path(memory_dir)
         self._timezone_name = timezone_name
         self._clock = clock
@@ -306,6 +309,39 @@ class ContextBuilder:
         if placeholder is None or message.role != "user" or not message.media_refs or message.msg_id in turn_msg_ids:
             return ""
         return f" {placeholder}"
+
+    def _hard_fact_block(self, query: str, now: int) -> str:
+        store = self._hard_facts
+        if store is None:
+            return ""
+
+        # Keep both reads on the SQLite connection's owning thread. Either can fail independently.
+        try:
+            upcoming = store.upcoming(now=now, horizon_hours=48, limit=8)
+        except Exception:
+            logger.warning("hard fact upcoming lookup failed", exc_info=True)
+            upcoming = []
+        try:
+            matches = store.search(query, limit=8)
+        except Exception:
+            logger.warning("hard fact search failed", exc_info=True)
+            matches = []
+
+        seen = set()
+        lines = []
+        for fact in upcoming + matches:
+            if fact.fact_id in seen or (fact.valid_until is not None and fact.valid_until <= now):
+                continue
+            seen.add(fact.fact_id)
+            stamp = ""
+            if fact.target_time is not None:
+                try:
+                    stamp = f"[{format_local_time(fact.target_time, self._timezone_name)}] "
+                except ContextBuildError:
+                    logger.warning("invalid hard fact target time for %s", fact.fact_id)
+                    continue
+            lines.append(f"- {stamp}{xml_escape(fact.text)}\n")
+        return "<hard_facts>\n" + "".join(lines) + "</hard_facts>\n" if lines else ""
 
     def _turn_context(self, now: int, prev: RawMessage | None) -> str:
         lines = [f"当前时间：{format_local_time(now, self._timezone_name)}"]
@@ -534,8 +570,10 @@ class ContextBuilder:
                 f"<injected_blocks>\n{xml_escape(block)}\n</injected_blocks>\n"
                 for block in injected_blocks
             )
+        hard_fact_block = self._hard_fact_block(query, now)
         assembled_user_text = (
-            f"{recalled}\n{glossary_block}{recent_sessions}{turn_context}\n{injected}{xml_escape(final_user_text)}"
+            f"{recalled}\n{glossary_block}{hard_fact_block}{recent_sessions}"
+            f"{turn_context}\n{injected}{xml_escape(final_user_text)}"
         )
         context = BuiltContext(
             system_instruction=self._system_instruction,
