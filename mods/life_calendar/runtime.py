@@ -12,7 +12,7 @@
 - **失败隔离**：所有公开方法自捕获异常，返回安全默认值并只记 1 条脱敏 WARNING
   （阶段标识 + 异常类型名，**绝不记录文件内容 / 用户数据**）。
 - **数据只落 ``modsdata/life_calendar/``**：``params.yaml`` / ``events.yaml`` /
-  ``holidays_override.yaml`` / ``cooldown.json``，绝不写其它位置；写入一律原子替换。
+  ``auto_events.json`` / ``holidays_override.yaml`` / ``cooldown.json``，绝不写其它位置；写入一律原子替换。
 - **零虚构编造**：只陈述客观日期属性与清单里真实存在的事件，无锚点即沉默。
 """
 
@@ -281,7 +281,7 @@ class Runtime:
             return None
         return raw
 
-    def _load_events(self) -> tuple:
+    def _load_manual_events(self) -> tuple:
         path = self._path(EVENTS_FILE_NAME)
         if path is None:
             return ()
@@ -289,6 +289,22 @@ class Runtime:
             return tuple(_sibling("events").load_events(path))
         except Exception as exc:
             return _fail("events_load", exc, ())
+
+    def apply_digest_actions(self, actions: object) -> bool:
+        """夜间动作只写自动账本，冲突裁决仅以手动清单为准。"""
+        try:
+            return _sibling("auto_events").apply_actions(
+                self._data_dir, actions, manual_events=self._load_manual_events()
+            )
+        except Exception as exc:
+            return _fail("digest_actions", exc, False)
+
+    def _load_events(self) -> tuple:
+        manual = self._load_manual_events()
+        try:
+            return _sibling("auto_events").merged_events(self._data_dir, manual, self.today())
+        except Exception as exc:
+            return _fail("events_merge", exc, manual)
 
     def events(self) -> tuple:
         """当前清单全文（供 ``/cal list``）；异常隔离为空元组。"""
