@@ -121,6 +121,7 @@ def _default_client_factory(cfg: Config, *, capabilities: frozenset[str] = froze
             disable_thinking_kwargs=cfg.models.disable_thinking_kwargs,
             capabilities=capabilities,
             web_search=cfg.models.main_chat_web_search,
+            web_search_form=cfg.models.main_chat_web_search_form,
         )
     return client
 

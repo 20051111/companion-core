@@ -250,10 +250,23 @@ def _digest_disabled() -> bool:
     return os.environ.get("COMPANION_SESSION_DIGEST", "").strip().lower() in {"0", "false"}
 
 
+def digest_disabled_for(config) -> bool:
+    """Whether the idle digest is off for this config.
+
+    The environment variable keeps its exact meaning and stays authoritative on its own; the
+    ``session_digest.enabled`` config item only adds a second way to close the feature. A missing
+    config or section counts as enabled, so the default behaviour is unchanged.
+    """
+    if _digest_disabled():
+        return True
+    section = getattr(config, "session_digest", None)
+    return getattr(section, "enabled", True) is False
+
+
 def run_session_digest(core, *, client=None, raw_log=None, memory_dir=None) -> str:
     """Generate and persist one eligible digest; return its outcome as a reason code."""
     try:
-        if _digest_disabled():
+        if digest_disabled_for(getattr(core, "config", None)):
             return "disabled"
         raw_log = raw_log or getattr(core, "raw_log", None)
         if raw_log is None:
@@ -331,7 +344,7 @@ def start_idle_digest(
     def loop() -> None:
         while not stop_event.wait(poll_seconds):
             try:
-                if _digest_disabled():
+                if digest_disabled_for(getattr(core, "config", None)):
                     return
                 if busy():
                     continue

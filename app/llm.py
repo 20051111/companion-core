@@ -113,6 +113,9 @@ class ChatMessage:
 
 _THINKING_BUDGETS = {"none": 0, "low": 1024, "medium": 4096, "high": 8192}
 
+# Accepted wire forms for the OpenAI-compatible main-chat web search opt-in.
+_WEB_SEARCH_FORMS = ("web_search_options", "openai_tools")
+
 
 class _MainChatOptions:
     # None means unbound (e.g. a worker); "none" explicitly disables main-chat thinking.
@@ -264,6 +267,7 @@ class OpenAICompatClient(_MainChatOptions):
         client_factory: Callable[..., Any] | None = None,
         capabilities: frozenset[str] | set[str] | tuple[str, ...] = (),
         web_search: bool = False,
+        web_search_form: str = "web_search_options",
     ) -> None:
         if api_key.strip() == "":
             label = provider or "openai-compat"
@@ -277,10 +281,16 @@ class OpenAICompatClient(_MainChatOptions):
         self._client_factory = client_factory
         self._client: Any | None = None
         self._capabilities = frozenset(capabilities)
-        # Opt-in server-side web search (OpenAI-compatible "tools" wire form). Off by default so
-        # the request body stays byte-identical to the pre-patch build. Only the main chat client
-        # ever turns this on; background workers construct their clients without it.
+        # Opt-in server-side web search. Off by default so the request body stays byte-identical
+        # to the pre-patch build. Only the main chat client ever turns this on; background workers
+        # and the fallback construct their clients without it.
         self.web_search = bool(web_search)
+        form = web_search_form.strip() if isinstance(web_search_form, str) else web_search_form
+        if form not in _WEB_SEARCH_FORMS:
+            raise ConfigError(
+                "web_search_form: must be 'web_search_options' or 'openai_tools'"
+            )
+        self.web_search_form = form
 
     @property
     def capabilities(self) -> frozenset[str]:
@@ -310,16 +320,24 @@ class OpenAICompatClient(_MainChatOptions):
         return {"reasoning_effort": "none", "extra_body": {"thinking": {"type": "disabled"}}}
 
     def _web_search_kwargs(self) -> dict[str, Any]:
-        """Return the ``tools`` keyword only when web search is on; nothing otherwise.
+        """Return the web-search keyword only when web search is on; nothing otherwise.
 
-        Wire form is the OpenAI-compatible server-side search tool (``{"type": "web_search"}``).
-        Relay gateways that proxy Gemini Grounding with Search accept it as-is; a relay that
-        does not surfaces the upstream error verbatim (no silent fallback, no retry), matching
-        the project's "misconfiguration shows the real error" rule.
+        Two wire forms are supported (selected by ``web_search_form``):
+
+        * ``web_search_options`` (default, measured working on the aihubmix relay):
+          ``{"web_search_options": {}}``.
+        * ``openai_tools``: the OpenAI-compatible server-side search tool,
+          ``{"tools": [{"type": "web_search"}]}``.
+
+        Caveat measured on a relay gateway: the ``openai_tools`` form can be silently dropped by
+        the relay — no error, no search, possibly still billed. After enabling web search always
+        verify with a question that cannot be answered correctly without live data.
         """
         if not self.web_search:
             return {}
-        return {"tools": [{"type": "web_search"}]}
+        if self.web_search_form == "openai_tools":
+            return {"tools": [{"type": "web_search"}]}
+        return {"web_search_options": {}}
 
     def chat(self, *, system_instruction: str, history: list[dict], user_text: str) -> str:
         return self.chat_rich(
