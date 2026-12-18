@@ -21,8 +21,15 @@ import pytest
 import yaml
 
 from app import mod_host as mod_host_module
-from m12_harness import MOD_NAMES, REAL_REPO_ROOT
-from m12_harness import m12_harness  # noqa: F401  - pytest 夹具，需显式导入到本模块命名空间
+
+try:  # 仓库根在 sys.path 上时走包路径；否则退回 pytest 预置的 tests/mods 目录。
+    from tests.mods.m12_harness import (  # noqa: F401  - m12_harness 为 pytest 夹具，需显式导入到本模块命名空间
+        MOD_NAMES,
+        REAL_REPO_ROOT,
+        m12_harness,
+    )
+except ImportError:  # pragma: no cover - 仅在导入根不同时命中
+    from m12_harness import MOD_NAMES, REAL_REPO_ROOT, m12_harness  # noqa: F401
 
 #: 实现了 ``bind_commands`` 的 8 个 Mod → 宿主侧应出现的唯一管理员命令名（CC-03）。
 #: ``emoji_tone`` 不在表内：DEV_ORDER M0 行已记录「CC-03 管理员 ``/emoji`` 指令本轮未实现、
