@@ -40,6 +40,43 @@ _COLUMNS = """
 _FIELDS = "fact_id, kind, text, status, target_time, valid_until, reminded, created_at, updated_at, source_msg_ids"
 
 
+_FTS_INSERT = "INSERT INTO hard_facts_fts(rowid, fact_id, text) VALUES (NEW.rowid, NEW.fact_id, NEW.text);"
+_FTS_DELETE = "DELETE FROM hard_facts_fts WHERE rowid = OLD.rowid;"
+_FTS_TRIGGERS = {
+    "hard_facts_fts_insert": f"AFTER INSERT ON hard_facts BEGIN {_FTS_INSERT} END",
+    "hard_facts_fts_delete": f"AFTER DELETE ON hard_facts BEGIN {_FTS_DELETE} END",
+    "hard_facts_fts_update": f"""AFTER UPDATE ON hard_facts
+        WHEN OLD.text IS NOT NEW.text OR OLD.fact_id IS NOT NEW.fact_id OR OLD.rowid IS NOT NEW.rowid
+        BEGIN {_FTS_DELETE} {_FTS_INSERT} END""",
+}
+
+
+def _init_fts(conn: sqlite3.Connection) -> bool:
+    try:
+        conn.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS hard_facts_fts
+            USING fts5(fact_id UNINDEXED, text, tokenize='trigram')""")
+        indexed = conn.execute("SELECT COUNT(*) FROM hard_facts_fts").fetchone()[0]
+    except sqlite3.OperationalError as exc:
+        if str(exc) not in ("no such module: fts5", "no such tokenizer: trigram"):
+            raise
+        # A database moved from a capable SQLite build must remain writable.
+        for name in _FTS_TRIGGERS:
+            conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+        return False
+
+    existing = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'hard_facts'"
+    )}
+    for name, body in _FTS_TRIGGERS.items():
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS {name} {body}")
+    # Missing triggers can mean offline edits even when the counts still agree.
+    if not existing.issuperset(_FTS_TRIGGERS) or indexed != conn.execute("SELECT COUNT(*) FROM hard_facts").fetchone()[0]:
+        conn.execute("DELETE FROM hard_facts_fts")
+        conn.execute("""INSERT INTO hard_facts_fts(rowid, fact_id, text)
+            SELECT rowid, fact_id, text FROM hard_facts""")
+    return True
+
+
 def _decode(row: tuple | sqlite3.Row) -> HardFact:
     return HardFact(*row[:-1], source_msg_ids=tuple(json.loads(row[-1])))
 
@@ -72,6 +109,39 @@ class HardFactStore:
                 AFTER {event} ON hard_facts BEGIN
                     INSERT INTO hard_fact_archive ({_FIELDS}) VALUES ({values});
                 END""")
+
+        # Keep backfill and trigger installation atomic inside or outside a pager transaction.
+        conn.execute("SAVEPOINT hard_facts_index")
+        try:
+            self._fts_available = _init_fts(conn)
+        except Exception:
+            conn.execute("ROLLBACK TO hard_facts_index")
+            raise
+        finally:
+            conn.execute("RELEASE hard_facts_index")
+
+    @property
+    def fts_available(self) -> bool:
+        return self._fts_available
+
+    def search(self, query: str, *, limit: int = 8) -> list[HardFact]:
+        """Find active facts containing a literal phrase, newest updates first."""
+        query = query.strip()
+        if not _limit(limit) or len(query) < 2:
+            return []
+        if self.fts_available and len(query) >= 3:
+            # One quoted FTS phrase, not a user-supplied MATCH expression.
+            needle = '"' + query.replace('"', '""') + '"'
+            predicate = "fact_id IN (SELECT fact_id FROM hard_facts_fts WHERE hard_facts_fts MATCH ?)"
+        else:
+            # Two-character Chinese words do not yield any trigram tokens.
+            needle = query
+            predicate = "instr(lower(text), lower(?)) > 0"
+        rows = self._conn.execute(
+            f"""SELECT {_FIELDS} FROM hard_facts WHERE status = 'active' AND {predicate}
+                ORDER BY updated_at DESC, fact_id LIMIT ?""", (needle, limit),
+        )
+        return [_decode(row) for row in rows]
 
     def get(self, fact_id: str) -> HardFact | None:
         row = self._conn.execute(
