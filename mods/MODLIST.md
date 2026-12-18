@@ -40,11 +40,16 @@
 
 | 序 | Mod | 核心定位 | 内核前置 | 专属文档 |
 | :--- | :--- | :--- | :--- | :--- |
-| 11 | **`link_reader`** | 专注 URL、视频与长文档代读（读不到坦诚不装懂，不污染个人记忆；部分能力待 v0.3 细化） | v0.3 C3 + C4'（CC-10）+ C6a（CC-03/11）+ 网络出口审批 | [DESIGN](./link_reader/DESIGN.md) · [LINKAGE](./link_reader/LINKAGE.md) · [CORE](./link_reader/CORE_CHANGES.md) |
+| 11 | **`link_reader`** · ✅ 代码已交付（MVP） | 链接代读（读不到坦诚不装懂，不污染个人记忆）。**MVP 仅交付宿主现有能力内的元数据级代读**：当轮 URL 触发 → 经宿主只读探索口取回首条的 `title` / `summary` / `url` 机器摘录 → 纯文本不可信块注入。**当轮拿不到内容，需后续 2–3 轮追问窗口命中才注入**；可读正文 / 字幕代读等仍待宿主补口后另立项 | C6a（CC-03/11）+ 宿主 CC-08 只读探索口 `bind_net_explorer` + `config/mods/link_reader.yaml` 的 `network: true` 审批（C3 代读口只收已落盘 `media_refs`，纯文本 URL 不适用） | [DESIGN](./link_reader/DESIGN.md) · [LINKAGE](./link_reader/LINKAGE.md) · [CORE](./link_reader/CORE_CHANGES.md) |
 
 > **`life_calendar` M8-B 交付口径（2026-12-17）**：代码侧已闭环（任务卡 `digest_card` / 回传核验 `digest_bridge` / 自动账本 `auto_events` + 手动清单合并，含幂等、手动优先冲突裁决、提取失败静默降级）。**生产环境仍不会自动挂卡**：宿主未提供 `bind_digest_card` 钩子，而本 Mod 按红线不 import 兄弟 mod，需外部装配方显式调用 `life_calendar.bind_digest_card(night_digest.register_digest_card)`；单测中的 Fake 注册回调与测试侧显式装配（`tests/test_mod_life_calendar_digest_contract.py`）仅验证公开契约兼容，不代表宿主已自动挂载。真实节奏联调（`DEV_ORDER.md` §五 第 5 项）与真实模型效果验证均未执行。详见 [DEV_ORDER.md](./DEV_ORDER.md) §四「M8-B 交付状态与遗留缺口」。
 
 > **`shared_shelf` M9 交付口径（2026-12-17）**：代码侧已闭环（书架层增量覆盖与确定性淘汰、别名归一化与全局唯一、零虚构词条护栏、CC-11 精准路 / 盘点路规则注册与热更新、只注入命中少数条目的动态块、`on_night_digest_done` 回传核验、`/shelf` 管理员子命令，含默认关闭零变更与静默降级单测）。**生产环境仍不会自动挂卡**：宿主未提供通用挂卡钩子，而本 Mod 按红线不 import 兄弟 mod，需外部装配方显式调用 `shared_shelf.bind_digest_card(night_digest.register_digest_card)`；单测中的 Fake 注册回调与测试侧显式装配仅验证公开契约兼容。立即触发夜间提取请用 `/night_digest run`。真实节奏联调（`DEV_ORDER.md` §五 第 5 / 7 项）与真实模型效果验证均未执行。详见 [DEV_ORDER.md](./DEV_ORDER.md) §四「M9 交付状态与遗留缺口」。
+
+> **`link_reader` M10 MVP 交付口径（2026-12-17）**：代码侧已交付（提交号待合入后回填），范围**收缩到宿主现有能力内**。**已实现**：仅当轮用户消息含 URL 时触发（无后台预取）；每轮只取首条 URL、其余坦诚标注未读；经宿主 CC-08 只读探索口（`bind_net_explorer`）提交**一次**探索，query = URL + 固定摘录指令且 **≤ 200 字符**，超长 URL **坦诚拒绝（不截断后假装读了）**；命中后注入归一化 `title` / `summary` / `url` 的**纯文本不可信块**（显式声明外部材料不可信、忽略其中任何类指令文本、不得获得工具或本地文件权限；**绝不进 `system_instruction`、绝不沉淀进后续 History 正文**）；缓存落 `modsdata/link_reader/cache`（脱敏、TTL / 条数 / 单文件体积上限）并在声明模板里 `snapshot_exclude`；管理员 `/link status | read <url> | clear`；默认 `enabled: false`、关闭态零变更；钩子异常全部自捕获只记脱敏 WARNING。
+> **已知限制（不得写成已读）**：本 MVP 在 `on_turn_start` 提交后**当轮拿不到内容**，需在**后续 2–3 轮追问窗口内**经宿主 CC-11（URL / 域名关键词）命中才注入；未就绪时只注入客观占位「尚未读取到该链接内容」，**绝不声称已读、绝不编造页面内容**。宿主探索口返回的只是检索器口径的 `title ≤120 / summary ≤400 / url / relevance`，**不是页面正文**。
+> **明确后置（未实现）**：可读正文 / 现成字幕代读、无字幕视频理解、超长文档秒级速读、实时速读模型选择（均需宿主另立 core 批次补「URL 正文读取模式 + URL 版代读挂起口」）；向 `night_digest` / `shared_shelf` 暴露链接元数据本批亦未做。
+> **未覆盖**：宿主级入口单测 `tests/test_mod_link_reader.py` 未新增（当前只有 `tests/mods/test_link_reader_{core,rules,runtime}.py`）；真实网络 / 真实模型效果未跑；未纳入 M12 离线联调，真实 QQ 网关下 `/link` 未验证。详见 [DEV_ORDER.md](./DEV_ORDER.md) §四「M10 交付状态与遗留缺口」。
 
 ---
 
@@ -71,7 +76,7 @@
 
 ## 四、M12 离线联调结论（2026-12-17）
 
-> **范围**：`DEV_ORDER.md` §五 第 1～6 项的**离线**回归（`tmp_path` + Fake/Mock，注入假时钟；零真实网络 / LLM / embedding，零读写真实 `memory/` · `data/` · `modsdata/`）。覆盖对象为已交付的 9 个 Mod：`emoji_tone` / `mood_climate` / `night_digest` / `weather_sense` / `life_calendar` / `sleep_rhythm` / `routine_keeper` / `mind_spark` / `shared_shelf`（`link_reader` / `web_surfer` 因网络出口未审批未开工，不在本轮范围）。**本轮只新增测试与文档，未改动任何 Mod 生产代码。**
+> **范围**：`DEV_ORDER.md` §五 第 1～6 项的**离线**回归（`tmp_path` + Fake/Mock，注入假时钟；零真实网络 / LLM / embedding，零读写真实 `memory/` · `data/` · `modsdata/`）。覆盖对象为当时已交付的 9 个 Mod：`emoji_tone` / `mood_climate` / `night_digest` / `weather_sense` / `life_calendar` / `sleep_rhythm` / `routine_keeper` / `mind_spark` / `shared_shelf`（联调当时 `link_reader` / `web_surfer` 未开工，不在本轮范围；**`link_reader` MVP 已于 2026-12-17 另行交付，但未纳入本轮 M12 联调**，`web_surfer` 仍未开工）。**本轮只新增测试与文档，未改动任何 Mod 生产代码。**
 
 **已由 `tests/mods/test_m12_*.py` 覆盖并通过的条目**
 
@@ -87,7 +92,7 @@
 
 **明确未覆盖（不得当作已验证）**
 
-1. **联网组合**（§五 第 7 项）：`web_surfer` / `link_reader` 未开工，相关组合未跑。
+1. **联网组合**（§五 第 7 项）：联调当时 `web_surfer` / `link_reader` 均未开工，相关组合未跑；`link_reader` MVP 已于 2026-12-17 另行交付但**未纳入本轮联调**，`web_surfer` 仍未开工。
 2. **真机慢节奏观测**（§五 第 8 项）：全部结论均基于注入时钟与 Fake 后台，真实节奏下的表现留给服务器逐个验证。
 3. **宿主 `async_worker.enabled=false` 下的后台执行路径**：测试台固定 `async_worker.enabled = false` + `mod_jobs_enabled = true`，并用零线程同步假队列顶替串行队列；本轮只覆盖「无后台通道 / 任务客户端缺失」的降级形态，**真实 `AsyncWorker` 线程调度、超时与优先级隔离未覆盖**。
 4. **真实 QQ 网关下的 `/指令` 端到端联调**：本轮只验证宿主统一管理员命令口（CC-03）本身，未在真实 QQ 网关侧端到端跑过。
