@@ -120,6 +120,7 @@ def _default_client_factory(cfg: Config, *, capabilities: frozenset[str] = froze
             base_url=cfg.endpoints.gemini, provider="gemini",
             disable_thinking_kwargs=cfg.models.disable_thinking_kwargs,
             capabilities=capabilities,
+            web_search=cfg.models.main_chat_web_search,
         )
     return client
 

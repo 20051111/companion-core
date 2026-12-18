@@ -69,7 +69,7 @@ def test_template_has_exactly_90_leaves(example_yaml_path):
         "logging", "timezone", "qq", "output", "fallback", "async_worker", "mod_host", "media",
     }
     leaves = dict(_leaves(template))
-    assert len(leaves) == 104
+    assert len(leaves) == 105
     assert {path for path, value in leaves.items() if isinstance(value, list)} == {
         "retrieval.anchor_phrases.recall", "retrieval.anchor_phrases.decision", "pager.categories",
         "purify_backend.backoff_seconds", "qq.admin_user_ids", "qq.allow_group_ids",
@@ -81,7 +81,7 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
     template_leaves = dict(_leaves(_load_template_yaml(example_yaml_path)))
     declared = list(iter_leaf_fields())
     dataclass_leaves = dict(declared)
-    assert len(declared) == 104
+    assert len(declared) == 105
     assert template_leaves.keys() == dataclass_leaves.keys()
     assert list(dataclass_leaves) == list(template_leaves)
     for path, value in template_leaves.items():
@@ -132,6 +132,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "models.embedding": "Qwen/Qwen3-Embedding-0.6B",
         "models.main_chat_input": ("image", "audio"),
         "models.main_chat_thinking_effort": "low",
+        "models.main_chat_web_search": False,
         "window.hard_limit_tokens": 35000,
         "window.evict_target_tokens": 15000,
         "window.token_estimator": "tiktoken",
@@ -211,7 +212,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "media.max_audio_bytes": 10485760,
         "media.max_image_pixels": 40000000,
     }
-    assert len(expected) == 104
+    assert len(expected) == 105
     assert list(expected) == [path for path, _ in iter_leaf_fields()]
     for path, value in expected.items():
         assert _get(cfg, path) == value, path
@@ -950,7 +951,7 @@ def test_c1_strip_rich_media_requires_bool(_mutate, bad_value):
 def test_c0_template_and_schema_media_leaf_order(example_yaml_path):
     template_paths = [path for path, _ in _leaves(_load_template_yaml(example_yaml_path))]
     declared_paths = [path for path, _ in iter_leaf_fields()]
-    assert len(template_paths) == len(declared_paths) == 104
+    assert len(template_paths) == len(declared_paths) == 105
     assert template_paths == declared_paths
     assert declared_paths.index("models.main_chat_input") == declared_paths.index("models.embedding") + 1
     assert declared_paths.index("output.strip_rich_media") == declared_paths.index("output.drop_trailing_reminder") + 1
@@ -1083,3 +1084,18 @@ def test_b6_template_documents_effort_driven_guardrails(example_yaml_path):
     assert "bubble_whitelist: true" in text
     assert "meta_guard: true" in text
     assert "reasoning_debug: false" in text
+
+
+def test_main_chat_web_search_defaults_to_false_and_rejects_non_bool(_mutate):
+    # Default: the field carries a default so an older config.yaml without it keeps loading.
+    assert _mutate("models.main_chat_web_search", _DELETE).models.main_chat_web_search is False
+    assert _mutate("models.main_chat_web_search", True).models.main_chat_web_search is True
+    assert _mutate("models.main_chat_web_search", False).models.main_chat_web_search is False
+    # A non-boolean is rejected.
+    with pytest.raises(ConfigError, match=r"^models\.main_chat_web_search: expected a boolean$"):
+        _mutate("models.main_chat_web_search", "yes")
+
+
+def test_main_chat_web_search_template_documents_opt_in(example_yaml_path):
+    text = example_yaml_path.read_text(encoding="utf-8")
+    assert "main_chat_web_search: false" in text

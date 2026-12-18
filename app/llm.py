@@ -263,6 +263,7 @@ class OpenAICompatClient(_MainChatOptions):
         thinking_effort: str | None = None,
         client_factory: Callable[..., Any] | None = None,
         capabilities: frozenset[str] | set[str] | tuple[str, ...] = (),
+        web_search: bool = False,
     ) -> None:
         if api_key.strip() == "":
             label = provider or "openai-compat"
@@ -276,6 +277,10 @@ class OpenAICompatClient(_MainChatOptions):
         self._client_factory = client_factory
         self._client: Any | None = None
         self._capabilities = frozenset(capabilities)
+        # Opt-in server-side web search (OpenAI-compatible "tools" wire form). Off by default so
+        # the request body stays byte-identical to the pre-patch build. Only the main chat client
+        # ever turns this on; background workers construct their clients without it.
+        self.web_search = bool(web_search)
 
     @property
     def capabilities(self) -> frozenset[str]:
@@ -304,6 +309,18 @@ class OpenAICompatClient(_MainChatOptions):
             return {"reasoning_effort": self._main_chat_effort}
         return {"reasoning_effort": "none", "extra_body": {"thinking": {"type": "disabled"}}}
 
+    def _web_search_kwargs(self) -> dict[str, Any]:
+        """Return the ``tools`` keyword only when web search is on; nothing otherwise.
+
+        Wire form is the OpenAI-compatible server-side search tool (``{"type": "web_search"}``).
+        Relay gateways that proxy Gemini Grounding with Search accept it as-is; a relay that
+        does not surfaces the upstream error verbatim (no silent fallback, no retry), matching
+        the project's "misconfiguration shows the real error" rule.
+        """
+        if not self.web_search:
+            return {}
+        return {"tools": [{"type": "web_search"}]}
+
     def chat(self, *, system_instruction: str, history: list[dict], user_text: str) -> str:
         return self.chat_rich(
             system_instruction=system_instruction, history=history, user_text=user_text, media=(),
@@ -324,7 +341,7 @@ class OpenAICompatClient(_MainChatOptions):
         messages.append({"role": "user", "content": content})
         try:
             response = self._get_client().chat.completions.create(
-                model=self.model, messages=messages, **self._thinking_kwargs(),
+                model=self.model, messages=messages, **self._thinking_kwargs(), **self._web_search_kwargs(),
             )
         except Exception as exc:
             raise LLMError(f"openai-compat call failed: {exc}") from exc

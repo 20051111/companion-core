@@ -1135,3 +1135,62 @@ def test_fake_rich_calls_share_response_cursor_with_chat():
     with pytest.raises(LLMError, match="^fake responses exhausted$"):
         client.chat_rich(**args, media=image)
     assert client.calls == 4 and len(client.rich_calls) == 1 and len(client.call_log) == 2
+
+
+# ---------------------------------------------------------------------------
+# main_chat_web_search: opt-in server-side search for the OpenAI-compatible main chat client
+# ---------------------------------------------------------------------------
+
+def _openai_compat_with_recorded_create(fake_config, **kwargs):
+    sdk = _RecordingSDK()
+    captured = {}
+
+    def create(**call):
+        captured.update(call)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+    sdk.chat.completions.create = create
+    client = OpenAICompatClient(
+        api_key=fake_config.api_keys.gemini, model=fake_config.models.main_chat,
+        disable_thinking_kwargs=False, client_factory=lambda **kw: sdk, **kwargs,
+    )
+    return client, captured
+
+
+def test_openai_compat_web_search_off_by_default_keeps_request_body_unchanged(fake_config):
+    client, captured = _openai_compat_with_recorded_create(fake_config)
+    assert client.web_search is False
+    assert client.chat(**_call_args()) == "ok"
+    assert "tools" not in captured
+    assert set(captured) == {"model", "messages"}
+
+
+def test_openai_compat_web_search_on_adds_server_side_search_tool(fake_config):
+    client, captured = _openai_compat_with_recorded_create(fake_config, web_search=True)
+    assert client.chat(**_call_args()) == "ok"
+    assert captured["tools"] == [{"type": "web_search"}]
+    # Search rides alongside, never instead of, the thinking kwargs.
+    assert "reasoning_effort" not in captured
+
+
+def test_openai_compat_web_search_is_normalized_to_bool(fake_config):
+    client, _ = _openai_compat_with_recorded_create(fake_config, web_search=1)
+    assert client.web_search is True
+    client, _ = _openai_compat_with_recorded_create(fake_config, web_search="")
+    assert client.web_search is False
+
+
+def test_openai_compat_web_search_does_not_touch_fallback_or_workers(fake_config):
+    # build_fallback_client must never forward the main-chat search flag, even when the main
+    # chat slot has it on.
+    from dataclasses import replace as _replace
+
+    from app.llm import build_fallback_client
+
+    config = _replace(
+        fake_config,
+        models=_replace(fake_config.models, main_chat_web_search=True),
+        fallback=_replace(fake_config.fallback, enabled=True, protocol="openai", api_key="k", model="m", endpoint="https://x"),
+    )
+    fallback = build_fallback_client(config)
+    assert isinstance(fallback, OpenAICompatClient) and fallback.web_search is False

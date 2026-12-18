@@ -48,6 +48,9 @@ class ModelsCfg:
     embedding: str
     main_chat_input: tuple[str, ...] = ("image", "audio")
     main_chat_thinking_effort: str = "low"
+    # OpenAI-compat main chat only: opt-in server-side web search tool. Off by default so the
+    # request body is byte-identical to the pre-patch build; ignored for the google protocol.
+    main_chat_web_search: bool = False
 
 
 @dataclass(frozen=True, slots=True)
