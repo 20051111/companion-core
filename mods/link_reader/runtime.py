@@ -7,7 +7,7 @@
 核心口径（MVP，如实实现）：
 
 - **只认当轮用户文本里的链接**，不做后台预取；每轮**只对首条** URL 构造 query 并提交**一次**，
-  其余链接只做「未读」标注；
+  正文代读独立由宿主处理，候选轮不对正文作未读判断；
 - query 由同包 ``urls.build_query`` 构造，**必须 ≤ 宿主 200 字符上限**；超长 / 非法一律**坦诚拒绝**
   （``too_long`` / ``invalid``），**绝不截断后假装读了**；
 - 提交只经注入的探索句柄；返回 ``None`` 记 ``not_submitted``（限流或通道未获批）；
@@ -15,7 +15,7 @@
 - 结果归一化后进内存缓存并落 ``<data_dir>/cache/<hash>.json``：**脱敏 URL**（丢弃凭据 / query /
   fragment，token 不落盘、不进日志）、带 TTL 与条数上限、单文件体积与扩展名受限；
 - 注入一律走同包 ``blocks`` 的**纯文本不可信块**（无尖括号标签），绝不进静态头部；
-- **当轮拿不到内容**：本轮只注入客观占位「尚未读取到该链接内容」，后续追问窗口命中规则时才注入摘录；
+- **当轮拿不到内容**：无代读时保留原占位，代读轮仅说明摘录状态，后续追问窗口命中规则时才注入摘录；
   **绝不声称已读、绝不编造页面内容**；
 - :meth:`Runtime.exposed` 只返回纯 JSON 状态（脱敏、不含原文 token）；
 - 任何异常降级不抛（钩子异常隔离，主链路不受影响）。
@@ -217,6 +217,8 @@ class Runtime:
         self._hosts: list[str] = []
         self._hit_domain = ""
         self._turn_index = 0
+        self._delegate_ids: tuple[int, ...] = ()
+        self._delegated = False
         self._hit = False
         self._hit_key: object = None
         self._counters = {
@@ -299,11 +301,20 @@ class Runtime:
         except Exception as exc:
             self._warn("rule hit handling failed", exc)
 
+    def note_delegate(self, turn: object) -> None:
+        """代读先于回合开始；仅暂存消息编号，不保留链接或正文。"""
+        key = _turn_key(turn)
+        self._delegate_ids = (key[0] or ()) if key else ()
+
     def on_turn_start(self, turn: object = None) -> None:
         """当轮开始：先做一次非阻塞轮询，再只对**当轮文本里的首条 URL** 提交一次探索。"""
         try:
             self.poll()
             key = _turn_key(turn)
+            # 挂起后时间戳会变化，合批还可能追加消息，按原批次消息编号匹配。
+            ids = (key[0] or ()) if key else ()
+            self._delegated = bool(self._delegate_ids) and set(self._delegate_ids).issubset(ids)
+            self._delegate_ids = ()
             self._turn_index += 1
             urls = extract_urls(_field(turn, "text"))
             if urls:
@@ -330,7 +341,11 @@ class Runtime:
             same_turn = record is not None and key is not None and record.get("turn_key") == key
             domain = self._hit_domain if hit else ""
             if same_turn:
-                block = self._render_record(record, allow_results=False)
+                if self._delegated:
+                    # 宿主可能已注入正文，也可能只给占位；摘录不代表正文读取结果。
+                    block = "本轮不展示检索摘录，链接正文以当轮代读材料为准。"[:self.max_block_chars]
+                else:
+                    block = self._render_record(record, allow_results=False)
             elif hit and record is not None and self._in_window(record):
                 if not domain or domain == _host_of(record["display_url"]):
                     block = self._render_record(record, allow_results=True)
