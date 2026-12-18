@@ -40,17 +40,23 @@
 
 | 序 | Mod | 核心定位 | 内核前置 | 专属文档 |
 | :--- | :--- | :--- | :--- | :--- |
-| 11 | **`link_reader`** · ✅ 代码已交付（MVP） | 链接代读（读不到坦诚不装懂，不污染个人记忆）。**MVP 仅交付宿主现有能力内的元数据级代读**：当轮 URL 触发 → 经宿主只读探索口取回首条的 `title` / `summary` / `url` 机器摘录 → 纯文本不可信块注入。**当轮拿不到内容，需后续 2–3 轮追问窗口命中才注入**；可读正文 / 字幕代读等仍待宿主补口后另立项 | C6a（CC-03/11）+ 宿主 CC-08 只读探索口 `bind_net_explorer` + `config/mods/link_reader.yaml` 的 `network: true` 审批（C3 代读口只收已落盘 `media_refs`，纯文本 URL 不适用） | [DESIGN](./link_reader/DESIGN.md) · [LINKAGE](./link_reader/LINKAGE.md) · [CORE](./link_reader/CORE_CHANGES.md) |
+| 11 | **`link_reader`** · ✅ 代码已交付 | 当轮 URL 正文代读（最多 4 条，宿主注入正文或客观占位）；保留首条检索摘录与 2–3 轮追问窗口 | C6a（CC-03/11）+ C6c（CC-08）+ 宿主 URL 代读挂起口 + `network: true`（开关见下） | [DESIGN](./link_reader/DESIGN.md) · [LINKAGE](./link_reader/LINKAGE.md) · [CORE](./link_reader/CORE_CHANGES.md) |
 
 > **`life_calendar` M8-B 交付口径（2026-12-17）**：代码侧已闭环（任务卡 `digest_card` / 回传核验 `digest_bridge` / 自动账本 `auto_events` + 手动清单合并，含幂等、手动优先冲突裁决、提取失败静默降级）。**生产环境仍不会自动挂卡**：宿主未提供 `bind_digest_card` 钩子，而本 Mod 按红线不 import 兄弟 mod，需外部装配方显式调用 `life_calendar.bind_digest_card(night_digest.register_digest_card)`；单测中的 Fake 注册回调与测试侧显式装配（`tests/test_mod_life_calendar_digest_contract.py`）仅验证公开契约兼容，不代表宿主已自动挂载。真实节奏联调（`DEV_ORDER.md` §五 第 5 项）与真实模型效果验证均未执行。详见 [DEV_ORDER.md](./DEV_ORDER.md) §四「M8-B 交付状态与遗留缺口」。
 
 > **`shared_shelf` M9 交付口径（2026-12-17）**：代码侧已闭环（书架层增量覆盖与确定性淘汰、别名归一化与全局唯一、零虚构词条护栏、CC-11 精准路 / 盘点路规则注册与热更新、只注入命中少数条目的动态块、`on_night_digest_done` 回传核验、`/shelf` 管理员子命令，含默认关闭零变更与静默降级单测）。**生产环境仍不会自动挂卡**：宿主未提供通用挂卡钩子，而本 Mod 按红线不 import 兄弟 mod，需外部装配方显式调用 `shared_shelf.bind_digest_card(night_digest.register_digest_card)`；单测中的 Fake 注册回调与测试侧显式装配仅验证公开契约兼容。立即触发夜间提取请用 `/night_digest run`。真实节奏联调（`DEV_ORDER.md` §五 第 5 / 7 项）与真实模型效果验证均未执行。详见 [DEV_ORDER.md](./DEV_ORDER.md) §四「M9 交付状态与遗留缺口」。
 
-> **`link_reader` M10 MVP 交付口径（2026-12-17）**：代码侧已交付（提交号待合入后回填），范围**收缩到宿主现有能力内**。**已实现**：仅当轮用户消息含 URL 时触发（无后台预取）；每轮只取首条 URL、其余坦诚标注未读；经宿主 CC-08 只读探索口（`bind_net_explorer`）提交**一次**探索，query = URL + 固定摘录指令且 **≤ 200 字符**，超长 URL **坦诚拒绝（不截断后假装读了）**；命中后注入归一化 `title` / `summary` / `url` 的**纯文本不可信块**（显式声明外部材料不可信、忽略其中任何类指令文本、不得获得工具或本地文件权限；**绝不进 `system_instruction`、绝不沉淀进后续 History 正文**）；缓存落 `modsdata/link_reader/cache`（脱敏、TTL / 条数 / 单文件体积上限）并在声明模板里 `snapshot_exclude`；管理员 `/link status | read <url> | clear`；默认 `enabled: false`、关闭态零变更；钩子异常全部自捕获只记脱敏 WARNING。
-> **已知限制（不得写成已读）**：本 MVP 在 `on_turn_start` 提交后**当轮拿不到内容**，需在**后续 2–3 轮追问窗口内**经宿主 CC-11（URL / 域名关键词）命中才注入；未就绪时只注入客观占位「尚未读取到该链接内容」，**绝不声称已读、绝不编造页面内容**。宿主探索口返回的只是检索器口径的 `title ≤120 / summary ≤400 / url / relevance`，**不是页面正文**。
+> **M10 `link_reader` 正文代读启用条件**：`config/mods/link_reader.yaml` 设置 `enabled: true`（默认关闭）和 `network: true`；同时开启 `mod_host.enabled`、`mod_host.url_body_enabled`（默认关闭）、`mod_host.gate_enabled`、`mod_host.inject_enabled`，并保证 Mod 后台通道可用（`async_worker.enabled` 或 `async_worker.mod_jobs_enabled` 至少开启一个）。**当前服务器 `gate_enabled=false`，须改为 `true` 并核对其余条件。**
+>
+> **当轮正文**：`delegate_url_read_request(turn)` 只从 `turn.text` 保序去重选取最多 4 条合规 HTTP(S) URL，不预取、不等待。宿主以 `url_body` 模式提交并负责挂起、合批及注入；限流、队列拒绝、超时或正文为空时，宿主按链接编号给客观占位。Mod 不自行抓取或注入正文，代读当轮不展示检索摘录。
+>
+> **检索降级**：正文关闭、无代读挂钩、代读被拒或正文为空时，仍保留 `bind_net_explorer` 的 `search` 路径。仅检索首条 URL，query 超过 200 字符拒绝而不截断；检索获准且结果就绪后，后续 CC-11 窗口命中才注入 `title` / `summary` / `url` 纯文本不可信摘录，不冒充正文。外部材料不进静态头或后续 History 正文。脱敏摘录缓存落 `modsdata/link_reader/cache`，默认 `snapshot_exclude`；管理员可用 `/link status | read <url> | clear`。
+>
 > **追问窗口与按域名选缓存**：每条链接从提交后的下一轮独立计时；`modsdata/link_reader/params.yaml` 的 `carry_turns` 仅允许整数 2 或 3，缺省或非法时取 2。当前窗口内直接点名其他域名时，不展示当前记录；只有明确询问摘录且该域名的缓存仍在自身窗口内，才展示对应摘录。域名命中不续期，**过期后即使点名域名并明确询问摘要，也不注入缓存**。
-> **明确后置（未实现）**：可读正文 / 现成字幕代读、无字幕视频理解、超长文档秒级速读、实时速读模型选择（均需宿主另立 core 批次补「URL 正文读取模式 + URL 版代读挂起口」）；向 `night_digest` / `shared_shelf` 暴露链接元数据本批亦未做。
-> **离线单测覆盖（共 4 个文件，全部 `tmp_path` + Fake，零真实网络 / LLM / embedding）**：`tests/test_mod_link_reader.py`（**宿主挂钩级入口适配**：沙箱复制源码后只经 `__init__.py` 公开挂钩驱动，覆盖未激活态零行为零 IO、声明模板默认关闭 + `network: true` + `snapshot_exclude`、仅当轮触发零预取、每轮只取首条、超长 URL 坦诚拒绝、当轮只给占位、追问窗口命中才注入纯文本不可信块、不进静态头 / 不沉淀后续轮次、外来规则命中不注入、限流与挂起上限、CC-11 注册与域名热更新、缓存落位与脱敏、钩子异常隔离、`/link` 各子命令）；`tests/mods/test_link_reader_core.py`（`urls` / `blocks` / `params` 纯函数与源码纪律）；`tests/mods/test_link_reader_rules.py`（规则 ID / 词表上限 / `carry_turns` 两档及非法值回退 / 域名热更新不重置 URL 顺延 / 窗口重叠时明确询问只展示指定域名摘录 / 过期后点名询问摘要及后续顺延均不注入）；`tests/mods/test_link_reader_runtime.py`（提交、非阻塞轮询、归一化、缓存 TTL / 条数 / 落位 / 脱敏、新链接不延长旧窗口、重启恢复缓存但不恢复窗口、钩子异常隔离）。
+>
+> **明确后置**：无字幕视频理解、超长文档秒级速读、实时速读模型选择。正文代读不承诺独立提取视频字幕；向 `night_digest` / `shared_shelf` 暴露链接元数据本批亦未做。
+>
+> **离线单测覆盖（5 个文件，零真实网络 / LLM / embedding）**：`tests/mods/test_link_reader_delegate.py`（授权与默认关闭、宿主注入正文、空正文或拒绝时的编号占位、纯检索从占位到追问摘录、代读异常后仍可检索）；`tests/test_mod_link_reader.py`（公开挂钩仅取当轮 URL、非法过滤与四条上限、不阻塞、钩子异常隔离、首条检索及 CC-11 追问窗口不受代读干扰、缓存脱敏与 `/link`）；`tests/mods/test_link_reader_core.py`（`urls` / `blocks` / `params` 纯函数与源码纪律）；`tests/mods/test_link_reader_rules.py`（规则 ID / 词表上限 / `carry_turns` 两档及非法值回退 / 域名热更新不重置 URL 顺延 / 窗口重叠时明确询问只展示指定域名摘录 / 过期后点名询问摘要及后续顺延均不注入）；`tests/mods/test_link_reader_runtime.py`（提交、非阻塞轮询、归一化、缓存 TTL / 条数 / 落位 / 脱敏、新链接不延长旧窗口、重启恢复缓存但不恢复窗口、钩子异常隔离）。
 > **未覆盖**：真实网络 / 真实模型效果未跑（`@pytest.mark.integration`）；未纳入 M12 离线联调，真实 QQ 网关下 `/link` 未验证；两条链接窗口重叠时，仅点名其他域名、未明确询问摘录应不注入的分支，尚无单独断言。详见 [DEV_ORDER.md](./DEV_ORDER.md) §四「M10 交付状态与遗留缺口」。
 
 ---
