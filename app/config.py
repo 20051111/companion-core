@@ -51,6 +51,9 @@ class ModelsCfg:
     # OpenAI-compat main chat only: opt-in server-side web search tool. Off by default so the
     # request body is byte-identical to the pre-patch build; ignored for the google protocol.
     main_chat_web_search: bool = False
+    # Wire form used when main_chat_web_search is true: "web_search_options" (default, verified
+    # working) or "openai_tools" (tools=[{type: web_search}], silently dropped by some relays).
+    main_chat_web_search_form: str = "web_search_options"
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,8 +165,12 @@ class FallbackCfg:
 @dataclass(frozen=True, slots=True)
 class AsyncWorkerCfg:
     enabled: bool = False
+    # 0 = disable automatic git commits entirely (no commit on any cycle).
     git_commit_interval_seconds: int = 3600
     drain_interval_seconds: int = 600
+    # Whether Mod scheduled_jobs / fast_worker submissions are driven; independent of the git
+    # commit switch. Default false keeps the current server shape.
+    mod_jobs_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,11 +181,31 @@ class ModHostCfg:
     gate_enabled: bool = False
     inject_enabled: bool = False
     backend: str = ""
+    host_turn_enabled: bool = True
+    admin_commands_enabled: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class SessionDigestCfg:
+    # Idle digest switch; default true keeps the current behaviour.
+    enabled: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ModBackendCfg:
+    # Empty values mean "inherit from purify_backend"; no behaviour change by default.
+    kind: str = ""
+    command: str = ""
+    workdir: str = ""
+    timeout_seconds: int = 0
+    print_timeout: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class MediaCfg:
     enabled: bool = False
+    inbound_enabled: bool = True
+    outbound_enabled: bool = True
     input: tuple[str, ...] = ("image", "audio")
     max_image_bytes: int = 10485760
     max_audio_seconds: int = 60
@@ -205,6 +232,8 @@ class Config:
     fallback: FallbackCfg = field(default_factory=FallbackCfg)
     async_worker: AsyncWorkerCfg = field(default_factory=AsyncWorkerCfg)
     mod_host: ModHostCfg = field(default_factory=ModHostCfg)
+    session_digest: SessionDigestCfg = field(default_factory=SessionDigestCfg)
+    mod_backend: ModBackendCfg = field(default_factory=ModBackendCfg)
     media: MediaCfg = field(default_factory=MediaCfg)
 
 
@@ -290,6 +319,10 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
             raise ConfigError(f"{path}: must be 'google' or 'openai'")
         if path == "models.main_chat_thinking_effort" and value not in ("none", "low", "medium", "high"):
             raise ConfigError(f"{path}: must be 'none', 'low', 'medium' or 'high'")
+        if path == "models.main_chat_web_search_form" and value not in ("web_search_options", "openai_tools"):
+            raise ConfigError(f"{path}: must be 'web_search_options' or 'openai_tools'")
+        if path == "mod_backend.kind" and value not in ("", "agy_cli"):
+            raise ConfigError(f"{path}: must be '' or 'agy_cli'")
         if path == "fallback.protocol" and value not in ("openai", "google"):
             raise ConfigError(f"{path}: must be 'openai' or 'google'")
         if path == "logging.level":
@@ -299,6 +332,7 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
         if (
             path.startswith("paths.") or path in {"mod_host.config_dir", "mod_host.data_dir"}
             or path == "purify_backend.workdir" or (path == "logging.file" and value)
+            or (path == "mod_backend.workdir" and value)
         ):
             try:
                 candidate = Path(value)
@@ -320,7 +354,7 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
         if path in {
             "purify_backend.timeout_seconds", "purify_backend.max_attempts",
             "fallback.timeout_seconds", "fallback.max_consecutive_failures",
-            "async_worker.git_commit_interval_seconds", "async_worker.drain_interval_seconds",
+            "async_worker.drain_interval_seconds",
         }:
             minimum = 1
         if path == "retrieval.event_neighbor_window_seconds":
