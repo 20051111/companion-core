@@ -122,7 +122,7 @@ C6c（CC-08）
 | `sleep_rhythm` | 四态持久化、睡前收敛、硬上限离线、积压、到点补课、事件广播、冲突裁决 | 不编造生理感受；不因普通聊天突破硬上限 |
 | `routine_keeper` | 单次提醒、周期习惯、托付意图匹配、精确解析、两级核查、暂停/删除/立即触发 | 不依赖 `mind_spark`；单次强托付允许按规则穿透睡眠静音 |
 | `night_digest` | 游标、防空跑、默认阶段印象、动态任务卡、单卡隔离、结果回传、固定时间兜底 | 不改写内核主记忆库；不推进主对话游标 |
-| `mind_spark` | 短期挂念、统一 `spark_signal`、四道滤网、未回复熔断、主动结果事件、冲突裁决 | 不直接认识具体上游 Mod；不保存未过线成品稿 |
+| `mind_spark` | 短期挂念、统一 `spark_signal`、四道滤网、未回复熔断、主动结果事件、冲突裁决；**C7d 只读事实提醒（Mod 侧载体，见下方「M7 C7d 交付状态与遗留缺口」）** | 不直接认识具体上游 Mod；不保存未过线成品稿；不写内核硬事实表 |
 | `life_calendar` B · ✅ 代码已交付 | 向 `night_digest` 挂任务卡、接收新增/改期/取消、自动更新与归档 | 提取失败时保留手动清单，不影响 A 阶段功能；**生产自动挂卡需外部装配、真实节奏联调未跑**（详见下方 M8-B 小节） |
 | `shared_shelf` · ✅ 代码已交付 | 夜间任务卡、增量覆盖、别名、预制词条、白天规则命中、条数上限 | 白天零 LLM；不把全表塞入上下文；**生产自动挂卡需外部装配、真实节奏与真实模型效果联调未跑**（详见下方 M9 小节） |
 | `link_reader` · ✅ 代码已交付 | 当轮 URL 正文代读（最多 4 条，宿主注入正文或占位）、首条检索摘录与 CC-11 追问窗口、缓存排除、`/link`、默认关闭、钩子异常隔离 | 无字幕视频理解、超长文档秒级速读、实时速读模型选择仍后置 |
@@ -221,6 +221,39 @@ C6c（CC-08）
 1. **真实网络与真实模型效果未跑**（属 `@pytest.mark.integration`）。
 2. 未纳入 M12 离线联调（§五 第 7 项联网组合仍未执行），**未在真实 QQ 网关下验证 `/link`**。
 3. 两条链接窗口重叠时，仅点名其他域名、未明确询问摘录应不注入的分支，尚无单独断言。
+
+---
+
+### M7 `mind_spark` C7d 交付状态与遗留缺口（2026-12-17）
+
+> 权威规格：`PLAN.md` §11.16.6「提醒载体是 Mod，内核不实现提醒逻辑」。内核侧只读暴露已完成（提交 `050e286`：`app/cli_chat.py` + `tests/test_c7_upcoming_facts.py`，稳定键 `c7.upcoming_facts`）；**本批只做 Mod 侧，`app/**` 与根 `requirements.txt` 零 diff、零新增依赖、零新增网络出口**。
+
+**已实现（`mods/mind_spark/`）**
+
+- `reminders.py`：只读筛选 `select_candidates()`（`status == "active"` + `reminded` 为整数 `0` + 非空 `text` + 有限非负 `target_time` + 临界窗口 `now ≤ target ≤ now + window` 两端含；同 ID 取最早、冲突行整条阻断；**不修改视图**）与本地送达账本 `ReminderLedger`（`modsdata/mind_spark/reminders.json`，原子替换写入；损坏时**不静默重置**、暂停候选；写失败保留进程内去重）。
+- `params.py`：新增 `fact_scan_seconds`（默认 300，范围 300–3600）、`fact_window_hours`（默认 24，范围 1–48）、`fact_followup_enabled`（默认 **`false`**）、`fact_followup_cooldown_hours`（默认 24，范围 1–168）；非法值逐键回退、损坏不覆盖。
+- `deliberation.py` / `engine.py`：新增 `SCENE_REMINDER` 候选（优先级：挂念回响 > **临界事实** > 外部引信 > 长静默发酵）；候选仍须先过 `gates.check_gate`、双边核销（已聊过即 `already_mentioned`）与额外一遍 `absolute_gate`，**不享受新引信叠合或作息豁免**；`event`（早安 / 晚安）与 `force` 场景**不借用提醒**；简报只逐字复述事实、明确标注「历史事实，不是用户新陈述」、后台草稿不入简报。
+- `runtime.py`：同一定时任务内按 `fact_scan_seconds` 节流扫描（仅在未熔断、评估与送达均不在途时读一次视图）；`pending_reminders()` / `list_reminders()` / `scan_reminders()`（手动扫描仍受全部门禁约束）/ `reset_reminders()`（清空账本、保留熔断与主动冷却）；**仅宿主回执成功终态后**才 `record_success` 记账；异步评估返回后重读事实并复核现场，候选失效 / 改期 / 上下文变化即放弃；视图缺失、读取异常、账本不可用一律静默降级，不影响普通引信。
+
+**去重与不写内核的证据**
+
+- 同一 `fact_id` 默认只提醒一次；重启后重新加载账本 → 不重复（`tests/mods/test_mind_spark_reminders.py::test_restart_does_not_remind_again`、`tests/mods/test_mind_spark_reminder_runtime.py::test_delivery_mutex_failure_retry_and_restart`、`tests/test_mod_mind_spark.py::test_c7_success_fuse_and_restart_dedup`）。
+- 仅成功回执才记账，失败 / 否决 / 中途失效不记账且可重试（`test_dedup_only_after_successful_record`、`test_only_successful_origin_is_recorded_across_restart`、`test_c7_view_error_invalidation_and_failed_delivery_retry`）。
+- 视图与内核表零写入：筛选前后 `reminded` 仍为 `0`（`test_text_is_preserved_and_view_is_not_mutated`、`test_only_successful_origin_is_recorded_across_restart`、`test_c7_success_fuse_and_restart_dedup`）。
+
+**滤网 / 熔断优先级高于本功能的证据**
+
+- `tests/mods/test_mind_spark_reminder_engine.py::test_absolute_gates_before_judging`（睡眠 / 睡前 / 补课 / 收着 / 低粘人 / 热聊 / **未回复熔断** 全部先拦截）、`test_no_special_scene_borrows_reminders`（早晚安与 `force` 不借用提醒）；
+- `tests/mods/test_mind_spark_reminder_runtime.py::test_manual_scan_keeps_gates_and_async_mood_recheck`（手动扫描同样被睡眠 / 对话冷却 / 异步情绪复核拦住）；
+- `tests/test_mod_mind_spark.py::test_c7_respects_peer_gates_before_and_after_judgment`（评估前后 peer 闸门均生效）。
+
+**生效前提**：`c7_enabled=true` + 本 Mod `enabled: true`（默认关闭） + 宿主只读视图可用（`active_window()` / `last_recalled()` / `system_state(key)`）。任一不满足 → 零候选、零模型调用、零写入。
+
+**遗留缺口（不得当作已联通）**
+
+1. **`/spark` 提醒子命令尚未接线**：`mods/mind_spark/commands.py` 当前仍只注册 `status | extract | trigger | reset_lock | help`，**未**接入 `reminders` / `scan_reminders` / `reset_reminders`；`tests/test_mod_mind_spark.py::test_c7_admin_reminders_scan_and_reset_preserve_fuse` 已按目标口径编写（`reset_reminders` 不带参数、非管理员返回 `None`）。在命令层补齐前，QQ 侧无法直接联调提醒清单。
+2. **真实节奏与真实模型效果未跑**：全部结论基于注入时钟 + Fake 后台；真实模型效果属 `@pytest.mark.integration`，本批未执行。
+3. **未纳入 M12 离线联调**：M12 联调早于 C7d，提醒链路未进入 `tests/mods/test_m12_*.py`。
 
 ---
 

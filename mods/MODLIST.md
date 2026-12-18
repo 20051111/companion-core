@@ -25,7 +25,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | 4 | **`sleep_rhythm`** · ✅ 已交付 | 围绕睡眠周期的在场节律、睡前收敛、底线果断下线、醒来到点通读补课。**M4 已交付，验收提交号 `5ebad370`** | C6a（CC-01/03/11）+ C6b（CC-02） | [DESIGN](./sleep_rhythm/DESIGN.md) · [LINKAGE](./sleep_rhythm/LINKAGE.md) · [CORE](./sleep_rhythm/CORE_CHANGES.md) |
 | 5 | **`mood_climate`** | 双轴情绪气候（心情 + 社交自尊心粘人度），坦诚克制、隔夜留有余温 | C6a（CC-01/03/06/07） | [DESIGN](./mood_climate/DESIGN.md) · [LINKAGE](./mood_climate/LINKAGE.md) · [CORE](./mood_climate/CORE_CHANGES.md) |
-| 6 | **`mind_spark`** | 短期挂念回响 + 统一外部引信枢纽 + 四道活人滤网 + 不回无下一条 + 专属早晚安 | C6a（CC-01/03/06/07/11）+ C6b（CC-04/05） | [DESIGN](./mind_spark/DESIGN.md) · [LINKAGE](./mind_spark/LINKAGE.md) · [CORE](./mind_spark/CORE_CHANGES.md) |
+| 6 | **`mind_spark`** · ✅ C7d 代码已交付（命令层接线待补） | 短期挂念回响 + 统一外部引信枢纽 + 四道活人滤网 + 不回无下一条 + 专属早晚安；**C7d：只读宿主近期硬事实（`c7.upcoming_facts`）的临界窗口提醒，Mod 侧载体，内核不实现提醒逻辑** | C6a（CC-01/03/06/07/11）+ C6b（CC-04/05）+ 内核 C7d 只读暴露（`050e286`） | [DESIGN](./mind_spark/DESIGN.md) · [LINKAGE](./mind_spark/LINKAGE.md) · [CORE](./mind_spark/CORE_CHANGES.md) |
 | 7 | **`night_digest`** | 睡后/定时全天一次统一反刍中枢：近 3–5 日客观阶段印象 + 其它 Mod 提示词插入总线 | C6a（CC-01/03/06/07） | [DESIGN](./night_digest/DESIGN.md) · [LINKAGE](./night_digest/LINKAGE.md) · [CORE](./night_digest/CORE_CHANGES.md) |
 
 ### 第三梯队：高频实用与兴趣延伸（复用 C6 底座 + `night_digest`，3 个）
@@ -45,6 +45,12 @@
 > **`life_calendar` M8-B 交付口径（2026-12-17）**：代码侧已闭环（任务卡 `digest_card` / 回传核验 `digest_bridge` / 自动账本 `auto_events` + 手动清单合并，含幂等、手动优先冲突裁决、提取失败静默降级）。**生产环境仍不会自动挂卡**：宿主未提供 `bind_digest_card` 钩子，而本 Mod 按红线不 import 兄弟 mod，需外部装配方显式调用 `life_calendar.bind_digest_card(night_digest.register_digest_card)`；单测中的 Fake 注册回调与测试侧显式装配（`tests/test_mod_life_calendar_digest_contract.py`）仅验证公开契约兼容，不代表宿主已自动挂载。真实节奏联调（`DEV_ORDER.md` §五 第 5 项）与真实模型效果验证均未执行。详见 [DEV_ORDER.md](./DEV_ORDER.md) §四「M8-B 交付状态与遗留缺口」。
 
 > **`shared_shelf` M9 交付口径（2026-12-17）**：代码侧已闭环（书架层增量覆盖与确定性淘汰、别名归一化与全局唯一、零虚构词条护栏、CC-11 精准路 / 盘点路规则注册与热更新、只注入命中少数条目的动态块、`on_night_digest_done` 回传核验、`/shelf` 管理员子命令，含默认关闭零变更与静默降级单测）。**生产环境仍不会自动挂卡**：宿主未提供通用挂卡钩子，而本 Mod 按红线不 import 兄弟 mod，需外部装配方显式调用 `shared_shelf.bind_digest_card(night_digest.register_digest_card)`；单测中的 Fake 注册回调与测试侧显式装配仅验证公开契约兼容。立即触发夜间提取请用 `/night_digest run`。真实节奏联调（`DEV_ORDER.md` §五 第 5 / 7 项）与真实模型效果验证均未执行。详见 [DEV_ORDER.md](./DEV_ORDER.md) §四「M9 交付状态与遗留缺口」。
+
+> **`mind_spark` C7d 提醒交付口径（2026-12-17）**：权威规格见 `PLAN.md` §11.16.6（提醒载体是 Mod）。内核只读暴露已合入（提交 `050e286`，稳定键 `c7.upcoming_facts`），**本批只做 Mod 侧**：`mods/mind_spark/reminders.py`（只读筛选 + 本地送达账本 `modsdata/mind_spark/reminders.json`）、`params.py`（`fact_scan_seconds` 默认 300 / `fact_window_hours` 默认 24 / `fact_followup_enabled` 默认 **false** / `fact_followup_cooldown_hours` 默认 24）、`deliberation.py` + `engine.py`（`SCENE_REMINDER` 候选）、`runtime.py`（节流扫描、手动扫描、重置、仅成功回执后记账）。
+>
+> **生效前提**：`c7_enabled=true` + 本 Mod `enabled: true`（默认关闭） + 宿主只读视图可用；任一不满足即零候选、零模型调用、零写入。**候选仍必须过四道滤网与未回复熔断**（睡眠静音、睡前过渡、醒来补课、离线时段、情绪收着 / 偏闷、对话冷却、主动间隔一律优先，手动扫描也不穿透），开口仍走 `request_proactive` 统一主动回合。**不写内核表**：对 `reminded` 只读，去重完全由本地账本承担（同一 `fact_id` 默认只提醒一次、跨重启不重复）。事后跟进为可选能力、默认关闭，开启后仍走同一套滤网 + 独立长冷却且每条最多一次；视图为空时不从历史快照跟进。
+>
+> **遗留缺口**：`mods/mind_spark/commands.py` 尚未接入 `/spark reminders` / `/spark scan_reminders` / `/spark reset_reminders`（不带参数；清空账本但保留熔断与主动冷却），QQ 侧暂无法直接联调提醒清单；真实节奏与真实模型效果未跑（`@pytest.mark.integration`）；未纳入 M12 离线联调。详见 [DEV_ORDER.md](./DEV_ORDER.md) §四「M7 `mind_spark` C7d 交付状态与遗留缺口」与 [DESIGN.md](./mind_spark/DESIGN.md) §七。
 
 > **M10 `link_reader` 正文代读启用条件**：`config/mods/link_reader.yaml` 设置 `enabled: true`（默认关闭）和 `network: true`；同时开启 `mod_host.enabled`、`mod_host.url_body_enabled`（默认关闭）、`mod_host.gate_enabled`、`mod_host.inject_enabled`，并保证 Mod 后台通道可用（`async_worker.enabled` 或 `async_worker.mod_jobs_enabled` 至少开启一个）。**当前服务器 `gate_enabled=false`，须改为 `true` 并核对其余条件。**
 >
