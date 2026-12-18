@@ -31,6 +31,7 @@ from app.config import Config, ConfigError, LoggingCfg, find_repo_root, load_con
 from app.context_builder import ContextBuildError, ContextBuilder, format_local_time
 from app.core import CompanionCore, CoreError, split_bubbles
 from app.embedder import Embedder, FastEmbedEmbedder
+from app.hard_facts import HardFactStore
 from app.llm import AgyCliClient, ChatClient, GeminiClient, LLMError, OpenAICompatClient, build_fallback_client
 from app.media import MediaLibrary
 from app.media_descriptions import MediaDescriptionLog
@@ -223,6 +224,18 @@ def build_core(
     store = Store(cfg.paths.db_path, categories=cfg.pager.categories, clock=_now)
     try:
         retriever = Retriever(store=store, embedder=embedder, retrieval_cfg=cfg.retrieval, clock=_now)
+        # C7 Stage 6: the hard-fact consumption side (出口① upcoming + FTS search) shares the
+        # pager's database and connection convention, so no extra SQLite handle is opened.
+        # The switch is the very same ``v8_enabled(cfg)`` predicate used for the purify client:
+        # closed state / OpenAI purify backend forward no keyword and create no fact table.
+        hard_facts_kwargs: dict = {}
+        if purify_v8:
+            require_open = getattr(store, "_require_open", None)
+            if callable(require_open):
+                hard_facts_kwargs["hard_facts"] = HardFactStore(require_open())
+            else:
+                # Only a duck-typed stand-in for Store can land here; production always injects.
+                logger.warning("C7: store 未提供连接，硬事实消费端未注入")
         context_builder = ContextBuilder(
             raw_log=raw_log, store=store, retriever=retriever, memory_dir=memory_dir,
             timezone_name=cfg.timezone, clock=_now,
@@ -233,6 +246,7 @@ def build_core(
             # C2a: history/pending media rows render as a placeholder only while media is on;
             # a disabled config keeps the prompt byte-identical to the pre-C2a build.
             media_placeholder=media_inbound,
+            **hard_facts_kwargs,
         )
         # The closed state forwards no extra keyword at all, so the pager construction call
         # stays exactly what it was before C3.
