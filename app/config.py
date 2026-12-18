@@ -183,6 +183,7 @@ class ModHostCfg:
     backend: str = ""
     host_turn_enabled: bool = True
     admin_commands_enabled: bool = True
+    host_turn_timeout_seconds: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,6 +384,7 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
             raise ConfigError(f"{path}: expected a number")
         if path in {
             "qq.debounce_window", "qq.reply_delay_base", "qq.reply_delay_per_char", "qq.reply_delay_max",
+            "mod_host.host_turn_timeout_seconds",
         }:
             try:
                 number = float(value)

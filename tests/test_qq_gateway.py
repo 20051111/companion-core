@@ -293,6 +293,53 @@ def test_admin_commands_barrier_precedes_send(make_core, attach, monkeypatch):
     assert core.history() == []
 
 
+def test_mod_command_host_reply_keeps_group_until_private_command_barrier(make_core, attach, monkeypatch):
+    core = make_core(("主动回复", "普通回复"), allow_group_ids=(99,))
+    generating = threading.Event()
+    next_barrier = threading.Event()
+    generate = core._generate_host_turn
+
+    def delayed_generate(*args, **kwargs):
+        generating.set()
+        assert next_barrier.wait(5)
+        return generate(*args, **kwargs)
+
+    class Host:
+        def bind_host_turn_requester(self, requester):
+            self.request = requester
+
+        def dispatch_mod_command(self, command, argument, *, is_admin):
+            if argument == "fire":
+                self.request("proactive", "发出提醒")
+                return "已启动"
+            return "已删除"
+
+        def collect_outbound(self):
+            return ()
+
+    core.mod_host = Host()
+    monkeypatch.setattr(core, "_generate_host_turn", delayed_generate)
+    gateway, ws, _ = attach(core)
+    _receive(gateway, _event(text="/demo fire", message_type="group", group_id=99))
+    assert generating.wait(5)
+    barrier = gateway.coordinator.barrier
+
+    def drain():
+        next_barrier.set()
+        barrier()
+
+    monkeypatch.setattr(gateway.coordinator, "barrier", drain)
+    _wait_for(lambda: _receive(gateway, _event(text="/demo del")))
+    _receive(gateway, _event())
+    _wait_for(barrier)
+    assert [action["params"] for action in _actions(ws)] == [
+        {"group_id": 99, "message": "已启动"},
+        {"group_id": 99, "message": "主动回复"},
+        {"user_id": 1, "message": "已删除"},
+        {"user_id": 1, "message": "普通回复"},
+    ]
+
+
 def test_admin_evict_forces_and_formats(make_core, attach, monkeypatch):
     core = make_core()
     gateway, ws, _ = attach(core)

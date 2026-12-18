@@ -70,7 +70,7 @@ def test_template_has_exactly_90_leaves(example_yaml_path):
         "mod_backend", "media", "c7_enabled", "c7e_enabled",
     }
     leaves = dict(_leaves(template))
-    assert len(leaves) == 119
+    assert len(leaves) == 120
     assert {path for path, value in leaves.items() if isinstance(value, list)} == {
         "retrieval.anchor_phrases.recall", "retrieval.anchor_phrases.decision", "pager.categories",
         "purify_backend.backoff_seconds", "qq.admin_user_ids", "qq.allow_group_ids",
@@ -82,7 +82,7 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
     template_leaves = dict(_leaves(_load_template_yaml(example_yaml_path)))
     declared = list(iter_leaf_fields())
     dataclass_leaves = dict(declared)
-    assert len(declared) == 119
+    assert len(declared) == 120
     assert template_leaves.keys() == dataclass_leaves.keys()
     assert list(dataclass_leaves) == list(template_leaves)
     for path, value in template_leaves.items():
@@ -208,6 +208,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "mod_host.backend": "",
         "mod_host.host_turn_enabled": True,
         "mod_host.admin_commands_enabled": True,
+        "mod_host.host_turn_timeout_seconds": 0.0,
         "session_digest.enabled": True,
         "mod_backend.kind": "",
         "mod_backend.command": "",
@@ -227,7 +228,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "c7_enabled": False,
         "c7e_enabled": False,
     }
-    assert len(expected) == 119
+    assert len(expected) == 120
     assert list(expected) == [path for path, _ in iter_leaf_fields()]
     for path, value in expected.items():
         assert _get(cfg, path) == value, path
@@ -969,7 +970,7 @@ def test_c1_strip_rich_media_requires_bool(_mutate, bad_value):
 def test_c0_template_and_schema_media_leaf_order(example_yaml_path):
     template_paths = [path for path, _ in _leaves(_load_template_yaml(example_yaml_path))]
     declared_paths = [path for path, _ in iter_leaf_fields()]
-    assert len(template_paths) == len(declared_paths) == 119
+    assert len(template_paths) == len(declared_paths) == 120
     assert template_paths == declared_paths
     assert declared_paths.index("models.main_chat_input") == declared_paths.index("models.embedding") + 1
     assert declared_paths.index("output.strip_rich_media") == declared_paths.index("output.drop_trailing_reminder") + 1
@@ -1295,7 +1296,12 @@ def test_new_leaf_order_in_template_and_schema(example_yaml_path):
     assert declared_paths.index("mod_host.admin_commands_enabled") == (
         declared_paths.index("mod_host.host_turn_enabled") + 1
     )
-    assert declared_paths.index("session_digest.enabled") == declared_paths.index("mod_host.admin_commands_enabled") + 1
+    assert declared_paths.index("mod_host.host_turn_timeout_seconds") == (
+        declared_paths.index("mod_host.admin_commands_enabled") + 1
+    )
+    assert declared_paths.index("session_digest.enabled") == (
+        declared_paths.index("mod_host.host_turn_timeout_seconds") + 1
+    )
     assert declared_paths.index("mod_backend.kind") == declared_paths.index("session_digest.enabled") + 1
     assert declared_paths.index("media.inbound_enabled") == declared_paths.index("media.enabled") + 1
     assert declared_paths.index("media.outbound_enabled") == declared_paths.index("media.inbound_enabled") + 1
