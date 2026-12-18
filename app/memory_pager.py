@@ -31,6 +31,7 @@ from app.hard_facts import HardFactStore
 from app.llm import NON_RETRYABLE_KINDS, ChatClient, LLMError
 from app.media_descriptions import render_purify_media_line
 from app.profile_queue import ProfileQueue
+from app.profile_settlement import settle_profiles
 from app.purify_v8 import ACTIVE_LIMIT, V8Batch, parse_batch, render_context, v8_enabled
 from app.rawlog import RawLog, RawLogError, RawMessage
 from app.retrieval import cosine
@@ -261,6 +262,7 @@ class MemoryPager:
         self._clock = clock
         self._purify_instruction = purify_instruction
         self._v8 = _V8Stores(store._require_open()) if v8_enabled(config) else None
+        self._commit_memory: Callable[[], None] | None = None
         self._alert_callback = alert_callback
         self._probe = default_connectivity_probe if probe is None else probe
         self._sleep = time.sleep if sleep is None else sleep
@@ -903,8 +905,23 @@ class MemoryPager:
                 except Exception as exc:
                     logger.warning("purification alert callback failed: %s", exc)
 
+    def bind_profile_backup(self, commit_memory: Callable[[], None]) -> None:
+        if self._v8 is not None:
+            self._commit_memory = commit_memory
+
     def periodic_drain(self) -> tuple[int, int]:
-        """Drain only after a successful reachability probe."""
+        """Only purification needs connectivity; local settlement also runs offline."""
+        try:
+            return self._drain_if_reachable()
+        finally:
+            # settle_profiles serializes timer/worker polls on its own connection.
+            if self._commit_memory is not None:
+                try:
+                    settle_profiles(self._config, commit_memory=self._commit_memory, clock=self._clock)
+                except Exception as exc:
+                    logger.warning("profile settlement poll failed: %s", type(exc).__name__)
+
+    def _drain_if_reachable(self) -> tuple[int, int]:
         try:
             reachable = self._probe()
         except Exception as exc:
