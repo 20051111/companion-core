@@ -16,7 +16,10 @@ from app.memory_pager import MemoryPager
 from app.rawlog import RawLog
 from app.store import Store
 
-EXPECTED_SHA = "52fab6c25f14"
+# C6d① 在「通道补充规则」段内（glossary 格式示例行之前）追加了两条规则：
+# 事实/玩笑界限 + 系统占位标记声明，PURIFY_INSTRUCTION 全文指纹随之刷新为实测值；
+# v6 头部指纹 b460e427cc9b 保持不变（下方 `EXPECTED_SHA != "b460e427cc9b"` 仍成立）。
+EXPECTED_SHA = "4517d9636ce9"
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 
 
