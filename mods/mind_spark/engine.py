@@ -14,6 +14,7 @@ from .gates import ENTER_SLEEP, WAKE, check_gate
 from .intake import SignalInbox, SparkSignal
 from .outcome import confirm_delivery, observe_user_message, poll_unanswered
 from .params import DEFAULTS, Params
+from .reminders import ReminderCandidate
 from .state import OpenLoop, SparkState
 
 __all__ = ['Evaluation', 'Moment', 'JUDGE_TASK_CARD', 'prepare', 'finish', 'settle',
@@ -27,7 +28,7 @@ class Evaluation:
     prompt: str = ''
     brief: str = ''
     candidate: Candidate | None = None
-    origin: OpenLoop | SparkSignal | None = None
+    origin: OpenLoop | SparkSignal | ReminderCandidate | None = None
     event: str = ''
     force: bool = False
     latest_user_msg_id: int = 0
@@ -38,8 +39,9 @@ class Evaluation:
 
 
 def prepare(state: SparkState, inbox: SignalInbox, moment: Moment, params: Params = DEFAULTS,
-            *, event: str = '', payload: dict | None = None, force: bool = False) -> Evaluation:
-    """作息节点独占机会；平时依次考虑到期挂念、外部事实、无具体引信时的长静默。"""
+            *, event: str = '', payload: dict | None = None, force: bool = False,
+            reminders: tuple[ReminderCandidate, ...] = ()) -> Evaluation:
+    """作息节点独占机会；提醒只参与未强制的普通评估。"""
     now = moment.now
     rows = tuple(row for row in _lines(moment.window or ()) if row.ts <= now)
     moment = replace(moment, window=rows)
@@ -60,8 +62,11 @@ def prepare(state: SparkState, inbox: SignalInbox, moment: Moment, params: Param
         had_loop = bool(state.open_loops)
         loops = due_loops(state, rows, now, params)
         signals = inbox.pending(state, now)
-        silence_rows = () if had_loop or signals or event == WAKE else rows
-        candidates = d.build_candidates(loops, signals, silence_rows, now, params)
+        if event or force:
+            reminders = ()
+        silence_rows = () if had_loop or signals or reminders or event == WAKE else rows
+        candidates = d.build_candidates(loops, signals, silence_rows, now, params,
+                                        reminders=reminders)
         screened = d.screen_bilateral(state, rows, candidates)
         reason = d.REASON_NO_CANDIDATE
         candidate = None
@@ -72,6 +77,13 @@ def prepare(state: SparkState, inbox: SignalInbox, moment: Moment, params: Param
             if any(n.key == item.key and n.summary == item.anchor[:160] for n in state.notes):
                 reason = d.REASON_REPEAT
                 continue
+            if item.scene == d.SCENE_REMINDER:
+                # 同时识别情绪侧的数值/文字冷态，不享受新引信叠合或作息豁免。
+                blocked = d.absolute_gate(state, params, moment, scene=item.scene)
+                if blocked:
+                    reason = blocked
+                    continue
+                origin = next(r for r in reminders if d.reminder_key(r) == item.key)
             candidate = item
             if item.scene == d.SCENE_ECHO:
                 origin = next(loop for loop in loops if loop.key == item.key)
@@ -105,12 +117,13 @@ def prepare(state: SparkState, inbox: SignalInbox, moment: Moment, params: Param
 
 
 def finish(state: SparkState, inbox: SignalInbox, moment: Moment, pending: Evaluation,
-           result: object, params: Params = DEFAULTS, *, payload: dict | None = None) -> Evaluation:
+           result: object, params: Params = DEFAULTS, *, payload: dict | None = None,
+           reminders: tuple[ReminderCandidate, ...] = ()) -> Evaluation:
     """复核最新现场；异步期间若候选或双边上下文已变，不把旧评估套在新念头上。"""
     if not pending.prompt:
         return Evaluation('not_pending')
     current = prepare(state, inbox, moment, params, event=pending.event, payload=payload,
-                      force=pending.force)
+                      force=pending.force, reminders=reminders)
     if not current.prompt:
         return current
     if current != pending:

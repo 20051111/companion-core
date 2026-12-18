@@ -6,7 +6,7 @@ from concurrent.futures import Future
 from dataclasses import replace
 from datetime import datetime
 from shutil import copyfile
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -36,6 +36,17 @@ class Sandbox:
         self.requests = []
         self.host = None
         self.answer = None
+        self.facts = ()
+        self.read_state = Mock(side_effect=lambda key: self.facts if key == 'c7.upcoming_facts' else None)
+
+    def fact(self, **changes):
+        row = dict(fact_id='ticket', text='傍晚取票', target_time=self.now + 8 * 3600,
+                   reminded=0, status='active')
+        return MappingProxyType({**row, **changes})
+
+    def ledger(self):
+        path = self.root / 'modsdata/mind_spark/reminders.json'
+        return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
 
     def clock(self):
         return self.now
@@ -77,7 +88,7 @@ class Sandbox:
         names = (NAME, *PEERS) if linked else (NAME,)
         for name in names:
             package = self.root / "mods" / name
-            package.mkdir(parents=True)
+            package.mkdir(parents=True, exist_ok=True)
             for source in (self.repo / "mods" / name).glob("*.py"):
                 copyfile(source, package / source.name)
             template = self.repo / f"config/mods/{name}.example.yaml"
@@ -92,7 +103,7 @@ class Sandbox:
         cfg = replace(cfg, mod_host=replace(cfg.mod_host, enabled=True, gate_enabled=True, inject_enabled=True),
                       async_worker=replace(cfg.async_worker, enabled=True))
         view = SimpleNamespace(active_window=lambda: tuple(self.rows), last_recalled=lambda: (),
-                               system_state=lambda key: None)
+                               system_state=self.read_state)
         host = self.host = ModHost(self.root, cfg, view=view, clock=self.clock)
         host.background_client = self.client
         host.bind_host_turn_requester(self.request)
@@ -173,8 +184,10 @@ def builder(box):
 
 
 def test_default_off_keeps_context_and_host_inert(box, builder):
+    box.facts = (box.fact(),)
     host = box.mount(enabled=False)
     blocks = box.turn(PLAN, "慢慢说")
+    box.read_state.assert_not_called()
     assert blocks == host.scheduled_jobs() == host.mod_command_names() == host.collect_outbound() == ()
     assert box.command("status") is None and host.peer_state(NAME) == {}
     assert "mods.mind_spark" not in sys.modules and not (box.root / "modsdata" / NAME).exists()
@@ -223,6 +236,130 @@ def test_standalone_echo_receipt_and_reply_context(box, builder):
     assert any(call.args[:2] == (NAME, "on_proactive_outcome") and call.args[2]["outcome"] == "engaged"
                for call in host.publish.call_args_list)
     assert box.turn("嗯", "好") == () and len(box.requests) == 1
+
+
+def test_c7_empty_view_and_scan_cadence(box):
+    # c7_enabled=false 与近期无事实均由宿主返回空元组。
+    (interval, tick), = box.mount().scheduled_jobs()
+    tick()
+    box.read_state.assert_any_call('c7.upcoming_facts')
+    assert not box.jobs and not box.requests and not box.prompts
+    box.read_state.reset_mock()
+    box.facts = (box.fact(),)
+    box.now += interval
+    tick()
+    box.read_state.assert_not_called()
+    assert not box.jobs
+    box.now += 300 - interval
+    tick()
+    assert box.facts[0]['text'] in box.run()
+    box.requests[0][-1].set_result(HostTurnOutcome('ok'))
+
+
+def test_c7_success_fuse_and_restart_dedup(box, builder):
+    fact = box.fact()
+    box.facts = (fact,)
+    box.rows.extend([RawMessage(1, box.now - 1800, 'user', '看了本书', ()),
+                     RawMessage(2, box.now - 1790, 'assistant', '哪本呀', ())])
+    host = box.mount()
+    (_, tick), = host.scheduled_jobs()
+    tick()
+    assert not box.prompts and not box.requests
+    prompt = box.run()
+    assert all(text in prompt for text in (fact['text'], '看了本书', '哪本呀'))
+    (kind, brief, scene, receipt), = box.requests
+    assert (kind, scene) == ('proactive', 'reminder') and not host.collect_outbound()
+    assert brief.endswith(fact['text']) and '不是用户新陈述' in brief
+    turn = builder.build_host_turn(HostTurnRequest(brief=brief, scene=scene))
+    assert turn.system_instruction == builder.build(PLAN).system_instruction
+    assert brief in turn.user_text and not box.ledger()
+    receipt.set_result(HostTurnOutcome('ok'))
+    assert box.ledger()['ticket']['text'] == fact['text'] and fact['reminded'] == 0
+
+    # 第二条事实尚未提醒，且主动间隔已过，仍须等真实用户回复。
+    other = box.fact(fact_id='parcel', text='傍晚取件')
+    box.facts = (fact, other)
+    box.now += 4 * 3600
+    tick()
+    assert 'awaiting_reply' in box.command('trigger')
+    assert not box.jobs and len(box.requests) == 1
+    box.turn('谢谢', '好')
+    box.now += 1800
+    host.call_hook('on_process_stop')
+    host.close()
+    box.facts = (fact,)
+    restarted = box.mount()
+    (_, tick), = restarted.scheduled_jobs()
+    tick()
+    assert not box.jobs and len(box.requests) == 1
+    # 同一现场换成新 ID 可以送达，排除重启后仍在熔断或冷却的假阳性。
+    box.facts = (fact, other)
+    box.now += 300
+    tick()
+    assert other['text'] in box.run()
+    assert len(box.requests) == 2 and other['text'] in box.requests[-1][1]
+    box.requests[-1][-1].set_result(HostTurnOutcome('ok'))
+    assert set(box.ledger()) == {'ticket', 'parcel'}
+
+
+@pytest.mark.parametrize('peer, state', [('sleep_rhythm', {'state': 'SLEEPING'}),
+                                         ('mood_climate', {'mood': '闷'})])
+def test_c7_respects_peer_gates_before_and_after_judgment(box, monkeypatch, peer, state):
+    host = box.mount()
+    box.facts = (box.fact(),)
+    peers = {peer: state}
+    monkeypatch.setattr(host, 'peer_state', lambda name: peers.get(name, {}))
+    (_, tick), = host.scheduled_jobs()
+    tick()
+    assert not box.jobs and not box.prompts and not box.requests
+    peers.clear()
+    box.now += 300
+    tick()
+    peers[peer] = state
+    assert box.facts[0]['text'] in box.run()
+    assert not box.requests and not box.ledger()
+
+
+def test_c7_bilateral_screen_and_judge_veto(box):
+    box.facts = (box.fact(),)
+    box.rows.extend([RawMessage(1, box.now - 1800, 'user', '嗯', ()),
+                     RawMessage(2, box.now - 1790, 'assistant', '傍晚取票', ())])
+    (_, tick), = box.mount().scheduled_jobs()
+    tick()
+    assert not box.jobs and not box.requests
+    box.facts = (box.fact(fact_id='parcel', text='傍晚取件'),)
+    box.now += 300
+    tick()
+    assert '傍晚取件' in box.run(answer={**PASS, 'necessary': False})
+    assert not box.requests and not box.ledger()
+
+
+def test_c7_view_error_invalidation_and_failed_delivery_retry(box):
+    fact = box.fact()
+    box.facts = (fact,)
+    host = box.mount()
+    (_, tick), = host.scheduled_jobs()
+    read = box.read_state.side_effect
+    box.read_state.side_effect = RuntimeError('view unavailable')
+    tick()
+    assert not box.jobs and not box.requests
+    box.read_state.side_effect = read
+    box.now += 300
+    tick()
+    box.facts = (box.fact(**{**fact, 'status': 'invalidated'}),)
+    assert fact['text'] in box.run()
+    assert not box.requests and not box.ledger()
+    box.facts = (fact,)
+    box.now += 300
+    tick()
+    box.run()
+    box.requests[0][-1].set_result(HostTurnOutcome('failed'))
+    assert not box.ledger() and not host.peer_state(NAME)['awaiting_reply']
+    box.now += 300
+    tick()
+    assert fact['text'] in box.run() and len(box.requests) == 2
+    box.requests[-1][-1].set_result(HostTurnOutcome('ok'))
+    assert set(box.ledger()) == {'ticket'}
 
 
 def test_admin_controls_and_hook_isolation(box, monkeypatch, caplog):
