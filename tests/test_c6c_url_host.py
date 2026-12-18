@@ -42,7 +42,9 @@ def env(tmp_path, monkeypatch):
         ))
 
     client = Mock()
+    url_client = Mock()
     monkeypatch.setattr(mod_host, "AgyCliClient", client)
+    monkeypatch.setattr(net, "UrlBodyClient", url_client)
     pending = []
 
     def submit(callback, *, priority, timeout):
@@ -56,7 +58,7 @@ def env(tmp_path, monkeypatch):
 
     queue = SimpleNamespace(submit=Mock(side_effect=submit), run_next=run_next)
     monkeypatch.setattr(fast_worker_queue, "get_fast_worker_queue", lambda: queue)
-    return SimpleNamespace(declare=declare, host=host, queue=queue, client=client)
+    return SimpleNamespace(declare=declare, host=host, queue=queue, client=client, url_client=url_client)
 
 
 @pytest.mark.parametrize("off", ["default", "enabled", "worker", "gate_enabled", "inject_enabled",
@@ -115,17 +117,16 @@ def test_explicit_body_isolated_client_prompt_and_normalization(env, tmp_path):
     url = URL + "?page=1&q=" + "x" * 550
     future = handles[0](url, mode="url_body", timeout=500)
     assert isinstance(future, Future) and not future.done()
-    params = env.client.call_args.kwargs
-    assert params["json_schema"] == params["validated_schema"] == net.URL_BODY_SCHEMA
-    assert params["workdir"] == str(net.net_explore_workdir(tmp_path / "agy"))
-    assert params["settings"] == net.NET_EXPLORE_SETTINGS
+    # url_body 已改为宿主 UrlBodyClient（不走 AgyCliClient）。
+    env.client.assert_not_called()
+    env.url_client.assert_called_once_with(timeout_seconds=60)
     assert env.queue.submit.call_args.kwargs == {"priority": "low", "timeout": 60.0}
     body = "文" * net.MAX_BODY_CHARS
-    env.client.return_value.chat.return_value = json.dumps([dict(url=url, body=body + "尾")])
+    env.url_client.return_value.chat.return_value = json.dumps([dict(url=url, body=body + "尾")])
     env.queue.run_next()
     assert future.result(timeout=0) == [{"url": url, "body": body}]
     prompt = net.build_net_explore_prompt(url, mode="url_body")
-    env.client.return_value.chat.assert_called_once_with(
+    env.url_client.return_value.chat.assert_called_once_with(
         system_instruction=prompt.system_instruction, history=[], user_text=prompt.user_text
     )
     assert handles[0]("普通搜索") is None
@@ -153,10 +154,10 @@ def test_delegate_only_accepts_whole_current_urls_and_preserves_owner(env):
     assert env.queue.submit.call_count == 2
     for url, future in requests:
         assert isinstance(future, Future) and not future.done()
-        env.client.return_value.chat.return_value = json.dumps([dict(url=url, body=" 正文 ")])
+        env.url_client.return_value.chat.return_value = json.dumps([dict(url=url, body=" 正文 ")])
         env.queue.run_next()
         assert future.result(timeout=0) == [{"url": url, "body": "正文"}]
-        assert url in env.client.return_value.chat.call_args.kwargs["user_text"]
+        assert url in env.url_client.return_value.chat.call_args.kwargs["user_text"]
     host.close()
     assert not host.has_url_delegate()
     assert host.delegate_url_read_request(turn) == ()
@@ -177,7 +178,7 @@ def test_bad_hooks_are_isolated_and_submission_failure_retains_bounded_slots(env
 def test_body_callback_failure_returns_empty_result(env):
     env.declare().delegate_url_read_request = lambda turn: (URL,)
     host = env.host(url_body_enabled=True)
-    env.client.return_value.chat.side_effect = TimeoutError()
+    env.url_client.return_value.chat.side_effect = TimeoutError()
     ((url, future),) = host.delegate_url_read_request(TURN)
     assert url == URL and isinstance(future, Future)
     env.queue.run_next()

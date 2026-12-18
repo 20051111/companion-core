@@ -847,6 +847,10 @@ class ModHost:
                 except Exception:
                     reason = "config"
                 else:
+                    if mode == "url_body":
+                        # 2026-12-19 真机核实：agy 1.5.29 未挂载 read_url_content 工具，仅 search_web 可用。
+                        # url_body 改为宿主 Python 受控只读 HTTP(S) 抓取正文；search 仍走 AgyCliClient。
+                        return net_explore.UrlBodyClient(timeout_seconds=params["timeout_seconds"])
                     try:
                         validated = _validate_task_card(params["json_schema"], params["result_key"])
                     except Exception:
