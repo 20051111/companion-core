@@ -30,6 +30,7 @@ from app.capabilities import MEDIA_DESCRIBE, declared_capabilities
 from app.config import Config, ConfigError, LoggingCfg, find_repo_root, load_config
 from app.context_builder import ContextBuildError, ContextBuilder, format_local_time
 from app.core import CompanionCore, CoreError, split_bubbles
+from app.deterministic_state import c7e_enabled
 from app.embedder import Embedder, FastEmbedEmbedder
 from app.hard_facts import HardFactStore
 from app.llm import AgyCliClient, ChatClient, GeminiClient, LLMError, OpenAICompatClient, build_fallback_client
@@ -114,11 +115,17 @@ class _CoreView:
 class _CoreLifecycle:
     """Dispatch lifecycle hooks on behalf of the turn coordinator."""
 
-    def __init__(self, host: ModHost) -> None:
+    def __init__(self, host: ModHost, *, close_on_stop: bool = False) -> None:
         self._host = host
+        self._close_on_stop = close_on_stop
 
     def __call__(self, name: str, args: tuple) -> None:
-        self._host.call_hook(name, *args)
+        try:
+            self._host.call_hook(name, *args)
+        finally:
+            # CLI and QQ both dispatch the last hook while the store is still open.
+            if self._close_on_stop and name == "on_process_stop":
+                self._host.close()
 
 
 def _default_client_factory(cfg: Config, *, capabilities: frozenset[str] = frozenset()) -> ChatClient:
@@ -269,7 +276,7 @@ def build_core(
         view.bind(core)
         mod_host.set_capabilities(core.capabilities())
         core.mod_host = mod_host if hooks_on else None
-        core.lifecycle = _CoreLifecycle(mod_host) if hooks_on else None
+        core.lifecycle = _CoreLifecycle(mod_host, close_on_stop=c7e_enabled(cfg)) if hooks_on else None
         return core
     except BaseException:
         store.close()
@@ -999,6 +1006,11 @@ def _configure_logging(cfg: LoggingCfg) -> None:
 def _bind_profile_backup(core: CompanionCore, worker: _AsyncWorker) -> None:
     if v8_enabled(core.config):
         core.pager.bind_profile_backup(worker._commit_memory)
+    # Explicit requests do not depend on v8 extraction or its periodic polling window.
+    if c7e_enabled(core.config):
+        bind = getattr(getattr(core, "mod_host", None), "bind_settlement_backup", None)
+        if callable(bind) and callable(commit_memory := getattr(worker, "_commit_memory", None)):
+            bind(commit_memory)
 
 
 def AsyncWorker(core: CompanionCore, **kwargs) -> _AsyncWorker:
