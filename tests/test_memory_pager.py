@@ -1910,8 +1910,9 @@ def test_build_core_wires_agy_cli_effort_and_tail(build_core_with_purify_config)
         assert core.purify_client._tail == PURIFY_AGY_TAIL
         assert PURIFY_AGY_TAIL not in core.pager._purify_instruction
         # C6d① 契约变更同步：PURIFY_INSTRUCTION 追加事实/玩笑界限与系统占位标记声明后，
-        # 全文 sha256 前 12 位由 "52fab6c25f14" 变为实测值 "4517d9636ce9"（仍为硬编码断言）。
-        assert core.pager._purify_instruction_sha == "4517d9636ce9"
+        # 全文 sha256 前 12 位由 "52fab6c25f14" 变为 "4517d9636ce9"；
+        # v0.3 A1 删除头部冲突 channel 句后刷新为实测值 "c36ab20c85cb"（仍为硬编码等值断言）。
+        assert core.pager._purify_instruction_sha == "c36ab20c85cb"
 
 
 def test_build_core_wires_agy_cli_workdir_and_timeouts(build_core_with_purify_config):
