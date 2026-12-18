@@ -48,6 +48,13 @@ def test_purify_instruction_fingerprint_is_v7():
     assert EXPECTED_SHA != "b460e427cc9b"
     assert _sha(prompts.PURIFY_INSTRUCTION) == EXPECTED_SHA
     assert _sha(cli_chat.PURIFY_INSTRUCTION) == EXPECTED_SHA
+    # v0.3 A1 补强（不低于原强度）：A1 之后变化的是头部本身，
+    # 因此头部指纹也必须不再是 v6 头部指纹，且全文指纹必然不同于头部指纹。
+    head, _rules = prompts.PURIFY_INSTRUCTION.split(
+        "\n通道补充规则（channel 取值以本段为准）：\n", 1
+    )
+    assert _sha(head) != "b460e427cc9b"
+    assert _sha(head) != EXPECTED_SHA
 
 
 def test_purify_instruction_defined_once_and_cli_chat_reexports_same_object():

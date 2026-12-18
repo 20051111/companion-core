@@ -792,7 +792,6 @@ def _glossary_fact(**overrides):
     pytest.param("definition", None, id="missing-definition"),
     pytest.param("definition", "  ", id="blank-definition"),
     pytest.param("definition", [], id="non-string-definition"),
-    pytest.param("aliases", None, id="missing-aliases"),
     pytest.param("aliases", "盘点", id="non-list-aliases"),
     pytest.param("aliases", ["盘点", 42], id="non-string-alias"),
     pytest.param("aliases", [""], id="empty-alias"),
@@ -838,6 +837,40 @@ def test_invalid_glossary_defers_after_backend_attempts(tmp_path, example_yaml_p
         assert archive["purify_error"].startswith("ValueError: ")
         assert archive["purify_raw"] == response
         assert archive["facts"] == []
+
+
+@pytest.mark.parametrize("aliases_value", [None, "omitted"], ids=["null-aliases", "missing-aliases"])
+def test_glossary_without_aliases_defaults_to_empty_list(tmp_path, example_yaml_path, aliases_value):
+    # v0.3 A3：aliases 键缺失或显式为 None 时不再整批 defer，按 [] 入库；
+    # term / definition 缺失或非法仍走 defer（见 test_invalid_glossary_defers_after_backend_attempts）。
+    glossary = _glossary_fact()
+    if aliases_value is None:
+        glossary["aliases"] = None
+    else:
+        del glossary["aliases"]
+    response = json.dumps([glossary], ensure_ascii=False)
+    expected_text = "词条：晨间盘点｜别名：（无）｜定义：早晨回顾待办事项的流程"
+    vector = np.eye(8, dtype=np.float32)[0]
+    _, now, raw, store, _, _, pager = _pager(
+        tmp_path, example_yaml_path, responses=[response], vectors={expected_text: vector},
+    )
+    with store:
+        _append_turns(raw, now, 2)
+        result = pager.evict(force=True)
+        assert result.reason == "ok" and result.deferred is False
+        (identifier,) = result.inserted_ids
+        assert result.updated_ids == ()
+        assert store.count() == 1
+        memory = store.get(identifier)
+        assert (memory.channel, memory.term, memory.chunk_id, memory.ts) == ("glossary", "晨间盘点", None, None)
+        assert memory.aliases == "[]"
+        assert memory.fact_text == expected_text
+        np.testing.assert_array_equal(memory.embedding, vector)
+        archive = _read_archive(result.backup_path)
+        assert archive["purify_error"] is None
+        assert archive["purify_raw"] == response
+        (fact,) = archive["facts"]
+        assert fact["aliases"] == [] and fact["dedup"] == "insert" and fact["inserted_id"] == identifier
 
 
 @pytest.mark.parametrize("aliases, expected_aliases, expected_text, omit_fact", [
