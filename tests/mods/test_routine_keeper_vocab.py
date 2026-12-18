@@ -162,6 +162,27 @@ def test_task_cards_pass_real_host_schema_validator(card, key):
     assert validated["properties"][key]["type"] == "object"
 
 
+@pytest.mark.parametrize("name", ["PARSE_TASK_CARD", "CHECK_TASK_CARD", "_PARSE_PROPERTIES"])
+def test_gemini_schema_enums_have_no_empty_strings(name):
+    def visit(node, path):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "enum":
+                    for index, option in enumerate(value):
+                        assert option != "", f"{path}.enum[{index}] 不能为空字符串"
+                visit(value, f"{path}.{key}")
+        elif isinstance(node, (list, tuple)):
+            for index, item in enumerate(node):
+                visit(item, f"{path}[{index}]")
+
+    visit(getattr(analysis, name), name)
+
+
+def test_parse_schema_offers_no_recurrence_and_once_separately():
+    options = analysis.PARSE_TASK_CARD["properties"]["parse"]["properties"]["recurrence"]["enum"]
+    assert {"none", "once"} <= set(options)
+
+
 def test_build_task_cards_return_independent_copies():
     card = analysis.build_parse_task_card()
     card["properties"]["parse"]["properties"]["subject"]["maxLength"] = 1
@@ -196,13 +217,25 @@ def test_habit_result_retains_clean_associated_words():
     assert result.is_habit is True
 
 
-def test_ambiguous_time_requests_clarification_without_guessing():
+@pytest.mark.parametrize("recurrence", ["", "none"])
+def test_ambiguous_time_requests_clarification_without_guessing(recurrence):
     result = analysis.normalize_parse_result(_parse(
-        subject="吃药", time_rule="", recurrence="", clarification="你想让我每天几点提醒你吃药？"
+        subject="吃药", time_rule="", recurrence=recurrence, clarification="你想让我每天几点提醒你吃药？"
     ))
     assert result.needs_clarification is True
     assert result.time_rule == ""
     assert result.recurrence == ""
+
+
+@pytest.mark.parametrize("recurrence", ["", "none"])
+def test_create_with_absolute_time_does_not_infer_once(recurrence):
+    assert analysis.normalize_parse_result(_parse(recurrence=recurrence)) is None
+
+
+def test_invalid_recurrence_is_not_treated_as_unchanged_on_modify():
+    assert analysis.normalize_parse_result(_parse(
+        operation="modify", target="reading", subject="", time_rule="21:30", recurrence="monthly"
+    )) is None
 
 
 def test_casual_wish_normalizes_to_no_operation():
@@ -265,13 +298,16 @@ def test_management_operations_require_target(operation):
     assert result is not None and result.target == "reading"
 
 
-def test_modify_may_change_time_recurrence_or_words_but_not_nothing():
+@pytest.mark.parametrize("recurrence", ["", "none"])
+def test_modify_may_change_time_recurrence_or_words_but_not_nothing(recurrence):
     modified = analysis.normalize_parse_result(_parse(
-        operation="modify", target="reading", subject="", time_rule="21:30", recurrence=""
+        operation="modify", target="reading", subject="", time_rule="21:30", recurrence=recurrence
     ))
     assert modified is not None and modified.time_rule == "21:30"
+    assert modified.recurrence == ""
+    assert modified.to_dict()["recurrence"] == ""
     assert analysis.normalize_parse_result(_parse(
-        operation="modify", target="reading", subject="", time_rule="", recurrence=""
+        operation="modify", target="reading", subject="", time_rule="", recurrence=recurrence
     )) is None
 
 

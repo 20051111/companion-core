@@ -78,8 +78,8 @@ _PARSE_PROPERTIES = {
         "description": "单次提醒为本地 YYYY-MM-DDTHH:MM:SS；周期习惯为 24 小时 HH:MM；修改时可填其中一种；未知为空。",
     },
     "recurrence": {
-        "type": "string", "enum": ["", *RECURRENCES],
-        "description": "once/daily/weekdays/weekends/weekly:0..6（0 为周一）；修改且不变周期时为空。",
+        "type": "string", "enum": ["none", *RECURRENCES],
+        "description": "单次提醒用 once；重复提醒用 daily/weekdays/weekends/weekly:0..6（0 为周一）；未指定周期或修改时保持原周期用 none。",
     },
     "associated_words": {
         "type": "array", "maxItems": 160, "uniqueItems": True,
@@ -262,6 +262,8 @@ def normalize_parse_result(payload: object) -> ParseResult | None:
         return None
     operation = operation.lower()
     recurrence = recurrence.lower()
+    if recurrence == "none":  # Gemini 不接受空枚举值，内部仍用空串表示未指定周期。
+        recurrence = ""
     if operation not in OPERATIONS or recurrence not in ("", *RECURRENCES):
         return None
     raw_words = candidate["associated_words"]
@@ -331,7 +333,7 @@ def should_remind(result: object) -> bool:
 _PARSE_SYSTEM = """你是提醒托付的精确解析器，不做聊天，不编造事实。
 1. 只有用户明确要求“你”提醒、叫、督促、监督、修改、暂停、恢复、删除或标记完成时才给出对应操作；愿望、感叹、自我计划（如“以后真得早起了”）均为 none。
 2. 依据给定当前时刻与时区，把相对日期时间确定地换算成本地绝对时间；不确定就留空并在 clarification 问一个必要问题，绝不猜测。
-3. once 的 time_rule 必须是 YYYY-MM-DDTHH:MM:SS；周期习惯必须是 HH:MM。weekly:0 到 weekly:6 分别表示周一到周日；工作日用 weekdays，周末用 weekends。
+3. 新建单次提醒用 recurrence=once，time_rule 必须是 YYYY-MM-DDTHH:MM:SS；周期习惯必须是 HH:MM。未指定周期或修改时保持原周期用 recurrence=none。weekly:0 到 weekly:6 分别表示周一到周日；工作日用 weekdays，周末用 weekends。
 4. subject 只保留用户真实事项；管理已有条目时 target 必须能从给定清单中定位，无法定位则澄清，不得虚构 ID。
 5. 新建周期习惯时给出实用、具体的同义动作和完成表达，全部是普通字面词，不写正则；单次提醒此数组留空。
 6. 只输出符合 Schema 的 JSON，不要代码围栏或解释。"""

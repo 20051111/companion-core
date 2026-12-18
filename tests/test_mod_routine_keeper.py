@@ -230,6 +230,28 @@ def test_independent_entrustment_to_confirmed_delivery(box, builder):
     assert "起床" not in box.command("list") and len(box.requests) == 1
 
 
+def test_tomorrow_morning_creates_listed_once_reminder(box):
+    host = box.mount()
+    turn = box.begin("明天早上九点提醒我背单词")
+    box.worker.create("背单词", "2026-03-12T09:00:00", recurrence="once")
+    feedback, = box.finish(turn)
+    assert "已记下提醒：背单词" in feedback
+    assert host.peer_state(NAME)["next_once_at"] == "2026-03-12T09:00:00"
+    assert "背单词" in box.command("list")
+
+
+def test_tomorrow_bare_hour_asks_despite_model_guess(box, caplog):
+    host = box.mount()
+    turn = box.begin("明天九点提醒我背单词")
+    box.worker.create("背单词", "2026-03-12T09:00:00", recurrence="once")
+    question, = box.finish(turn)
+    assert "上午还是下午" in question and "已记下" not in question
+    assert "routine_keeper: parse failed" not in caplog.text
+    assert "待澄清托付：有" in box.command("status")
+    assert host.peer_state(NAME)["active_once_count"] == 0
+    assert "背单词" not in box.command("list")
+
+
 def test_ambiguous_clock_does_not_accept_model_guess(box):
     host = box.mount()
     turn = box.begin("三点提醒我喝水")
@@ -293,6 +315,35 @@ def test_hook_failure_is_logged_and_next_turn_still_works(box, monkeypatch, capl
     box.worker.create("起床", "2026-03-12T06:30:00")
     feedback, = box.finish(turn)
     assert "已记下提醒" in feedback
+
+
+def test_manual_add_reloads_without_worker_jobs(box):
+    box.mount()
+    assert "已记下提醒" in box.command("add 背单词 2026-03-12T09:00:00")
+    assert not box.worker.jobs and not box.worker.prompts
+    host = box.mount()
+    assert "背单词" in box.command("list")
+    assert host.peer_state(NAME)["next_once_at"] == "2026-03-12T09:00:00"
+    assert not box.worker.jobs and not box.worker.prompts
+
+
+def test_modify_none_preserves_habit_repeat_across_reload(box):
+    box.mount()
+    assert "已记下周期习惯" in box.command("add 运动 19:30 daily")
+    change = box.begin("修改习惯，把运动改成阅读")
+    box.worker.run("parse", {
+        "operation": "modify", "target": "运动", "subject": "阅读", "time_rule": "",
+        "recurrence": "none", "associated_words": [], "clarification": "",
+    })
+    feedback, = box.finish(change)
+    assert "已更新提醒：阅读" in feedback
+    saved = (box.data / "reminders.yaml").read_text(encoding="utf-8")
+    assert "none" not in saved
+    row, = yaml.safe_load(saved)["reminders"]
+    assert row["repeat"] == "daily"
+    host = box.mount()
+    habit, = host.peer_state(NAME)["habits"]
+    assert (habit["text"], habit["time"], habit["repeat"]) == ("阅读", "19:30", "daily")
 
 
 def test_admin_commands_and_receipts(box):
