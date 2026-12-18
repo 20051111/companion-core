@@ -45,7 +45,7 @@ CHECK_RESULT_KEY = "check"
 PARSE_TASK_TAIL = ""
 CHECK_TASK_TAIL = ""
 
-OPERATIONS = ("create", "modify", "pause", "cancel", "complete", "none")
+OPERATIONS = ("create", "modify", "pause", "resume", "cancel", "complete", "none")
 RECURRENCES = ("once", "daily", "weekdays", "weekends", *(f"weekly:{day}" for day in range(7)))
 CHECK_COMPLETED = "completed"
 CHECK_SKIPPED = "skipped"
@@ -63,7 +63,7 @@ _MAX_CHECK_TEXT = 240
 _PARSE_PROPERTIES = {
     "operation": {
         "type": "string", "enum": list(OPERATIONS),
-        "description": "create 新建，modify 修改，pause 暂停，cancel 删除，complete 标记完成，none 非明确托付。",
+        "description": "create 新建，modify 修改，pause 暂停，resume 恢复，cancel 删除，complete 标记完成，none 非明确托付。",
     },
     "target": {
         "type": "string", "maxLength": _MAX_TARGET,
@@ -271,7 +271,7 @@ def normalize_parse_result(payload: object) -> ParseResult | None:
 
     if operation == "none":
         return ParseResult(operation="none", clarification=clarification)
-    if not _valid_rule(time_rule, recurrence):
+    if not _valid_rule(time_rule, recurrence) and not (clarification and not time_rule):
         # 修改已有条目允许只改周期或只改时间，其余操作必须遵循单次/周期的时间形态。
         flexible_modify = operation == "modify" and not recurrence and (
             not time_rule or _absolute_time(time_rule) or _clock_time(time_rule)
@@ -288,7 +288,7 @@ def normalize_parse_result(payload: object) -> ParseResult | None:
     else:
         if not clarification and not target:
             return None
-        # 暂停、删除和标记完成不夹带新调度规则。
+        # 暂停、恢复、删除和标记完成不夹带新调度规则。
         time_rule = recurrence = ""
         words = ()
     return ParseResult(operation, target, subject, time_rule, recurrence, words, clarification)
@@ -329,7 +329,7 @@ def should_remind(result: object) -> bool:
 
 
 _PARSE_SYSTEM = """你是提醒托付的精确解析器，不做聊天，不编造事实。
-1. 只有用户明确要求“你”提醒、叫、督促、监督、修改、暂停、删除或标记完成时才给出对应操作；愿望、感叹、自我计划（如“以后真得早起了”）均为 none。
+1. 只有用户明确要求“你”提醒、叫、督促、监督、修改、暂停、恢复、删除或标记完成时才给出对应操作；愿望、感叹、自我计划（如“以后真得早起了”）均为 none。
 2. 依据给定当前时刻与时区，把相对日期时间确定地换算成本地绝对时间；不确定就留空并在 clarification 问一个必要问题，绝不猜测。
 3. once 的 time_rule 必须是 YYYY-MM-DDTHH:MM:SS；周期习惯必须是 HH:MM。weekly:0 到 weekly:6 分别表示周一到周日；工作日用 weekdays，周末用 weekends。
 4. subject 只保留用户真实事项；管理已有条目时 target 必须能从给定清单中定位，无法定位则澄清，不得虚构 ID。

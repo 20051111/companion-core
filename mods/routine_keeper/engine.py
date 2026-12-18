@@ -39,11 +39,35 @@ class ReminderEngine:
         self.params, self.clock = params, clock
         self.lock = lock if lock is not None else RLock()
         self._pending: set[str] = set()
+        self._closed = False
+
+    def close(self) -> None:
+        """已提交的核查可能晚于卸载返回，不再发起回合或覆盖新运行态。"""
+        with self.lock:
+            self._closed = True
+
+    def simulate(self, reminder_id: str, *, now=None, sleeping=None, calendar_state=None) -> str:
+        """只读预演同一套调度判定，不占用在途位、不核查、不出站。"""
+        with self.lock:
+            item = self.store.get(reminder_id)
+            if not item or item.archived:
+                return 'not_found'
+            if item.paused:
+                return 'paused'
+            if reminder_id in self._pending:
+                return 'pending'
+        moment = schedule.coerce_now(self.clock() if now is None else now)
+        return self._blocked(item, moment, moment.date().isoformat(), False,
+                             sleeping=sleeping, calendar=calendar_state) or schedule.DUE
 
     def tick(self) -> dict[str, str]:
         with self.lock:
-            ids = [item.id for item in self.store.list() if item.active]
-        return {key: self._start(key, force=False) for key in ids}
+            if self._closed:
+                return {}
+            active = [item for item in self.store.list() if item.active]
+        # 强托付先投递，不让周期习惯的双边窗口读取和历史扫描挡住它。
+        return {item.id: self._start(item.id, force=False)
+                for item in sorted(active, key=lambda item: item.recurring)}
 
     def fire(self, reminder_id: str) -> str:
         """仅越过日期/时间限制，不绕过暂停、当日去重、睡眠与核查。"""
@@ -52,9 +76,14 @@ class ReminderEngine:
     def _peer(self, name):
         if self.peer is None:
             return {}
-        return self.peer.peer_state(name) or {}
+        try:
+            state = self.peer.peer_state(name)
+            return state if isinstance(state, dict) else {}
+        except Exception as exc:
+            logger.warning('routine_keeper: %s state unavailable (%s)', name, type(exc).__name__)
+            return {}
 
-    def _sleeping(self):
+    def sleeping(self):
         return self._peer('sleep_rhythm').get('state') == 'SLEEPING'
 
     def _release(self, item):
@@ -63,13 +92,15 @@ class ReminderEngine:
 
     def _current(self, item, day):
         with self.lock:
-            if self.store.get(item.id) != item or not item.active:
+            if self._closed or self.store.get(item.id) != item or not item.active:
                 return False
         return not item.recurring or (schedule.coerce_now(self.clock()).date().isoformat() == day
-                                      and not self._sleeping())
+                                      and not self.sleeping())
 
     def _start(self, key, *, force):
         with self.lock:
+            if self._closed:
+                return 'inactive'
             item = self.store.get(key)
             if not item or item.archived:
                 return 'not_found'
@@ -115,7 +146,7 @@ class ReminderEngine:
             logger.warning('routine_keeper: reminder dispatch failed')
             return 'failed'
 
-    def _blocked(self, item, now, day, force):
+    def _blocked(self, item, now, day, force, *, sleeping=None, calendar=None):
         if item.recurring:
             if item.last_handled and item.last_handled >= day:
                 return schedule.ALREADY_FIRED
@@ -123,14 +154,15 @@ class ReminderEngine:
                 return 'awaiting_response'
             if not force and day < item.date:
                 return schedule.NOT_YET
-            if self._sleeping():
-                return schedule.SLEEP_DEFERRED
         if not force:
-            calendar = self._peer('life_calendar') if item.repeat in ('workday', 'weekend') else None
+            if calendar is None and item.repeat in ('workday', 'weekend'):
+                calendar = self._peer('life_calendar')
             decision = schedule.evaluate_due(_spec(item), now, last_fired_day=item.last_handled,
                                              calendar_state=calendar)
             if not decision.fire:
                 return decision.reason
+        if item.recurring and (self.sleeping() if sleeping is None else sleeping):
+            return schedule.SLEEP_DEFERRED
         return None
 
     def _scan(self, item, now):
@@ -141,7 +173,7 @@ class ReminderEngine:
             previous = datetime.fromisoformat(f'{item.last_handled}T{item.time}').timestamp()
         rows, earlier = [], []
         end = now.timestamp()
-        for row in self.view.active_window():
+        for row in self.view.active_window() if self.view is not None else ():
             ts, role = _field(row, 'ts'), _field(row, 'role')
             if role not in ('user', 'assistant') or not isinstance(ts, (int, float)) or ts > end:
                 continue
@@ -153,15 +185,15 @@ class ReminderEngine:
         answered = False
         hits = []
         messages = rows + earlier
-        matches = self.rules.scan_history([_field(row, 'text') for row in messages])
+        matches = self.rules.scan_history([_field(row, 'text') for row in messages]) if messages else ()
         for index, group in enumerate(matches):
             for hit in group:
-                if hit.rule_id != rule_id:
+                if _field(hit, 'rule_id') != rule_id:
                     continue
                 if _field(messages[index], 'role') == 'user':
                     answered = True
                 if index < len(rows):
-                    hits.append(hit.fragment or item.text)
+                    hits.append(_field(hit, 'fragment') or item.text)
         # 只在下一次成功送达时提交计数，重试不累加，首次送达不算无视。
         ignored = 0 if answered else item.ignored_count + int(previous is not None)
         return rows, hits, ignored
@@ -175,7 +207,7 @@ class ReminderEngine:
             if analysis.should_skip_reminder(result):
                 status = 'done' if result.status == analysis.CHECK_COMPLETED else 'skipped'
                 with self.lock:
-                    if self.store.get(item.id) == item:
+                    if not self._closed and self.store.get(item.id) == item:
                         self.store.mark_handled(item.id, day, status)
                 self._release(item)
                 return
@@ -194,7 +226,7 @@ class ReminderEngine:
         elif item.recurring:
             instruction = '只自然轻提这项习惯，不说教，不假定已经或尚未完成。'
         else:
-            instruction = '只送达这一条单次提醒，保持原作息状态，不开启闲聊。'
+            instruction = '只简短送达这一条单次提醒，保持原作息状态，不开启闲聊，不追问。'
         brief = f'用户真实托付的事项：{item.text}\n{instruction}不得虚构经历或借口。'
         receipt = self.host_turn.request_proactive(brief, scene='routine_keeper')
         if receipt.done():  # 宿主未绑定 requester 等拒绝情形会同步返回终态。
@@ -209,7 +241,7 @@ class ReminderEngine:
                 logger.warning('routine_keeper: proactive turn not delivered')
                 return outcome.status
             with self.lock:
-                if self.store.get(item.id) != item:
+                if self._closed or self.store.get(item.id) != item:
                     return 'stale'
                 if item.recurring:
                     self.store.update(item.id, last_handled=day, last_result='asked' if ask else 'sent',
