@@ -66,10 +66,11 @@ def test_template_has_exactly_90_leaves(example_yaml_path):
     template = _load_template_yaml(example_yaml_path)
     assert set(template) == {
         "paths", "api_keys", "endpoints", "models", "window", "retrieval", "pager", "purify_backend",
-        "logging", "timezone", "qq", "output", "fallback", "async_worker", "mod_host", "media",
+        "logging", "timezone", "qq", "output", "fallback", "async_worker", "mod_host", "session_digest",
+        "mod_backend", "media",
     }
     leaves = dict(_leaves(template))
-    assert len(leaves) == 105
+    assert len(leaves) == 117
     assert {path for path, value in leaves.items() if isinstance(value, list)} == {
         "retrieval.anchor_phrases.recall", "retrieval.anchor_phrases.decision", "pager.categories",
         "purify_backend.backoff_seconds", "qq.admin_user_ids", "qq.allow_group_ids",
@@ -81,7 +82,7 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
     template_leaves = dict(_leaves(_load_template_yaml(example_yaml_path)))
     declared = list(iter_leaf_fields())
     dataclass_leaves = dict(declared)
-    assert len(declared) == 105
+    assert len(declared) == 117
     assert template_leaves.keys() == dataclass_leaves.keys()
     assert list(dataclass_leaves) == list(template_leaves)
     for path, value in template_leaves.items():
@@ -133,6 +134,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "models.main_chat_input": ("image", "audio"),
         "models.main_chat_thinking_effort": "low",
         "models.main_chat_web_search": False,
+        "models.main_chat_web_search_form": "web_search_options",
         "window.hard_limit_tokens": 35000,
         "window.evict_target_tokens": 15000,
         "window.token_estimator": "tiktoken",
@@ -197,13 +199,24 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "output.bubble_whitelist": True,
         "output.meta_guard": True,
         **_B42_DEFAULTS,
+        "async_worker.mod_jobs_enabled": False,
         "mod_host.enabled": False,
         "mod_host.config_dir": str((repo_root / "config" / "mods").resolve()),
         "mod_host.data_dir": str((repo_root / "modsdata").resolve()),
         "mod_host.gate_enabled": False,
         "mod_host.inject_enabled": False,
         "mod_host.backend": "",
+        "mod_host.host_turn_enabled": True,
+        "mod_host.admin_commands_enabled": True,
+        "session_digest.enabled": True,
+        "mod_backend.kind": "",
+        "mod_backend.command": "",
+        "mod_backend.workdir": "",
+        "mod_backend.timeout_seconds": 0,
+        "mod_backend.print_timeout": "",
         "media.enabled": False,
+        "media.inbound_enabled": True,
+        "media.outbound_enabled": True,
         "media.input": ("image", "audio"),
         "media.max_image_bytes": 10485760,
         "media.max_audio_seconds": 60,
@@ -212,7 +225,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "media.max_audio_bytes": 10485760,
         "media.max_image_pixels": 40000000,
     }
-    assert len(expected) == 105
+    assert len(expected) == 117
     assert list(expected) == [path for path, _ in iter_leaf_fields()]
     for path, value in expected.items():
         assert _get(cfg, path) == value, path
@@ -276,7 +289,10 @@ def test_b42_all_new_leaves_reject_wrong_types(_mutate, path, default):
         _mutate(path, wrong)
 
 
-@pytest.mark.parametrize("path", [path for path, value in _B42_DEFAULTS.items() if type(value) is int])
+@pytest.mark.parametrize("path", [
+    path for path, value in _B42_DEFAULTS.items()
+    if type(value) is int and path != "async_worker.git_commit_interval_seconds"
+])
 def test_b42_integer_leaves_have_minimum_one(_mutate, path):
     with pytest.raises(ConfigError, match=rf"^{re.escape(path)}: must be at least 1$"):
         _mutate(path, 0)
@@ -951,12 +967,13 @@ def test_c1_strip_rich_media_requires_bool(_mutate, bad_value):
 def test_c0_template_and_schema_media_leaf_order(example_yaml_path):
     template_paths = [path for path, _ in _leaves(_load_template_yaml(example_yaml_path))]
     declared_paths = [path for path, _ in iter_leaf_fields()]
-    assert len(template_paths) == len(declared_paths) == 105
+    assert len(template_paths) == len(declared_paths) == 117
     assert template_paths == declared_paths
     assert declared_paths.index("models.main_chat_input") == declared_paths.index("models.embedding") + 1
     assert declared_paths.index("output.strip_rich_media") == declared_paths.index("output.drop_trailing_reminder") + 1
-    assert declared_paths[-8:] == [
-        "media.enabled", "media.input", "media.max_image_bytes", "media.max_audio_seconds", "media.history_turns",
+    assert declared_paths[-10:] == [
+        "media.enabled", "media.inbound_enabled", "media.outbound_enabled", "media.input",
+        "media.max_image_bytes", "media.max_audio_seconds", "media.history_turns",
         "media.max_items", "media.max_audio_bytes", "media.max_image_pixels",
     ]
 
@@ -1099,3 +1116,179 @@ def test_main_chat_web_search_defaults_to_false_and_rejects_non_bool(_mutate):
 def test_main_chat_web_search_template_documents_opt_in(example_yaml_path):
     text = example_yaml_path.read_text(encoding="utf-8")
     assert "main_chat_web_search: false" in text
+
+
+# ---------- 本批次新增叶子：默认 = 现状行为，显式打开才改变行为 ----------
+
+_NEW_BOOL_DEFAULTS = {
+    "async_worker.mod_jobs_enabled": False,
+    "session_digest.enabled": True,
+    "mod_host.host_turn_enabled": True,
+    "mod_host.admin_commands_enabled": True,
+    "media.inbound_enabled": True,
+    "media.outbound_enabled": True,
+}
+
+_NEW_LEAF_PATHS = (
+    "models.main_chat_web_search_form",
+    "async_worker.mod_jobs_enabled",
+    "mod_host.host_turn_enabled",
+    "mod_host.admin_commands_enabled",
+    "media.inbound_enabled",
+    "media.outbound_enabled",
+)
+
+_MOD_BACKEND_DEFAULTS = {
+    "mod_backend.kind": "",
+    "mod_backend.command": "",
+    "mod_backend.workdir": "",
+    "mod_backend.timeout_seconds": 0,
+    "mod_backend.print_timeout": "",
+}
+
+
+def _legacy_config(_mutate):
+    """模板中删掉全部新叶子与新段，等价于本批次改动前的旧 config.yaml。"""
+    updates = [(path, _DELETE) for path in _NEW_LEAF_PATHS]
+    updates.append(("session_digest", _DELETE))
+    updates.append(("mod_backend", _DELETE))
+    return _mutate(updates[0][0], updates[0][1], *updates[1:])
+
+
+def test_legacy_config_without_any_new_leaf_still_loads(_mutate):
+    cfg = _legacy_config(_mutate)
+    assert cfg.models.main_chat_web_search_form == "web_search_options"
+    assert {path: _get(cfg, path) for path in _NEW_BOOL_DEFAULTS} == _NEW_BOOL_DEFAULTS
+    assert {path: _get(cfg, path) for path in _MOD_BACKEND_DEFAULTS} == _MOD_BACKEND_DEFAULTS
+    assert cfg.async_worker.git_commit_interval_seconds == 3600
+    assert cfg.models.main_chat_web_search is False
+
+
+def test_new_bool_leaves_default_to_current_behaviour(_mutate):
+    cfg = _legacy_config(_mutate)
+    assert {path: _get(cfg, path) for path in _NEW_BOOL_DEFAULTS} == _NEW_BOOL_DEFAULTS
+
+
+@pytest.mark.parametrize("path, default", _NEW_BOOL_DEFAULTS.items())
+def test_new_bool_leaves_accept_explicit_values(_mutate, path, default):
+    assert _get(_mutate(path, default), path) is default
+    assert _get(_mutate(path, not default), path) is (not default)
+
+
+@pytest.mark.parametrize("path", list(_NEW_BOOL_DEFAULTS))
+@pytest.mark.parametrize("bad_value", ["false", 0, 1, None, []])
+def test_new_bool_leaves_reject_non_bool(_mutate, path, bad_value):
+    with pytest.raises(ConfigError, match=rf"^{re.escape(path)}: expected a boolean$"):
+        _mutate(path, bad_value)
+
+
+def test_main_chat_web_search_form_defaults_and_enum(_mutate):
+    assert _mutate(
+        "models.main_chat_web_search_form", _DELETE,
+    ).models.main_chat_web_search_form == "web_search_options"
+    assert _mutate(
+        "models.main_chat_web_search_form", "openai_tools",
+    ).models.main_chat_web_search_form == "openai_tools"
+    assert _mutate(
+        "models.main_chat_web_search_form", "web_search_options",
+    ).models.main_chat_web_search_form == "web_search_options"
+
+
+@pytest.mark.parametrize("bad_value", ["tools", "web_search", "", "WEB_SEARCH_OPTIONS", "openai"])
+def test_main_chat_web_search_form_rejects_other_values(_mutate, bad_value):
+    with pytest.raises(
+        ConfigError,
+        match=r"^models\.main_chat_web_search_form: must be 'web_search_options' or 'openai_tools'$",
+    ):
+        _mutate("models.main_chat_web_search_form", bad_value)
+
+
+@pytest.mark.parametrize("bad_value", [True, 1, None, ["web_search_options"]])
+def test_main_chat_web_search_form_rejects_non_string(_mutate, bad_value):
+    with pytest.raises(ConfigError, match=r"^models\.main_chat_web_search_form: expected a string$"):
+        _mutate("models.main_chat_web_search_form", bad_value)
+
+
+def test_git_commit_interval_seconds_zero_disables_auto_commit(_mutate):
+    assert _mutate("async_worker.git_commit_interval_seconds", 0).async_worker.git_commit_interval_seconds == 0
+    assert _mutate("async_worker.git_commit_interval_seconds", 1).async_worker.git_commit_interval_seconds == 1
+    with pytest.raises(
+        ConfigError, match=r"^async_worker\.git_commit_interval_seconds: must be at least 0$",
+    ):
+        _mutate("async_worker.git_commit_interval_seconds", -1)
+
+
+@pytest.mark.parametrize("bad_value", [True, 1.0, "5", None])
+def test_git_commit_interval_seconds_rejects_non_integer(_mutate, bad_value):
+    with pytest.raises(
+        ConfigError, match=r"^async_worker\.git_commit_interval_seconds: expected an integer$",
+    ):
+        _mutate("async_worker.git_commit_interval_seconds", bad_value)
+
+
+def test_drain_interval_seconds_still_requires_minimum_one(_mutate):
+    with pytest.raises(ConfigError, match=r"^async_worker\.drain_interval_seconds: must be at least 1$"):
+        _mutate("async_worker.drain_interval_seconds", 0)
+
+
+def test_mod_backend_section_defaults_to_inherit(_mutate):
+    cfg = _mutate("mod_backend", _DELETE)
+    assert {path: _get(cfg, path) for path in _MOD_BACKEND_DEFAULTS} == _MOD_BACKEND_DEFAULTS
+
+
+def test_mod_backend_kind_rejects_unsupported_values(_mutate):
+    assert _mutate("mod_backend.kind", "").mod_backend.kind == ""
+    assert _mutate("mod_backend.kind", "agy_cli").mod_backend.kind == "agy_cli"
+    for bad_value in ("openai", "x"):
+        with pytest.raises(ConfigError, match=r"^mod_backend\.kind: must be '' or 'agy_cli'$"):
+            _mutate("mod_backend.kind", bad_value)
+
+
+def test_mod_backend_workdir_resolution(_mutate, tmp_path):
+    assert _mutate("mod_backend.workdir", "").mod_backend.workdir == ""
+    assert _mutate("mod_backend.workdir", "isolated/mod").mod_backend.workdir == str(
+        (tmp_path / "isolated" / "mod").resolve()
+    )
+    absolute = (tmp_path / "base").as_posix() + "/../custom"
+    assert _mutate("mod_backend.workdir", absolute).mod_backend.workdir == absolute
+
+
+def test_mod_backend_timeout_seconds_validation(_mutate):
+    assert _mutate("mod_backend.timeout_seconds", 0).mod_backend.timeout_seconds == 0
+    assert _mutate("mod_backend.timeout_seconds", 30).mod_backend.timeout_seconds == 30
+    with pytest.raises(ConfigError, match=r"^mod_backend\.timeout_seconds: must be at least 0$"):
+        _mutate("mod_backend.timeout_seconds", -1)
+    with pytest.raises(ConfigError, match=r"^mod_backend\.timeout_seconds: expected an integer$"):
+        _mutate("mod_backend.timeout_seconds", True)
+
+
+def test_mod_backend_and_session_digest_are_strict(_mutate):
+    with pytest.raises(ConfigError, match=r"^mod_backend\.extra: unknown field$"):
+        _mutate("mod_backend.extra", 1)
+    with pytest.raises(ConfigError, match=r"^mod_backend: expected a mapping$"):
+        _mutate("mod_backend", [])
+    with pytest.raises(ConfigError, match=r"^session_digest\.extra: unknown field$"):
+        _mutate("session_digest.extra", 1)
+    with pytest.raises(ConfigError, match=r"^session_digest: expected a mapping$"):
+        _mutate("session_digest", [])
+
+
+def test_new_leaf_order_in_template_and_schema(example_yaml_path):
+    template_paths = [path for path, _ in _leaves(_load_template_yaml(example_yaml_path))]
+    declared_paths = [path for path, _ in iter_leaf_fields()]
+    assert template_paths == declared_paths
+    assert declared_paths.index("models.main_chat_web_search_form") == (
+        declared_paths.index("models.main_chat_web_search") + 1
+    )
+    assert declared_paths.index("async_worker.mod_jobs_enabled") == (
+        declared_paths.index("async_worker.drain_interval_seconds") + 1
+    )
+    assert declared_paths.index("mod_host.host_turn_enabled") == declared_paths.index("mod_host.backend") + 1
+    assert declared_paths.index("mod_host.admin_commands_enabled") == (
+        declared_paths.index("mod_host.host_turn_enabled") + 1
+    )
+    assert declared_paths.index("session_digest.enabled") == declared_paths.index("mod_host.admin_commands_enabled") + 1
+    assert declared_paths.index("mod_backend.kind") == declared_paths.index("session_digest.enabled") + 1
+    assert declared_paths.index("media.inbound_enabled") == declared_paths.index("media.enabled") + 1
+    assert declared_paths.index("media.outbound_enabled") == declared_paths.index("media.inbound_enabled") + 1
+    assert declared_paths.index("media.input") == declared_paths.index("media.outbound_enabled") + 1
