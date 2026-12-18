@@ -442,7 +442,22 @@ def test_foreign_rule_hit_does_not_inject(tmp_path):
     assert runtime.dynamic_blocks(t2) == ()
 
 
-def test_followup_hit_uses_cached_entry_after_restart(tmp_path):
+def test_new_url_does_not_extend_older_domain_window(tmp_path):
+    explorer = FakeExplorer([FakeFuture([item(title="旧摘录")]), FakeFuture([item(title="新摘录")])])
+    runtime = make_runtime(tmp_path, explorer=explorer)
+    for number, text in enumerate(("https://a.example/1", "换个话题", "https://b.example/2"), 1):
+        current = turn(text, number=number)
+        runtime.on_turn_start(current)
+        runtime.dynamic_blocks(current)
+    ask = turn("a.example 的摘要是什么？", number=4)
+    runtime.note_hits(ask, ({"rule_id": DOMAIN_RULE_ID, "fragment": "a.example"},))
+    runtime.on_turn_start(ask)
+    assert runtime.dynamic_blocks(ask) == ()
+    assert runtime.exposed()["cached"] == 2
+    assert len(explorer.calls) == 2
+
+
+def test_restart_restores_cached_entry_but_not_followup_window(tmp_path):
     clock = Clock()
     future = FakeFuture([item(title="缓存标题", summary="缓存摘要", url="https://a.example/1")])
     first = make_runtime(tmp_path, explorer=FakeExplorer([future]), clock=clock)
@@ -451,14 +466,31 @@ def test_followup_hit_uses_cached_entry_after_restart(tmp_path):
     first.dynamic_blocks(t1)
     assert len(cache_files(tmp_path)) == 1
 
-    second = make_runtime(tmp_path, clock=clock)
-    t2 = turn("追问", number=9)
-    second.note_hits(t2, ({"rule_id": URL_RULE_ID},))
-    blocks = second.dynamic_blocks(t2)
-
+    blocks = followup_blocks(first)
     assert len(blocks) == 1
     assert UNTRUSTED_NOTICE in blocks[0]
     assert "缓存标题" in blocks[0]
+
+    explorer = FakeExplorer([FakeFuture([item(title="新链接")])])
+    second = make_runtime(tmp_path, clock=clock, explorer=explorer)
+    assert second.exposed()["cached"] == 1
+    assert second.exposed()["last_title"] == "缓存标题"
+    t2 = turn("追问", number=9)
+    second.note_hits(t2, ({"rule_id": URL_RULE_ID},))
+    assert second.dynamic_blocks(t2) == ()
+    second.on_turn_start(t2)
+    second.note_hits(t2, ({"rule_id": URL_RULE_ID, "carried": True},))
+    assert second.dynamic_blocks(t2) == ()
+    assert explorer.calls == []
+
+    fresh = turn("https://b.example/2", number=10)
+    second.on_turn_start(fresh)
+    assert PENDING_TEXT in second.dynamic_blocks(fresh)[0]
+    ask = turn("a.example 的摘要是什么？", number=11)
+    second.note_hits(ask, ({"rule_id": DOMAIN_RULE_ID, "fragment": "a.example"},))
+    second.on_turn_start(ask)
+    assert second.dynamic_blocks(ask) == (), "重启恢复缓存不能借另一条链接的窗口注入"
+    assert len(explorer.calls) == 1
 
 
 # --------------------------------------------------------------------------- 缓存
