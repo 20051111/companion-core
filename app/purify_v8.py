@@ -69,7 +69,12 @@ def parse_batch(
     items: list, *, active_ids: frozenset[str], source_msg_ids: Sequence[int],
     validate_episode: Callable[[dict], dict],
 ) -> V8Batch:
-    """Validate the unwrapped facts list. The legacy callback normalizes one episode."""
+    """Validate the unwrapped facts list. The legacy callback normalizes one episode.
+
+    Routes may coexist in one batch: hard_fact, profile and episode items are dispatched to
+    their own tables in a single transaction. The wire validator already rejects any single
+    item that matches two route rules, so no batch-level mutual exclusion is applied here.
+    """
     checked = validate_purify_v8_batch({'facts': items}, active_fact_ids=active_ids)
     hard, profiles, episodes = [], [], []
     source_ids = tuple(source_msg_ids)
@@ -91,7 +96,5 @@ def parse_batch(
             episodes.append(validate_episode(item))
         else:
             raise ValueError('invalid route')
-    if any(d['action'] == 'upsert' for d in hard) and any(e['channel'] == 'glossary' for e in episodes):
-        raise ValueError('cannot mix glossary and hard_fact upserts')
     normalized = [delta for group in _profile_batch(profiles).values() for delta in group]
     return V8Batch(hard, normalized, episodes)

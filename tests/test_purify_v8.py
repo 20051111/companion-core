@@ -105,9 +105,23 @@ def test_one_bad_item_rejects_whole_batch(bad):
 
 
 @pytest.mark.parametrize('items', [
-    {'facts': []}, [PROFILE, dict(PROFILE, action='remove')], [UPSERT, GLOSSARY],
+    {'facts': []}, [PROFILE, dict(PROFILE, action='remove')],
     [INVALIDATE, dict(UPSERT, fact_id='a')],
 ])
 def test_reject_wrapped_or_conflicting_batches(items):
     with pytest.raises(ValueError):
         parse(items)
+
+
+def test_hard_fact_upsert_and_glossary_coexist_in_one_batch():
+    upsert = dict(UPSERT, fact_id='a')
+    glossary = dict(GLOSSARY)
+    result = parse([upsert, glossary])
+    assert result.counts == {'hard_fact': 1, 'profile': 0, 'episode': 1}
+    assert result.hard_facts == [dict(action='upsert', fact_id='a', kind='日程约定', text='复诊',
+                                      source_msg_ids=(12, 13), target_time=None, valid_until=None)]
+    assert result.episodes == [legacy({k: v for k, v in GLOSSARY.items() if k != 'route'})]
+    assert upsert['route'] == 'hard_fact' and glossary['route'] == 'episode'
+    assert upsert == dict(UPSERT, fact_id='a') and 'source_msg_ids' not in upsert
+    assert glossary == dict(GLOSSARY)
+    assert glossary['fact'] == '' and glossary['aliases'] == []
