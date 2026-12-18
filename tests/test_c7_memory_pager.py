@@ -51,9 +51,9 @@ def rig(tmp_path, example_yaml_path, monkeypatch):
     monkeypatch.setattr(embedder, 'embed', embed)
 
     def build(*batches, backend='agy_cli', enable=True):
-        if enable:
-            monkeypatch.setattr(purify_v8, 'C7_ENABLED', True)
-        config = replace(cfg, purify_backend=replace(cfg.purify_backend, kind=backend, max_attempts=1))
+        # 显式布尔开关：正式配置字段优先，不再依赖模块常量回退。
+        config = replace(cfg, c7_enabled=enable,
+                         purify_backend=replace(cfg.purify_backend, kind=backend, max_attempts=1))
         client = FakeClient([json.dumps(batch, ensure_ascii=False) for batch in batches])
         pager = MemoryPager(raw_log=raw, store=store, embedder=embedder, client=client,
                             config=config, clock=clock, purify_instruction='test instruction',

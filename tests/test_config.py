@@ -67,10 +67,10 @@ def test_template_has_exactly_90_leaves(example_yaml_path):
     assert set(template) == {
         "paths", "api_keys", "endpoints", "models", "window", "retrieval", "pager", "purify_backend",
         "logging", "timezone", "qq", "output", "fallback", "async_worker", "mod_host", "session_digest",
-        "mod_backend", "media",
+        "mod_backend", "media", "c7_enabled", "c7e_enabled",
     }
     leaves = dict(_leaves(template))
-    assert len(leaves) == 117
+    assert len(leaves) == 119
     assert {path for path, value in leaves.items() if isinstance(value, list)} == {
         "retrieval.anchor_phrases.recall", "retrieval.anchor_phrases.decision", "pager.categories",
         "purify_backend.backoff_seconds", "qq.admin_user_ids", "qq.allow_group_ids",
@@ -82,7 +82,7 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
     template_leaves = dict(_leaves(_load_template_yaml(example_yaml_path)))
     declared = list(iter_leaf_fields())
     dataclass_leaves = dict(declared)
-    assert len(declared) == 117
+    assert len(declared) == 119
     assert template_leaves.keys() == dataclass_leaves.keys()
     assert list(dataclass_leaves) == list(template_leaves)
     for path, value in template_leaves.items():
@@ -224,8 +224,10 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "media.max_items": 4,
         "media.max_audio_bytes": 10485760,
         "media.max_image_pixels": 40000000,
+        "c7_enabled": False,
+        "c7e_enabled": False,
     }
-    assert len(expected) == 117
+    assert len(expected) == 119
     assert list(expected) == [path for path, _ in iter_leaf_fields()]
     for path, value in expected.items():
         assert _get(cfg, path) == value, path
@@ -967,15 +969,21 @@ def test_c1_strip_rich_media_requires_bool(_mutate, bad_value):
 def test_c0_template_and_schema_media_leaf_order(example_yaml_path):
     template_paths = [path for path, _ in _leaves(_load_template_yaml(example_yaml_path))]
     declared_paths = [path for path, _ in iter_leaf_fields()]
-    assert len(template_paths) == len(declared_paths) == 117
+    assert len(template_paths) == len(declared_paths) == 119
     assert template_paths == declared_paths
     assert declared_paths.index("models.main_chat_input") == declared_paths.index("models.embedding") + 1
     assert declared_paths.index("output.strip_rich_media") == declared_paths.index("output.drop_trailing_reminder") + 1
-    assert declared_paths[-10:] == [
+    # media 段顺序与「media 段最后一项」用 index 关系断言，不依赖末尾绝对切片长度。
+    media_paths = [path for path in declared_paths if path.startswith("media.")]
+    assert media_paths == [
         "media.enabled", "media.inbound_enabled", "media.outbound_enabled", "media.input",
         "media.max_image_bytes", "media.max_audio_seconds", "media.history_turns",
         "media.max_items", "media.max_audio_bytes", "media.max_image_pixels",
     ]
+    assert declared_paths.index("media.max_image_pixels") == declared_paths.index("media.max_audio_bytes") + 1
+    assert declared_paths.index("c7_enabled") == declared_paths.index("media.max_image_pixels") + 1
+    assert declared_paths.index("c7e_enabled") == declared_paths.index("c7_enabled") + 1
+    assert declared_paths[-1] == "c7e_enabled"
 
 
 # ---------- B6 回复边界加固：新增四个带默认值叶子 ----------
@@ -1292,3 +1300,48 @@ def test_new_leaf_order_in_template_and_schema(example_yaml_path):
     assert declared_paths.index("media.inbound_enabled") == declared_paths.index("media.enabled") + 1
     assert declared_paths.index("media.outbound_enabled") == declared_paths.index("media.inbound_enabled") + 1
     assert declared_paths.index("media.input") == declared_paths.index("media.outbound_enabled") + 1
+
+
+# ---------- C7 记忆双轨开关：默认关闭 = 现状行为逐字节不变 ----------
+
+_C7_PATHS = ("c7_enabled", "c7e_enabled")
+
+
+def test_c7_leaves_default_to_false_when_omitted(_mutate):
+    """旧 config.yaml 不含这两个键时仍可加载，且一律为 False（关闭态）。"""
+    cfg = _mutate("c7_enabled", _DELETE, ("c7e_enabled", _DELETE))
+    assert cfg.c7_enabled is False
+    assert cfg.c7e_enabled is False
+
+
+def test_c7_leaves_default_to_false_in_template(example_yaml_path):
+    cfg = _load_example(example_yaml_path)
+    assert cfg.c7_enabled is False
+    assert cfg.c7e_enabled is False
+
+
+@pytest.mark.parametrize("path", _C7_PATHS)
+@pytest.mark.parametrize("value", [True, False])
+def test_c7_leaves_accept_explicit_booleans(_mutate, path, value):
+    assert _get(_mutate(path, value), path) is value
+
+
+@pytest.mark.parametrize("path", _C7_PATHS)
+@pytest.mark.parametrize("bad_value", ["false", 0, 1, None, []])
+def test_c7_leaves_reject_non_bool(_mutate, path, bad_value):
+    with pytest.raises(ConfigError, match=rf"^{path}: expected a boolean$"):
+        _mutate(path, bad_value)
+
+
+def test_c7_root_unknown_field_still_rejected(_mutate):
+    """未知字段严格拒绝契约不得因新增叶子而放宽。"""
+    with pytest.raises(ConfigError, match=r"^c7_extra: unknown field$"):
+        _mutate("c7_extra", 1)
+    with pytest.raises(ConfigError, match=r"^c7e_enabled_extra: unknown field$"):
+        _mutate("c7e_enabled_extra", 1)
+
+
+def test_c7_template_documents_default_off(example_yaml_path):
+    text = example_yaml_path.read_text(encoding="utf-8")
+    assert "c7_enabled: false" in text
+    assert "c7e_enabled: false" in text

@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from app import cli_chat, profile_settlement, purify_v8, qq_bot
+from app import cli_chat, profile_settlement, qq_bot
 from app.async_worker import AsyncWorker
 from app.config import load_config
 from app.embedder import FakeEmbedder
@@ -30,8 +30,8 @@ def assemble(tmp_path, example_yaml_path, monkeypatch):
     raw = RawLog(tmp_path / 'raw_logs.jsonl', clock=lambda: now)
     with Store(paths.db_path, categories=cfg.pager.categories, clock=lambda: now) as store:
         def build(*batches, backend='agy_cli', enabled=True, adapter=cli_chat):
-            monkeypatch.setattr(purify_v8, 'C7_ENABLED', enabled)
-            config = replace(cfg, paths=paths, timezone='Asia/Shanghai',
+            # 显式布尔开关：正式配置字段优先，不再依赖模块常量回退。
+            config = replace(cfg, paths=paths, timezone='Asia/Shanghai', c7_enabled=enabled,
                              purify_backend=replace(cfg.purify_backend, kind=backend, max_attempts=1))
             pager = MemoryPager(
                 raw_log=raw, store=store, embedder=FakeEmbedder(dim=8),

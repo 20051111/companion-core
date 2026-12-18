@@ -235,6 +235,11 @@ class Config:
     session_digest: SessionDigestCfg = field(default_factory=SessionDigestCfg)
     mod_backend: ModBackendCfg = field(default_factory=ModBackendCfg)
     media: MediaCfg = field(default_factory=MediaCfg)
+    # C7 记忆双轨开关（默认关闭 = 现状行为逐字节不变）。
+    # c7_enabled：v8 提纯契约（硬事实 / 画像入队），仅在 purify_backend.kind == "agy_cli" 时生效。
+    # c7e_enabled：确定性状态写入、过期清理与画像显式日结；独立于 v8。
+    c7_enabled: bool = False
+    c7e_enabled: bool = False
 
 
 def find_repo_root(start: Path | None = None) -> Path:
