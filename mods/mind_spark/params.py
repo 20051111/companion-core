@@ -24,6 +24,10 @@ class Params:
     loop_ttl_hours: int = 30
     note_ttl_hours: int = 12
     note_max_attempts: int = 3
+    fact_scan_seconds: int = 300
+    fact_window_hours: int = 24
+    fact_followup_enabled: bool = False
+    fact_followup_cooldown_hours: int = 24
 
 
 DEFAULTS = Params()
@@ -40,6 +44,12 @@ _RULES = {
     'loop_ttl_hours': (24, 36, '短期挂念有效期（小时）'),
     'note_ttl_hours': (1, 24, '滚动笔记有效期（小时）'),
     'note_max_attempts': (1, 3, '同一念头最多酝酿次数'),
+    'fact_scan_seconds': (300, 3600, '近期事实扫描间隔（秒）'),
+    'fact_window_hours': (1, 48, '事前提醒窗口（未来小时数）'),
+    'fact_followup_cooldown_hours': (1, 168, '事后跟进独立冷却（小时）'),
+}
+_BOOL_RULES = {
+    'fact_followup_enabled': '是否启用事后跟进',
 }
 
 
@@ -51,6 +61,9 @@ def load_params(data_dir: Path) -> Params:
             with path.open('x', encoding='utf-8') as stream:
                 for key, (low, high, description) in _RULES.items():
                     stream.write(f'# {description}，范围 {low}–{high}\n{key}: {getattr(DEFAULTS, key)}\n')
+                for key, description in _BOOL_RULES.items():
+                    default = str(getattr(DEFAULTS, key)).lower()
+                    stream.write(f'# {description}（true/false）\n{key}: {default}\n')
             return DEFAULTS
         except FileExistsError:
             raw = yaml.safe_load(path.read_text(encoding='utf-8'))
@@ -62,11 +75,15 @@ def load_params(data_dir: Path) -> Params:
 
     values = {}
     for key, value in raw.items():
-        if key not in _RULES:
+        if key in _BOOL_RULES:
+            valid = type(value) is bool
+        elif key in _RULES:
+            low, high, _ = _RULES[key]
+            valid = type(value) is int and low <= value <= high
+        else:
             logger.warning('mind_spark: 忽略未知参数 %s', key)
             continue
-        low, high, _ = _RULES[key]
-        if type(value) is int and low <= value <= high:
+        if valid:
             values[key] = value
         else:
             logger.warning('mind_spark: 参数 %s 无效，使用默认值', key)
