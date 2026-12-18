@@ -118,7 +118,8 @@ class DailySettlement:
         try:
             with self._exec_lock:
                 # 顺序固定：先清理确定性状态，再结算画像队列。
-                self._state.cleanup()
+                if self._state.cleanup() is None:
+                    return  # 清理失败已记录日志；零条则继续结算。
                 result = profile_settlement.settle_requested_profiles(
                     self._config, commit_memory=self._commit_memory, clock=self._clock
                 )
@@ -129,8 +130,8 @@ class DailySettlement:
         except Exception as exc:
             # 只记录异常类型名：不泄漏任何业务值、路径或凭据。
             _LOG.warning("C7e settlement failed error=%s", type(exc).__name__)
-
-        with self._lock:
-            self._pending_days.discard(day)
-            if settled:
-                self._done_days.add(day)
+        finally:
+            with self._lock:
+                self._pending_days.discard(day)
+                if settled:
+                    self._done_days.add(day)
