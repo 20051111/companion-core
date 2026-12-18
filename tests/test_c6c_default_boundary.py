@@ -293,12 +293,16 @@ def test_net_explore_settings_are_a_different_object_with_no_shared_state():
 def test_net_explore_settings_still_deny_every_dangerous_capability():
     settings = net_explore.NET_EXPLORE_SETTINGS
     permissions = settings["permissions"]
-    assert set(permissions) == {"deny"}  # 没有 allow 逃生阀
+    # allow 只有一条 read_url(*)：它是权限引擎的 action 规则名（对应工具 read_url_content），
+    # 不是逃生阀；其余能力全部 deny。
+    assert set(permissions) == {"allow", "deny"}
+    assert permissions["allow"] == ["read_url(*)"]
     assert set(settings) == {"permissions", "toolPermission", "disableSlashCommands"}
     deny = permissions["deny"]
     for capability in _REQUIRED_NET_DENY:
         assert capability in deny
-    assert settings["toolPermission"] == "strict"
+    # strict 会强制逐次审批、headless 下被 soft-deny，导致只读工具永远调不动。
+    assert settings["toolPermission"] == "request-review"
     assert settings["disableSlashCommands"] is True
     assert len(deny) == len(_REQUIRED_NET_DENY)
     assert set(net_explore.NET_EXPLORE_ALLOWED_TOOLS) == _NET_ALLOWED

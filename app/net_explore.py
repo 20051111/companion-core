@@ -11,9 +11,11 @@
   ``finish`` 收尾），其余真实工具名**逐项** deny（含整套浏览器自动化、命令执行、文件 / 目录、
   notebook、资源 / MCP、消息与调度、subagent / workflow、账户与权限交互、问答与等待），
   并保留历史兜底 ``command(*)`` / ``read_file(*)`` / ``write_file(*)`` / ``execute_url(*)`` /
-  ``mcp(*)`` / ``unsandboxed(*)``；``toolPermission="strict"``、``disableSlashCommands=True``，
-  **不引入** ``permissions.allow``。**本模块绝不复制、引用或修改** 提纯 / 摘要通道的默认
-  settings 对象（其禁网边界因此逐字节不变）。
+  ``mcp(*)`` / ``unsandboxed(*)``；``toolPermission="request-review"``、``disableSlashCommands=True``，
+  并显式 ``permissions.allow = ["read_url(*)"]``（``read_url`` 是**权限 action 规则名**，对应工具名
+  ``read_url_content``；``strict`` 会强制逐次审批、headless 下被 soft-deny，故不可用）。
+  **本模块绝不复制、引用或修改** 提纯 / 摘要通道的默认
+  settings 对象（其禁网边界因此逐字节不变，仍为 ``strict`` + 纯 deny）。
 * :data:`NET_EXPLORE_SCHEMA` —— 根节点显式 ``{"type": "object"}`` 的严格子集 Schema，模块导入时
   用 :func:`app.agy_schema.validate_agy_schema` 自检（非法即导入失败，绝不带病上线）。
 * :func:`build_net_explore_prompt` —— 固定 system_instruction 按模式点名**唯一**可用的真实工具
@@ -203,12 +205,21 @@ NET_EXPLORE_DENY = (
     "wait_5_seconds(*)",
 )
 
+#: 本通道显式放行的**权限规则**。
+#: 关键区分：``read_url`` 是权限引擎的 **action 规则名**（allow / deny / ask 用），模型可调用的
+#: **工具名**是 ``read_url_content``（参数名 ``Url``）—— 两者不可混淆（2026-12-19 真机根因之一）。
+#: 另：``toolPermission="strict"`` 会强制每一次工具操作（即使命中 allow）都要人工审批，
+#: headless(``-p``) 下拿不到审批会被 soft-deny（流程继续、退出码 0、仅 stderr 提示），
+#: 导致该工具永远调不动 —— 这是 link_reader A1 失败的直接原因，故本通道改用 ``request-review``。
+NET_EXPLORE_ALLOW = ("read_url(*)",)
+
 #: 联网客户端专用 settings（独立于提纯 / 摘要通道，**不引用** 提纯 / 摘要的默认 settings）。
 NET_EXPLORE_SETTINGS: dict[str, Any] = {
     "permissions": {
+        "allow": list(NET_EXPLORE_ALLOW),
         "deny": list(NET_EXPLORE_DENY),
     },
-    "toolPermission": "strict",
+    "toolPermission": "request-review",
     "disableSlashCommands": True,
 }
 
@@ -280,10 +291,18 @@ _COMMON_TOOL_RULES = (
 )
 
 #: 检索模式：只允许 ``search_web``，不得去读取指定网页。
-_SEARCH_TOOL_RULE = f"必须使用只读检索工具 {SEARCH_TOOL_NAME} 搜索获取结果，且仅可调用该工具，不得搜索之外的网页读取操作。"
+_SEARCH_TOOL_RULE = (
+    f"必须使用内置只读检索工具 {SEARCH_TOOL_NAME}（参数 query，可选 domain）搜索获取结果，"
+    "且仅可调用该工具，不得做搜索之外的网页读取操作。"
+    "若当前环境没有该工具或调用失败，立即结束并按 schema 返回空数组，不得编造结果。"
+)
 
 #: 正文模式：只允许 ``read_url_content`` 读取给定 URL，不做搜索。
-_URL_TOOL_RULE = f"必须使用只读网页正文工具 {URL_TOOL_NAME} 读取指定 URL 的内容，且仅可调用该工具，不做搜索。"
+_URL_TOOL_RULE = (
+    f"必须使用内置只读网页正文工具 {URL_TOOL_NAME}（参数名 Url）读取指定 URL 的内容，"
+    "且仅可调用该工具，不做搜索；严禁改用 run_command 或任何本地文件 / 命令工具替代。"
+    "若当前环境没有该工具或调用失败，立即结束并按 schema 返回空数组，不得编造正文。"
+)
 
 NET_EXPLORE_SYSTEM_INSTRUCTION = (
     "你是受控只读联网检索器，只做事实检索与摘录。\n"
