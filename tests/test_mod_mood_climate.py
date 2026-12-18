@@ -420,6 +420,9 @@ def test_eval_reply_distinguishes_every_rejection_reason(wired_mod):
     env.mod.bind_fast_worker(None)
     reply = env.mod._command("eval")
     assert "未提交" in reply and "队列不可用" in reply
+    assert "async_worker.enabled=false" in reply
+    assert "评估功能不可用" in reply
+    assert "详见 config.yaml" in reply
     env.mod.bind_fast_worker(env.queue.submit)
 
     env.view.messages = _turn(1, 2, NOW - 1000)[:1]
