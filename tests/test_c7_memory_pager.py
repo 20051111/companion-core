@@ -27,6 +27,8 @@ HARD = dict(route='hard_fact', action='upsert', kind='日程约定', text='复�
             target_time='2026-12-19T09:10:11+08:00')
 PROFILE = dict(route='profile', section='Current_Context', action='add', entry='早睡')
 EVENT = dict(route='episode', channel='event', category='fact', importance=3, fact='用户已搬家', ts='')
+GLOSSARY = dict(route='episode', channel='glossary', category='fact', importance=3, fact='', ts='',
+                term='盘点', aliases=['复盘'], definition='每日回顾')
 MIXED = [HARD, PROFILE, EVENT]
 MATERIAL = '[user] 我搬家了\n[assistant] 好的'
 
@@ -102,6 +104,37 @@ def test_mixed_eviction_commits_three_routes(rig, caplog):
     assert 'hard_fact=1 profile=1 episode=1 defer=0' in caplog.text
 
 
+def test_mixed_hard_fact_and_glossary_batch_commits_each_route(rig, caplog):
+    """hard_fact upsert and a glossary episode may share one batch and land in their own tables."""
+    caplog.set_level(logging.INFO)
+    pager, _ = rig.build([HARD, PROFILE, GLOSSARY])
+    result = pager.evict(force=True)
+    assert result.reason == 'ok' and not result.deferred
+    assert pager.pending_count() == 0
+    archive = _archive(result)
+    assert archive['purify_error'] is None
+    sources = tuple(row['msg_id'] for row in archive['messages'])
+    assert len(sources) == 2
+    records = {item['route']: item for item in archive['facts']}
+    assert records.keys() == {'hard_fact', 'profile', 'episode'}
+    conn = rig.store._require_open()
+    fact, = HardFactStore(conn).list_active()
+    assert fact.fact_id == records['hard_fact']['fact_id']
+    assert (fact.text, fact.target_time, fact.source_msg_ids) == ('复诊', NOW + 86400, sources)
+    queued, = ProfileQueue(conn).pending()
+    assert queued.delta == ProfileDelta('Current_Context', 'add', '早睡')
+    assert queued.source_msg_ids == sources
+    assert rig.user.read_bytes() == b'[Current_Context]\n'
+    assert rig.store.count() == 1
+    memory = rig.store.get(records['episode']['inserted_id'])
+    assert memory.channel == 'glossary'
+    assert memory.fact_text == '词条：盘点｜别名：复盘｜定义：每日回顾'
+    assert [row.channel for row in rig.store.all_memories()] == ['glossary']
+    assert result.inserted_ids == (memory.id,)
+    rig.embed.assert_called_once_with([memory.fact_text])
+    assert 'hard_fact=1 profile=1 episode=1 defer=0' in caplog.text
+
+
 def test_hard_update_then_invalidate_and_profile_only_skip_vectors(rig):
     conn = rig.store._require_open()
     facts = HardFactStore(conn)
@@ -145,8 +178,8 @@ def test_material_has_local_weekday_and_bounded_active_snapshot(rig):
 @pytest.mark.parametrize('invalid', [
     dict(EVENT, route='unknown'),
     dict(PROFILE, section='Soul'),
-    dict(EVENT, channel='glossary', fact='', term='盘点', aliases=[], definition='每日回顾'),
-], ids=['route', 'profile-section', 'dual-upsert'])
+    dict(HARD, channel='glossary', term='盘点', aliases=[], definition='每日回顾'),
+], ids=['route', 'profile-section', 'dual-rule-item'])
 def test_invalid_batch_defers_every_route_then_replays(rig, caplog, invalid):
     caplog.set_level(logging.INFO)
     pager, _ = rig.build([*MIXED, invalid], MIXED)
