@@ -1,0 +1,37 @@
+# shared_shelf 声明模板（示例）。
+# 使用方法：复制为同目录下的 `shared_shelf.yaml` 后才会被宿主加载
+# （模板入库、本地正式声明被 .gitignore 忽略）。
+#
+# 本文件只放身份与开关；宿主对声明字段做严格校验，仅认可
+# enabled / module / snapshot_exclude / requires / optional / network，
+# 未知字段或类型错误会整份拒绝加载，因此这里不得添加任何业务参数。
+#
+# 业务参数（书架条目上限、别名个数、规则词表规模、注入条数上限、追问顺延轮数、
+# 字段长度上限、别名黑名单开关等）不在本声明内，统一外置到
+# `modsdata/shared_shelf/params.yaml`（缺失时由 Mod 在启动期原子生成带中文注释的模板）；
+# 参数只在进程启动时读取，不热重载，改后须重启。
+# 共同书 / 影 / 剧 / 番 / 游 / 音清单在 `modsdata/shared_shelf/shelf.yaml`
+# （夜间自动增量维护，也可用管理员 `/shelf add|del|list|prune` 手动纠偏）。
+#
+# 开启前提（三项都必须显式打开，缺一即关闭态）：
+#   1) 宿主总开关 `mod_host.enabled`（config.yaml，默认 false）；
+#   2) 动态区注入开关 `mod_host.inject_enabled`（config.yaml，默认 false）；
+#   3) 本 Mod 的 `enabled: true`。
+#
+# 关闭态（默认）：宿主不 import 本 Mod，主链路输出与静态 system_instruction 逐字节不变，
+# 零额外 IO、零日志、零网络。
+#
+# 白天路径零 LLM、零延迟：只读本地已落盘词条 + 宿主 CC-11 规则命中，只注入命中的少数条目，
+# 绝不把全表塞进上下文、绝不进静态头。夜间提取借力 `night_digest` 的公开任务卡契约；
+# `night_digest` 未启用 / 未回传时静默降级，白天规则命中照常可用。
+#
+# 网络：本 Mod 为纯本地实现，零网络、零 LLM、零新增依赖，
+# 不实现宿主 CC-08 的网络探索句柄。
+#
+# 本文件不含任何密钥、凭据或登录态。
+
+enabled: false               # 出厂默认 false；关闭态不注入任何动态块、零额外 IO、零日志、零网络
+module: mods.shared_shelf    # 解析后必须落在 <repo_root>/mods/shared_shelf/ 内
+network: false               # 零网络：不发起任何外部访问，词条全部来自夜间回传或本地手动维护
+snapshot_exclude: []         # 本 Mod 无在线缓存目录；L0 个性化数据（params.yaml / shelf.yaml）
+                             # 随 config/ 与 modsdata/ 整目录进快照
