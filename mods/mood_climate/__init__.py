@@ -66,7 +66,10 @@ _PENDING_TTL_SECONDS = 1800
 #: ``/mood eval`` 未投递时的**原因码 → 即时回复**（每条都必须含「未提交」，便于联调定位）。
 _EVAL_REJECT_TEXT = {
     "queued": "评估未提交（已有一次评估在排队，未过保留期）",
-    "no_queue": "评估未提交（宿主后台队列不可用：未注入 fast_worker 提交句柄）",
+    "no_queue": (
+        "评估未提交（宿主后台队列不可用：未注入 fast_worker 提交句柄）。"
+        "后台队列未启用（async_worker.enabled=false），评估功能不可用；详见 config.yaml"
+    ),
     "no_view": "评估未提交（宿主只读视图未绑定）",
     "unavailable": "评估未提交（宿主活跃窗口读取失败或返回值不可用）",
     "empty_window": "评估未提交（宿主活跃窗口为空：宿主游标已推进，窗口外历史不可重读）",
