@@ -3,7 +3,7 @@
 全部使用 ``tmp_path`` 内的独立 SQLite 与 Stage 1 已交付的 :class:`HardFactStore` 公开 API，
 零真实网络 / LLM / embedding，零触碰真实 ``memory/`` 与 ``data/``。钉死本 Stage 契约：
 
-1. ``search(query: str, *, limit: int = 8) -> list[HardFact]`` 只返回 ``status='active'`` 的
+1. ``search(query, *, limit=8, now=..., timezone_name=...)`` 只返回 ``status='active'`` 的
    当前行；更新后旧文本消失、失效后彻底屏蔽（含只存在于归档里的旧文本）、重新激活后恢复；
 2. 限量、去重与稳定顺序（同一查询重复调用、重开数据库后顺序一致）；
 3. 重开数据库后索引仍在；绕过写入器直接落库的历史存量行也能被检索到（回填）；
@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import closing
+from datetime import datetime
 
 import pytest
 
@@ -130,6 +131,64 @@ def test_search_finds_reactivated_fact(facts):
     assert revived.status == "active"
     assert _ids(facts.search("加班")) == [created.fact_id]
     assert facts.search("加班")[0].updated_at == NOW + 2 * HOUR
+
+
+# ---------------------------------------------------------------- 自然语言召回
+
+
+FRIDAY = int(datetime.fromisoformat("2026-12-18T12:00:00+08:00").timestamp())
+WEDNESDAY = int(datetime.fromisoformat("2026-12-23T15:00:00+08:00").timestamp())
+SEARCH_CLOCK = {"now": FRIDAY, "timezone_name": "Asia/Shanghai"}
+
+
+@pytest.fixture(params=[False, True], ids=["default", "without-fts"])
+def search_store(request, conn, monkeypatch):
+    if request.param:
+        monkeypatch.setattr("app.hard_facts._init_fts", lambda conn: False)
+    store = HardFactStore(conn)
+    if request.param:
+        assert not store.fts_available
+    return store
+
+
+def test_search_next_wednesday_afternoon_beyond_upcoming(search_store):
+    store = search_store
+    meeting = _add(store, "评审会", kind="日程约定", target_time=WEDNESDAY, now=FRIDAY)
+    _add(store, "体检", kind="日程约定", target_time=WEDNESDAY - 6 * HOUR, now=FRIDAY)
+    _add(store, "取车", kind="日程约定", target_time=WEDNESDAY + DAY, now=FRIDAY)
+    cancelled = _add(store, "复诊", kind="日程约定", target_time=WEDNESDAY, now=FRIDAY - HOUR)
+    store.invalidate(cancelled.fact_id, now=FRIDAY)
+
+    assert store.upcoming(now=FRIDAY) == []
+    assert _ids(store.search("下周三下午我要干嘛？", **SEARCH_CLOCK)) == [meeting.fact_id]
+    assert store.search("下周二下午我要干嘛？", **SEARCH_CLOCK) == []
+    assert store.search("下周三晚上我要干嘛？", **SEARCH_CLOCK) == []
+
+
+def test_search_review_keywords_and_natural_question(search_store):
+    store = search_store
+    meeting = _add(store, "评审会", kind="日程约定", target_time=WEDNESDAY, now=FRIDAY)
+    _add(store, "预约体检", now=FRIDAY)
+    for query in ("评审", "评审会", "我的评审会是什么时候？"):
+        assert _ids(store.search(query, **SEARCH_CLOCK)) == [meeting.fact_id]
+    assert store.search("我的航班是什么时候？", **SEARCH_CLOCK) == []
+    store.invalidate(meeting.fact_id, now=FRIDAY)
+    assert store.search("我的评审会是什么时候？", **SEARCH_CLOCK) == []
+
+
+def test_search_time_and_keyword_hits_share_one_stable_limit(facts):
+    meetings = [
+        _add(facts, f"项目{index}评审会", kind="日程约定", now=FRIDAY,
+             target_time=WEDNESDAY + index * 60)
+        for index in range(10)
+    ]
+    query = "下周三下午有哪些评审会？"
+    hits = _ids(facts.search(query, **SEARCH_CLOCK))
+    assert len(hits) == len(set(hits)) == 8
+    assert set(hits) <= {meeting.fact_id for meeting in meetings}
+    assert _ids(facts.search(query, **SEARCH_CLOCK)) == hits
+    assert _ids(facts.search(query, limit=3, **SEARCH_CLOCK)) == hits[:3]
+    assert facts.search(query, limit=0, **SEARCH_CLOCK) == []
 
 
 # ---------------------------------------------------------------- 限量 / 去重 / 顺序
@@ -244,3 +303,7 @@ def test_sqlite_trigram_needs_three_characters_for_chinese(tmp_path):
         assert match("上午去") == 1  # 三字：正常召回
         assert match("周六上") == 1
         assert match("周日上") == 0
+
+        probe.execute("INSERT INTO probe(body) VALUES ('评审会')")
+        assert match("评审") == 0
+        assert match("评审会") == 1
