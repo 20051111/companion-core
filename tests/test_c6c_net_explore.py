@@ -99,7 +99,9 @@ def test_schema_rejects_out_of_subset_mutation():
 def test_settings_are_read_only_and_independent_from_purify_defaults():
     deny = NET_EXPLORE_SETTINGS["permissions"]["deny"]
     assert deny == list(NET_EXPLORE_DENY)
-    assert len(deny) == 6
+    # 6 项旧兜底 + 真机 60 项工具中除正文、检索和收尾之外的 57 项。
+    assert len(deny) == len(set(deny)) == 63
+    assert set(NET_EXPLORE_SETTINGS["permissions"]) == {"deny"}
     for pattern in (
         "command(*)",
         "read_file(*)",
@@ -109,13 +111,17 @@ def test_settings_are_read_only_and_independent_from_purify_defaults():
         "unsandboxed(*)",
     ):
         assert pattern in deny
-    # 只读 URL 检索是本通道唯一放行的能力。
+    # read_url 是旧占位名；实际放行两个只读工具和 finish。
     assert "read_url(*)" not in deny
+    assert {"read_url_content(*)", "search_web(*)", "finish(*)"}.isdisjoint(deny)
     assert NET_EXPLORE_SETTINGS["toolPermission"] == "strict"
     assert NET_EXPLORE_SETTINGS["disableSlashCommands"] is True
     # 提纯 / 摘要通道的默认禁网边界必须逐字节不变（未被本模块触碰）。
     assert NET_EXPLORE_SETTINGS is not llm._AGY_DEFAULT_SETTINGS
-    assert "read_url(*)" in llm._AGY_DEFAULT_SETTINGS["permissions"]["deny"]
+    default_deny = llm._AGY_DEFAULT_SETTINGS["permissions"]["deny"]
+    assert "read_url(*)" in default_deny
+    assert set(default_deny) - set(deny) == {"read_url(*)", "read_url_content(*)", "search_web(*)"}
+    assert "finish(*)" not in default_deny
     assert llm._AGY_DEFAULT_SETTINGS["toolPermission"] == "strict"
 
 
