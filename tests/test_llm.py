@@ -754,22 +754,14 @@ def test_windows_deploy_check_matches_the_code_deny_list():
     assert json.loads(literal[1:-1]) == _AGY_DEFAULT_SETTINGS
 
 
-def test_post_hoc_audit_rejects_the_historical_run_command_registration(tmp_path, caplog):
-    secret = "".join(["sk-", "live-", "sentinel"])
-    facts = [{"fact": "must-not-be-adopted", "category": "fact", "importance": 3}]
-    stdout = _agy_stream(facts, init_tools=("finish", "run_command")) + f"\nbanner {secret}"
+def test_post_hoc_audit_accepts_a_registry_larger_than_the_channel_policy(tmp_path, caplog):
+    """``init.tools`` 是环境注册表而非允许清单：注册了未授权工具本身**不**构成越权。"""
+    facts = [{"fact": "ok", "category": "fact", "importance": 3}]
+    stdout = _agy_stream(facts, init_tools=("finish", "run_command"))
     client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=stdout)))
     with caplog.at_level(logging.DEBUG, logger="app.llm"):
-        with pytest.raises(LLMError) as caught:
-            _agy_chat(client)
-    assert caught.value.kind == "tool_attempt"
-    warnings = _audit_warnings(caplog)
-    assert len(warnings) == 1
-    # 脱敏：既不打印原始输出 / 工具名，也不打印凭据。
-    assert "must-not-be-adopted" not in caplog.text
-    assert "run_command" not in warnings[0].getMessage()
-    assert secret not in caplog.text
-    assert "must-not-be-adopted" not in str(caught.value)
+        assert json.loads(_agy_chat(client)) == facts
+    assert _audit_warnings(caplog) == []
 
 
 def test_post_hoc_audit_accepts_a_fully_allowed_default_registration(tmp_path, caplog):
@@ -781,24 +773,26 @@ def test_post_hoc_audit_accepts_a_fully_allowed_default_registration(tmp_path, c
     assert _audit_warnings(caplog) == []
 
 
-def test_post_hoc_audit_unions_every_init_envelope(tmp_path):
-    facts = [{"fact": "must-not-be-adopted", "category": "fact", "importance": 3}]
+def test_post_hoc_audit_ignores_every_init_envelope_registry(tmp_path):
+    """多个 init 信封的注册表并集同样不参与判定。"""
+    facts = [{"fact": "ok", "category": "fact", "importance": 3}]
     stdout = "\n".join([
         json.dumps({"event": "init", "conversation_id": "c0", "init": {"tools": ["finish"]}}),
         _agy_stream(facts, init_tools=("finish", "search_web")),
     ])
     client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=stdout)))
-    with pytest.raises(LLMError) as caught:
-        _agy_chat(client)
-    assert caught.value.kind == "tool_attempt"
+    assert json.loads(_agy_chat(client)) == facts
 
 
-def test_post_hoc_audit_rejects_an_unverifiable_tools_value(tmp_path):
+def test_post_hoc_audit_warns_but_adopts_when_tools_value_is_unverifiable(tmp_path, caplog):
+    """init.tools 不可解析时只记一条脱敏 WARNING，仍然只按 tool steps 判定。"""
     stdout = _agy_stream([]).replace('"tools": ["finish"]', '"tools": "finish"')
     client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=stdout)))
-    with pytest.raises(LLMError) as caught:
-        _agy_chat(client)
-    assert caught.value.kind == "tool_attempt"
+    with caplog.at_level(logging.DEBUG, logger="app.llm"):
+        assert json.loads(_agy_chat(client)) == []
+    warnings = _audit_warnings(caplog)
+    assert len(warnings) == 1
+    assert "finish" not in warnings[0].getMessage()
 
 
 def test_post_hoc_audit_is_skipped_when_no_init_envelope_is_present(tmp_path, caplog):
@@ -825,7 +819,8 @@ def test_net_channel_adopts_legitimate_read_only_tool_steps(tmp_path, caplog):
     assert _audit_warnings(caplog) == []
 
 
-def test_net_channel_discards_a_run_that_registered_a_denied_tool(tmp_path, caplog):
+def test_net_channel_adopts_a_run_whose_registry_exceeds_its_policy(tmp_path, caplog):
+    """注册表含未授权工具本身不越权；只有实际 tool step 越界才丢弃。"""
     results = [{"title": "标题", "summary": "摘要", "url": "https://example.com/a", "relevance": "高"}]
     stdout = _agy_stream(
         results, result_key="results",
@@ -833,11 +828,8 @@ def test_net_channel_discards_a_run_that_registered_a_denied_tool(tmp_path, capl
     )
     client = _net_client(tmp_path, stdout=stdout)
     with caplog.at_level(logging.DEBUG, logger="app.llm"):
-        with pytest.raises(LLMError) as caught:
-            _agy_chat(client)
-    assert caught.value.kind == "tool_attempt"
-    assert len(_audit_warnings(caplog)) == 1
-    assert "标题" not in caplog.text
+        assert json.loads(_agy_chat(client)) == results
+    assert _audit_warnings(caplog) == []
 
 
 @pytest.mark.parametrize("step", [

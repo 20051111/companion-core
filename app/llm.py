@@ -586,7 +586,9 @@ def _parse_agy_output(stdout: str) -> tuple[dict | None, int]:
 # 副作用不会发生）；这里只保证「deny 若未生效，能发现并整次丢弃产出」，绝不声称副作用不会发生。
 # 校验失败时一律走既有失败隔离路径（``LLMError(kind="tool_attempt")``），不向外抛新异常类型。
 
-#: 提纯 / 摘要 / 后台任务通道唯一允许出现在 ``init.tools`` 里的工具名。
+#: 联网通道唯一允许出现在 **tool steps**（模型实际尝试调用的工具）里的工具名。
+#: 注意：``init.tools`` 是 agy 会话的**环境注册表**（CLI 里存在的全部内置工具），不是「本次允许
+#: 调用的清单」；``--settings`` 的 ``permissions.deny`` 只影响权限审批，从不裁剪注册表。
 _AGY_DEFAULT_ALLOWED_TOOLS = frozenset({"finish"})
 
 
@@ -712,17 +714,19 @@ def _agy_tool_violation(
 ) -> str | None:
     """Audit one finished agy run; ``None`` means the run may be adopted.
 
+    ``init.tools`` 是 agy 会话的**环境注册表**（CLI 里存在的全部内置工具，实测 59 项），
+    **不是**「本次允许模型调用的清单」；``--settings`` 的 ``permissions.deny`` 只影响权限审批，
+    从不裁剪注册表。因此**注册表不参与越权判定** —— 真正的安全边界是「模型实际尝试调用的
+    tool steps」。``init.tools`` 不可解析时只记一条脱敏 WARNING，仍然只按 steps 判定
+    （2026-12-19 真机事故：按注册表判定会把所有 agy 通道的产出 100% 丢弃）。
+
     The returned reason is a fixed, sanitized phrase carrying counts only — never raw output,
     tool arguments or credentials.
     """
     documents = _agy_documents(stdout)
-    registered, malformed = _collect_init_tools(documents)
+    _registered, malformed = _collect_init_tools(documents)
     if malformed:
-        return "init.tools could not be verified"
-    if registered is not None:
-        extra = [name for name in registered if name not in allowed_tools]
-        if extra:
-            return f"init.tools registered {len(extra)} tool(s) outside the allowed set"
+        logger.warning("agy cli init.tools could not be verified; relying on tool steps")
     steps = _collect_tool_step_names(documents)
     if steps:
         if not allow_tool_steps:
