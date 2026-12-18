@@ -96,6 +96,19 @@ class Retriever:
             + cfg.weight_importance * (importance / _MAX_IMPORTANCE)
         )
 
+    def _candidate_memories(self) -> list[Memory]:
+        """Active (non-archived) rows in store order, from the single recall scan.
+
+        C6d②: archived rows (``archived_at`` set) never take part in recall, so
+        neither the vector pools, the neighbor expansion, the glossary pool nor an
+        FTS hit can surface them. With no archived row this is the previous scan
+        verbatim, so recall results and their order are unchanged.
+        """
+        return [
+            memory for memory in self._store.all_memories()
+            if getattr(memory, "archived_at", None) is None
+        ]
+
     def search(self, query_text: str, *, mark_accessed: bool = True) -> list[Hit]:
         cfg = self._cfg
         if _is_noise(query_text, cfg.noise_gate_max_len):
@@ -103,7 +116,7 @@ class Retriever:
 
         now = self._clock()
         user_vec = self._embedder.embed([query_text])[0]
-        candidates = [(m, cosine(user_vec, m.embedding)) for m in self._store.all_memories()]
+        candidates = [(m, cosine(user_vec, m.embedding)) for m in self._candidate_memories()]
         recall_hit = any(cosine(user_vec, v) >= cfg.anchor_threshold for v in self._recall_vecs)
         decision_hit = any(cosine(user_vec, v) >= cfg.anchor_threshold for v in self._decision_vecs)
 
