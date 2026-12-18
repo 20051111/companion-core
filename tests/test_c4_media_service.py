@@ -322,3 +322,82 @@ def test_output_services_return_a_canonical_path_holding_the_backend_original(
     library = MediaLibrary(memory_dir, clock=lambda: 0)
     assert library.read_bytes(path) == generated, "the stored original must equal the backend output"
     assert (memory_dir / path).read_bytes() == generated
+
+
+# ------------------------------------------------------- inbound / outbound direction switches
+#
+# The service port is the outbound/service side of media: it follows ``media.enabled`` AND
+# ``media.outbound_enabled`` (default true). ``media.inbound_enabled`` must never influence it.
+
+
+def _directional_service(tmp_path, *, registry=None, **media_fields):
+    memory_dir = tmp_path / "memory"
+    factory = _LibraryFactory(memory_dir)
+    config = SimpleNamespace(
+        media=MediaCfg(enabled=True, **media_fields),
+        mod_host=ModHostCfg(enabled=True),
+        models=SimpleNamespace(main_chat_input=("image", "audio")),
+        output=OutputCfg(),
+        paths=SimpleNamespace(memory_dir=str(memory_dir)),
+    )
+    service = MediaService(
+        config=config, registry=registry if registry is not None else BackendRegistry(),
+        library_factory=factory,
+    )
+    return service, factory, memory_dir
+
+
+def test_default_direction_switches_keep_the_service_port_open(tmp_path):
+    registry = BackendRegistry()
+    assert registry.register(MEDIA_OUT_IMAGE, _Backend(_png()).factory) is True
+    service, _, memory_dir = _directional_service(tmp_path, registry=registry)
+
+    media = service._config.media
+    assert (media.inbound_enabled, media.outbound_enabled) == (True, True)
+    assert service.has(MEDIA_OUT_IMAGE) is True
+    assert set(service.capabilities()) == {MEDIA_OUT_IMAGE}
+
+    library = MediaLibrary(memory_dir, clock=lambda: 0)
+    record = library.import_bytes(_png(), source="user")
+    assert service.validate_outbound((record.path,)) == (record,)
+
+
+def test_outbound_disabled_closes_the_service_port_silently(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    registry = BackendRegistry()
+    image, describe = _Backend(_png()), _Backend("a description")
+    assert registry.register(MEDIA_OUT_IMAGE, image.factory) is True
+    assert registry.register(MEDIA_DESCRIBE, describe.factory) is True
+    service, factory, memory_dir = _directional_service(
+        tmp_path, registry=registry, outbound_enabled=False,
+    )
+    caplog.clear()
+
+    assert set(service.capabilities()) == set()
+    for name in _SERVICE_CAPABILITIES:
+        assert service.has(name) is False
+    assert factory.calls == 0, "a closed service port must not build the media library"
+    assert image.constructed == 0 and describe.constructed == 0
+    assert not (memory_dir / "media").exists()
+    assert caplog.records == [], "a passive query must stay silent"
+
+    library = MediaLibrary(memory_dir, clock=lambda: 0)
+    record = library.import_bytes(_png(), source="user")
+    assert service.validate_outbound((record.path,)) is None
+
+    with pytest.raises(MediaCapabilityError):
+        service.render("a private sentence")
+    assert image.calls == []
+
+
+def test_inbound_disabled_leaves_the_service_port_untouched(tmp_path):
+    registry = BackendRegistry()
+    assert registry.register(MEDIA_OUT_IMAGE, _Backend(_png()).factory) is True
+    service, _, memory_dir = _directional_service(tmp_path, registry=registry, inbound_enabled=False)
+
+    library = MediaLibrary(memory_dir, clock=lambda: 0)
+    record = library.import_bytes(_png(), source="user")
+
+    assert service.has(MEDIA_OUT_IMAGE) is True
+    assert set(service.capabilities()) == {MEDIA_OUT_IMAGE}
+    assert service.validate_outbound((record.path,)) == (record,)

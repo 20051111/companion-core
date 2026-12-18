@@ -660,6 +660,111 @@ def test_s6_disabled_worker_registers_job_but_starts_no_thread(tmp_path, monkeyp
     assert record.getMessage() == "mod scheduled jobs ignored: async_worker.enabled=false"
 
 
+def test_s6_mod_jobs_enabled_defaults_off_and_keeps_disabled_worker_shape(tmp_path, monkeypatch, caplog):
+    # Default = today's shape: no thread, no host query, rate-limited "ignored" warning preserved.
+    assert AsyncWorkerCfg().mod_jobs_enabled is False
+    thread = Mock(side_effect=AssertionError("disabled worker attempted to create a thread"))
+    monkeypatch.setattr(async_worker.threading, "Thread", thread)
+    monkeypatch.setattr(AsyncWorker, "_ignored_jobs_warned", False)
+    collect = Mock(side_effect=AssertionError("disabled worker queried the mod host"))
+    core = _stub_core(tmp_path, enabled=False)
+    core.mod_host = SimpleNamespace(scheduled_jobs=collect)
+    worker = AsyncWorker(core)
+    job = Mock()
+    assert worker.register_mod_job(2.0, job) is True
+
+    worker.start()
+    worker.stop()
+
+    thread.assert_not_called()
+    collect.assert_not_called()
+    job.assert_not_called()
+    assert [record.getMessage() for record in _warnings(caplog)] == [
+        "mod scheduled jobs ignored: async_worker.enabled=false"
+    ]
+
+
+def test_s6_mod_jobs_enabled_alone_drives_only_mod_jobs(tmp_path, monkeypatch, caplog):
+    core = _stub_core(
+        tmp_path, enabled=False, mod_jobs_enabled=True,
+        drain_interval_seconds=40, git_commit_interval_seconds=90,
+    )
+    nanoseconds = 0
+    drains, digests, commits, calls, fast_calls = [], [], [], [], []
+    ns_per_second = 1_000_000_000
+
+    def elapsed():
+        return nanoseconds // ns_per_second
+
+    class VirtualStop:
+        def is_set(self):
+            return elapsed() >= 281
+
+        def wait(self, seconds):
+            nonlocal nanoseconds
+            assert seconds > 0  # A Mod-only loop must not spin on a zero wait either.
+            nanoseconds += round(seconds * ns_per_second)
+            return self.is_set()
+
+    drain = Mock(side_effect=lambda: drains.append(elapsed()))
+    core.pager = SimpleNamespace(periodic_drain=drain, set_redline=Mock())
+    worker = AsyncWorker(core, is_busy=lambda: digests.append(elapsed()))
+    worker._stop_event = VirtualStop()
+    monkeypatch.setattr(async_worker, "time", SimpleNamespace(monotonic_ns=lambda: nanoseconds))
+    monkeypatch.setattr(session_digest, "DIGEST_IDLE_POLL_SECONDS", 60)
+    digest = Mock(side_effect=lambda: digests.append(elapsed()) or True)
+    commit = Mock(side_effect=lambda: commits.append(elapsed()))
+    monkeypatch.setattr(worker, "_poll_digest", digest)
+    monkeypatch.setattr(worker, "_commit_memory", commit)
+    submit = Mock(side_effect=lambda *args, **kwargs: fast_calls.append(elapsed()))
+    monkeypatch.setattr(async_worker, "submit_mod_job", submit)
+    assert worker.register_mod_job(5.0, lambda: calls.append(elapsed())) is True
+    fast_job = SimpleNamespace(interval=10.0, callback=lambda: None, priority=0, timeout=1, guard=None)
+    core.mod_host = SimpleNamespace(scheduled_jobs=lambda: (), scheduled_fast_jobs=lambda: (fast_job,))
+
+    worker._run()
+
+    assert calls == list(range(5, 281, 5))
+    assert fast_calls == list(range(10, 281, 10))
+    assert drains == [] and digests == [] and commits == []
+    drain.assert_not_called()
+    digest.assert_not_called()
+    commit.assert_not_called()
+    assert _warnings(caplog) == []
+
+
+def test_s6_mod_jobs_enabled_starts_thread_without_memory_work(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(AsyncWorker, "_ignored_jobs_warned", False)
+    core = _stub_core(tmp_path, enabled=False, mod_jobs_enabled=True)
+    core.pager = SimpleNamespace(
+        periodic_drain=Mock(),
+        set_redline=Mock(side_effect=AssertionError("mod-only worker installed a redline checker")),
+    )
+    called = threading.Event()
+    created = []
+    original_thread = threading.Thread
+
+    def thread_factory(*args, **kwargs):
+        thread = original_thread(*args, **kwargs)
+        created.append(thread)
+        return thread
+
+    monkeypatch.setattr(async_worker.threading, "Thread", thread_factory)
+    worker = AsyncWorker(core)
+    assert worker.register_mod_job(1.0, called.set) is True
+    try:
+        worker.start()
+        assert called.wait(5)
+        assert len(created) == 1 and created[0].daemon
+    finally:
+        worker.stop()
+        for thread in created:
+            thread.join(5)
+    core.pager.set_redline.assert_not_called()
+    core.pager.periodic_drain.assert_not_called()
+    assert _warnings(caplog) == []
+
+
 def test_s6_mod_job_runs_on_single_daemon_thread(tmp_path, monkeypatch, caplog):
     core = _stub_core(tmp_path)
     core.pager = SimpleNamespace(periodic_drain=Mock(), set_redline=Mock())

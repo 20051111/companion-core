@@ -42,7 +42,14 @@ class MediaService:
         return self._library_factory()
 
     def _factory(self, name: str) -> Callable[..., object] | None:
-        if name not in _SERVICES or not (self._config.media.enabled and self._config.mod_host.enabled):
+        # The service port is the outbound/service side of media: it needs the master switch,
+        # the host, and ``media.outbound_enabled`` (default true, so the default state is
+        # byte-identical to the previous single-switch behaviour). A missing field counts as on.
+        media = self._config.media
+        if name not in _SERVICES or not (
+            media.enabled and self._config.mod_host.enabled
+            and getattr(media, "outbound_enabled", True)
+        ):
             return None
         return self._registry.get(name)
 

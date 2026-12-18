@@ -64,8 +64,9 @@ _sensitive_caption = is_sensitive_caption
 def resolve_delegate_read(core: Any) -> Callable[[Any], tuple[str, ...]] | None:
     """C3 生产入口接线助手：返回宿主的代读请求提供者，或 ``None``。
 
-    只做属性读取，不产生任何 IO、日志、线程或状态写入：仅当 ``mod_host.enabled`` 与
-    ``media.enabled`` 同时为真、且 ``core.mod_host`` 暴露可调用的 ``delegate_read_request``
+    只做属性读取，不产生任何 IO、日志、线程或状态写入：仅当 ``mod_host.enabled``、
+    ``media.enabled`` 与 ``media.inbound_enabled``（缺省为真）同时为真、且 ``core.mod_host``
+    暴露可调用的 ``delegate_read_request``
     时返回该可调用对象，其余任何状态（缺配置段、缺宿主、方法不可调用）一律返回 ``None``，
     调用方因此在关闭态不会转发任何新关键字，构造调用与输出逐字节不变。
     """
@@ -75,6 +76,7 @@ def resolve_delegate_read(core: Any) -> Callable[[Any], tuple[str, ...]] | None:
     if not (
         bool(getattr(host_cfg, "enabled", False))
         and bool(getattr(media_cfg, "enabled", False))
+        and bool(getattr(media_cfg, "inbound_enabled", True))
     ):
         return None
     provider = getattr(getattr(core, "mod_host", None), "delegate_read_request", None)
@@ -985,8 +987,17 @@ class TurnCoordinator:
                 self._finish_batch()
 
     def _media_enabled(self) -> bool:
-        """Whether the config enables media: a pure attribute read, never any IO."""
-        return bool(getattr(getattr(self._core.config, "media", None), "enabled", False))
+        """Whether inbound direct reads are enabled: a pure attribute read, never any IO.
+
+        Every call site of this helper is an *inbound* path (queued media snapshot, the turn
+        gate, the delegate-read hooks and the rich prepare path), so it now also requires
+        ``media.inbound_enabled``. A missing field counts as on, so the default state stays
+        byte-identical. Outbound/service-port decisions live in ``app.media_service``.
+        """
+        media = getattr(self._core.config, "media", None)
+        return bool(
+            getattr(media, "enabled", False) and getattr(media, "inbound_enabled", True)
+        )
 
     # ------------------------------------------------------------------ C3 (方案丙)
     def _delegate_switches_on(self) -> bool:

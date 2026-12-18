@@ -133,7 +133,11 @@ def build_core(
     repo_root = find_repo_root() if config_path is None else Path(config_path).resolve().parent
     view = _CoreView()
     mod_host = ModHost(repo_root, cfg, view=view)
-    caps = declared_capabilities(cfg) if cfg.media.enabled else frozenset()
+    # Inbound (direct read) and outbound/service-port sides of media are independent switches on
+    # top of the master ``media.enabled``. Both default to true, so the default build is
+    # byte-identical to the previous single-switch behaviour.
+    media_inbound = bool(cfg.media.enabled and getattr(cfg.media, "inbound_enabled", True))
+    caps = declared_capabilities(cfg) if media_inbound else frozenset()
     backend = cfg.mod_host.backend
     if backend and (factory := mod_host.backend_registry.get(backend)) is not None:
         try:
@@ -204,7 +208,7 @@ def build_core(
             bubble_contract=cfg.models.main_chat_thinking_effort != "none",
             # C2a: history/pending media rows render as a placeholder only while media is on;
             # a disabled config keeps the prompt byte-identical to the pre-C2a build.
-            media_placeholder=cfg.media.enabled,
+            media_placeholder=media_inbound,
         )
         # The closed state forwards no extra keyword at all, so the pager construction call
         # stays exactly what it was before C3.

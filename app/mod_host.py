@@ -68,6 +68,29 @@ _SECRET = re.compile(
 _MODULE = re.compile(r"[A-Za-z0-9_.]+")
 T = TypeVar("T")
 
+#: ``mod_backend`` fields that override the inherited ``purify_backend`` value when non-empty.
+_MOD_BACKEND_TEXT_FIELDS = ("kind", "command", "workdir", "print_timeout")
+
+
+class _BackendOverride:
+    """Read-only view: non-empty ``mod_backend`` fields win, every other field is inherited.
+
+    The base object is never mutated and never copied, so the purify / digest channel keeps
+    using its own configuration object untouched.
+    """
+
+    __slots__ = ("_base", "_overrides")
+
+    def __init__(self, base: object, overrides: dict[str, object]) -> None:
+        self._base = base
+        self._overrides = overrides
+
+    def __getattr__(self, name: str) -> object:
+        overrides = object.__getattribute__(self, "_overrides")
+        if name in overrides:
+            return overrides[name]
+        return getattr(object.__getattribute__(self, "_base"), name)
+
 
 @dataclass(frozen=True, slots=True)
 class ModDeclaration:
@@ -224,8 +247,10 @@ class HostTurnHandle:
         try:
             with host._state_cache.lock:
                 requester = host._host_turn_requester
+                mod_host_cfg = host._config.mod_host
                 allowed = (
-                    host._config.mod_host.enabled
+                    mod_host_cfg.enabled
+                    and getattr(mod_host_cfg, "host_turn_enabled", True)
                     and host._modules.get(self._name) is self._module
                     and callable(requester)
                     and type(scene) is str
@@ -593,7 +618,15 @@ class ModHost:
         return self._media_service
 
     def _media_enabled(self) -> bool:
-        return self._config.mod_host.enabled and getattr(getattr(self._config, 'media', None), 'enabled', False)
+        """Outbound / media service port switch; inbound reading is a separate kernel switch.
+
+        Default ``media.outbound_enabled`` is true, so the default configuration behaves exactly
+        like the single ``media.enabled`` gate it replaces.
+        """
+        if not self._config.mod_host.enabled:
+            return False
+        media = getattr(self._config, 'media', None)
+        return bool(getattr(media, 'enabled', False) and getattr(media, 'outbound_enabled', True))
 
     def _get_media_library(self) -> MediaLibrary:
         if self._media_library is not None:
@@ -652,7 +685,7 @@ class ModHost:
         ``None`` plus the rate-limited warning; nothing is constructed and no work directory is
         created for a rejected card.
         """
-        if not self._config.mod_host.enabled or not self._config.async_worker.enabled:
+        if not self._config.mod_host.enabled or not self._mod_jobs_enabled():
             return None
         try:
             validated = _validate_task_card(json_schema, result_key)
@@ -685,9 +718,9 @@ class ModHost:
         try:
             if not self._config.mod_host.enabled:
                 return None
-            if validated_schema is not None and not self._config.async_worker.enabled:
+            if validated_schema is not None and not self._mod_jobs_enabled():
                 return None
-            backend, models = self._config.purify_backend, self._config.models
+            backend, models = self._mod_backend(), self._config.models
             command, workdir, model, effort = backend.command, backend.workdir, models.fast_worker_a, models.fast_worker_a_effort
             if backend.kind != "agy_cli":
                 reason = "backend"
@@ -751,7 +784,7 @@ class ModHost:
         reason = "construct"
         try:
             net_explore = importlib.import_module("app.net_explore")
-            backend = getattr(self._config, "purify_backend", None)
+            backend = self._mod_backend()
             models = getattr(self._config, "models", None)
             if getattr(backend, "kind", None) != "agy_cli":
                 reason = "backend"
@@ -1062,7 +1095,7 @@ class ModHost:
         unless the hook lookup or the hook call itself fails. A module that does not declare the
         hook is left untouched, and one failing bind never stops the other hooks.
         """
-        if not self._config.mod_host.enabled:
+        if not self._config.mod_host.enabled or not getattr(self._config.mod_host, "host_turn_enabled", True):
             return
         try:
             bind = vars(module).get("bind_host_turn")
@@ -1244,6 +1277,8 @@ class ModHost:
         registration all return None without touching config, files or the log.
         """
         if not self._config.mod_host.enabled:
+            return None
+        if not getattr(self._config.mod_host, "admin_commands_enabled", True):
             return None
         result = self._command_state.dispatch(name, argument, is_admin=is_admin)
         # Keep the explicit host slot free: a registered handler always wins.
@@ -1495,10 +1530,41 @@ class ModHost:
             messages.extend(group)
         return tuple(messages)
 
+    def _mod_jobs_enabled(self) -> bool:
+        """Mod-owned background channels run on either worker switch.
+
+        ``async_worker.enabled`` keeps its current meaning; ``mod_jobs_enabled`` alone drives
+        Mod scheduled jobs / fast-worker submissions. The default (both off for a Mod-only
+        worker) keeps the current server shape.
+        """
+        worker = getattr(self._config, "async_worker", None)
+        return bool(getattr(worker, "enabled", False) or getattr(worker, "mod_jobs_enabled", False))
+
+    def _mod_backend(self) -> object | None:
+        """Effective backend for the Mod background / net-explore channels.
+
+        Non-empty ``mod_backend`` fields override ``purify_backend``; an empty ``mod_backend``
+        returns the purify backend object itself, so the default configuration is unchanged and
+        the purify / digest channel keeps its own backend and settings.
+        """
+        base = getattr(self._config, "purify_backend", None)
+        mod = getattr(self._config, "mod_backend", None)
+        if base is None or mod is None:
+            return base
+        overrides: dict[str, object] = {}
+        for name in _MOD_BACKEND_TEXT_FIELDS:
+            value = getattr(mod, name, "")
+            if isinstance(value, str) and value.strip():
+                overrides[name] = value
+        timeout = getattr(mod, "timeout_seconds", 0)
+        if isinstance(timeout, int) and not isinstance(timeout, bool) and timeout > 0:
+            overrides["timeout_seconds"] = timeout
+        if not overrides:
+            return base
+        return _BackendOverride(base, overrides)
+
     def _fast_enabled(self) -> bool:
-        return self._config.mod_host.enabled and getattr(
-            getattr(self._config, "async_worker", None), "enabled", False
-        )
+        return self._config.mod_host.enabled and self._mod_jobs_enabled()
 
     def _bind_fast_worker(self, name: str, module: ModuleType, generation: object) -> None:
         """Offer a revocable submit handle only after the module table is committed."""

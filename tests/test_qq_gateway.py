@@ -1236,6 +1236,87 @@ def test_qq_mod_outbound_is_routed_and_media_is_rejected(
     assert _replies(media_ws) == ["ok"]
 
 
+def test_media_inbound_disabled_keeps_legacy_path_and_ignores_records(make_core, attach, tmp_path):
+    # Inbound switch off (outbound still on): QQ media is no longer imported into the library —
+    # images fall back to the legacy URL-extension path, voice and face segments are ignored.
+    content = _png_bytes()
+    downloads = []
+
+    def download(url):
+        downloads.append(url)
+        return content
+
+    core = make_core()
+    cfg = _enable_media(core)
+    core.config = replace(cfg, media=replace(cfg.media, inbound_enabled=False))
+    library = _build_library(tmp_path)
+    gateway, ws, _ = attach(core, downloader=download, media_library=library)
+    event = _event(text="hi")
+    event["message"].extend([
+        {"type": "image", "data": {"url": "https://example.invalid/x.png"}},
+        {"type": "record", "data": {"url": "https://example.invalid/voice"}},
+        {"type": "face", "data": {"id": 1}},
+    ])
+    _receive(gateway, event)
+    _wait_for(gateway.coordinator.barrier)
+
+    user = core.history()[0]
+    assert user.text == "hi"  # No face placeholder while inbound media is off.
+    assert downloads == ["https://example.invalid/x.png"]  # The voice segment is never downloaded.
+    (path,) = user.media_refs
+    assert path.startswith("profiles/media/") and path.endswith(".png")
+    assert not library.index_path.exists()  # Nothing was imported into the library.
+    assert not core.client.rich_calls  # The coordinator does not direct-read either.
+    assert _replies(ws) == ["ok"]
+
+
+def test_media_outbound_disabled_keeps_inbound_import_but_drops_segments(make_core, attach, tmp_path):
+    # Outbound switch off (inbound still on): QQ images are still imported and read directly, but
+    # the gateway resolves no outbound attachment segment and wires no dispatch callback.
+    content = _png_bytes()
+    core = make_core()
+    cfg = _enable_media(core)
+    core.config = replace(cfg, media=replace(cfg.media, outbound_enabled=False))
+    core.client = FakeClient(("ok",), capabilities={MEDIA_IN_IMAGE})
+    library = _build_library(tmp_path)
+    gateway, ws, _ = attach(core, downloader=lambda _: content, media_library=library)
+    event = _event(text="hi")
+    event["message"].append({"type": "image", "data": {"url": "https://example.invalid/x"}})
+    _receive(gateway, event)
+    _wait_for(gateway.coordinator.barrier)
+
+    (path,) = core.history()[0].media_refs
+    assert path.startswith("media/") and path.endswith(".png")
+    (rich_call,) = core.client.rich_calls
+    assert rich_call[2] == ({"kind": "image", "data": content, "mime": "image/png"},)
+    assert gateway._outbound_segments((path,)) == []
+    assert gateway.coordinator._on_outbound_media is None
+    assert _replies(ws) == ["ok"]
+
+
+def test_media_default_direction_switches_keep_current_behaviour(make_core, attach, tmp_path):
+    core = make_core()
+    core.config = _enable_media(core)
+    core.client = FakeClient(("ok",), capabilities={MEDIA_IN_IMAGE})
+    content = _png_bytes()
+    library = _build_library(tmp_path)
+    gateway, ws, _ = attach(core, downloader=lambda _: content, media_library=library)
+    assert core.config.media.inbound_enabled and core.config.media.outbound_enabled
+
+    event = _event(text="hi")
+    event["message"].append({"type": "image", "data": {"url": "https://example.invalid/x"}})
+    _receive(gateway, event)
+    _wait_for(gateway.coordinator.barrier)
+
+    (path,) = core.history()[0].media_refs
+    (rich_call,) = core.client.rich_calls
+    assert rich_call[2] == ({"kind": "image", "data": content, "mime": "image/png"},)
+    segments = gateway._outbound_segments((path,))
+    assert [segment["type"] for segment in segments] == ["image"]
+    assert gateway.coordinator._on_outbound_media is not None
+    assert _replies(ws) == ["ok"]
+
+
 def test_b6_on_reply_drops_meta_bubbles_before_sending(make_core, attach):
     core = make_core(replies=("unused",))
     gateway, ws, _sleep = attach(core)
