@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import base64
 import builtins
 import io
 import json
@@ -24,6 +25,7 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from app import core as core_module
 from app.config import Config, load_config
@@ -31,6 +33,7 @@ from app.context_builder import ContextBuilder
 from app.core import CompanionCore
 from app.embedder import FakeEmbedder
 from app.llm import FakeClient
+from app.media import MediaLibrary
 from app.memory_pager import MemoryPager
 from app.prompts import PURIFY_INSTRUCTION
 from app.rawlog import RawLog
@@ -334,8 +337,19 @@ def test_b3_closed_state_reads_no_media_and_starts_no_thread(tmp_path, monkeypat
         before_bytes = media_file.read_bytes()
 
         threads_before = sorted(thread.name for thread in threading.enumerate())
-        with _media_open_counter(monkeypatch) as opened:
+        # 直接拦截启动和联网入口，短命线程及被业务层捕获的连接尝试也不能漏过。
+        with (
+            _media_open_counter(monkeypatch) as opened,
+            patch.object(threading.Thread, "start", side_effect=AssertionError("启动线程")) as start,
+            patch("socket.getaddrinfo", side_effect=AssertionError("解析地址")) as resolve,
+            patch("socket.socket.connect", side_effect=AssertionError("网络连接")) as connect,
+            patch("socket.socket.connect_ex", side_effect=AssertionError("网络连接")) as connect_ex,
+        ):
             assert v02.core.handle_turn(_QUERY) == v03.core.handle_turn(_QUERY)
+            start.assert_not_called()
+            resolve.assert_not_called()
+            connect.assert_not_called()
+            connect_ex.assert_not_called()
         threads_after = sorted(thread.name for thread in threading.enumerate())
 
         media_prefix = str(media_dir)
@@ -511,7 +525,29 @@ def test_b4_legacy_reader_reads_v03_output(tmp_path):
 
 
 def test_b4_legacy_reader_keeps_old_values_after_v03_migration(tmp_path):
-    raw_path, db_path, _ = _write_v02_data(tmp_path)
+    raw_path, db_path, old_bytes = _write_v02_data(tmp_path)
+    old_rows = _legacy_read_rawlog(raw_path)
+    media_dir = raw_path.parent / "media"
+    media_dir.mkdir()
+    existing = media_dir / "old.png"
+    existing.write_bytes(b"old-media-bytes")
+
+    # 通过生产媒体库落盘一张 1×1 PNG，日志只追加其本地相对路径。
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    record = MediaLibrary(raw_path.parent, clock=_now).import_bytes(png)
+    RawLog(raw_path, clock=_now).append("user", "新图片", media_refs=[record.path])
+    assert raw_path.read_bytes().startswith(old_bytes)
+    rows = _legacy_read_rawlog(raw_path)
+    assert rows == old_rows + [
+        {"msg_id": 3, "ts": _CLOCK, "role": "user", "text": "新图片", "media_refs": [record.path]},
+    ]
+    new_media = raw_path.parent / rows[-1]["media_refs"][0]
+    assert new_media.is_relative_to(media_dir)
+    assert new_media.read_bytes() == png
+    assert existing.read_bytes() == b"old-media-bytes"
+
     before = {row["id"]: row for row in _legacy_read_db(db_path)}
     assert "legacy-1" in before
 
@@ -524,4 +560,5 @@ def test_b4_legacy_reader_keeps_old_values_after_v03_migration(tmp_path):
     after = {row["id"]: row for row in _legacy_read_db(db_path)}
     assert after["legacy-1"] == before["legacy-1"]
     assert len(after) == 2
+    assert {row["fact_text"] for row in after.values()} == {"老记忆", "v0.3 新记忆"}
     assert RawLog(raw_path, clock=_now).read_all()[0].text == "老用户行"
