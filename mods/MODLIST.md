@@ -33,7 +33,7 @@
 | 序 | Mod | 核心定位 | 内核前置 | 专属文档 |
 | :--- | :--- | :--- | :--- | :--- |
 | 8 | **`routine_keeper`** | 托付即守约的准点单次提醒 + 预制详尽词表防智障的周期习惯守护（独立不耦合 `mind_spark`） | C6a（CC-03/06/07/11）+ C6b（CC-04） | [DESIGN](./routine_keeper/DESIGN.md) · [LINKAGE](./routine_keeper/LINKAGE.md) · [CORE](./routine_keeper/CORE_CHANGES.md) |
-| 9 | **`shared_shelf`** | 夜间预制精炼词条与常用别名、白天经 CC-11 规则匹配直接拼接的共同书影音游架 | 依赖 `night_digest` + C6a（CC-03/11） | [DESIGN](./shared_shelf/DESIGN.md) · [LINKAGE](./shared_shelf/LINKAGE.md) |
+| 9 | **`shared_shelf`** · ✅ 代码已交付 | 夜间预制精炼词条与常用别名、白天经 CC-11 规则匹配直接拼接的共同书影音游架。**M9 代码已交付（提交号待合入后回填），但生产自动挂卡仍需外部装配，不得视为已联通；真实节奏与真实模型效果联调未跑** | 依赖 `night_digest` + C6a（CC-03/11；自动建表运行期仍需 `night_digest` 启用并完成挂卡装配） | [DESIGN](./shared_shelf/DESIGN.md) · [LINKAGE](./shared_shelf/LINKAGE.md) |
 | 10 | **`web_surfer`** | 可配关心方向 + 总结线索极低频自发联网冲浪，严选去重递交 `mind_spark` 或进短期顺嘴池 | C6a（CC-03/06/07/11）+ C6c（CC-08） | [DESIGN](./web_surfer/DESIGN.md) · [LINKAGE](./web_surfer/LINKAGE.md) · [CORE](./web_surfer/CORE_CHANGES.md) |
 
 ### 第四梯队：v0.3 多模态与内容代读（1 个）
@@ -43,6 +43,8 @@
 | 11 | **`link_reader`** | 专注 URL、视频与长文档代读（读不到坦诚不装懂，不污染个人记忆；部分能力待 v0.3 细化） | v0.3 C3 + C4'（CC-10）+ C6a（CC-03/11）+ 网络出口审批 | [DESIGN](./link_reader/DESIGN.md) · [LINKAGE](./link_reader/LINKAGE.md) · [CORE](./link_reader/CORE_CHANGES.md) |
 
 > **`life_calendar` M8-B 交付口径（2026-12-17）**：代码侧已闭环（任务卡 `digest_card` / 回传核验 `digest_bridge` / 自动账本 `auto_events` + 手动清单合并，含幂等、手动优先冲突裁决、提取失败静默降级）。**生产环境仍不会自动挂卡**：宿主未提供 `bind_digest_card` 钩子，而本 Mod 按红线不 import 兄弟 mod，需外部装配方显式调用 `life_calendar.bind_digest_card(night_digest.register_digest_card)`；单测中的 Fake 注册回调与测试侧显式装配（`tests/test_mod_life_calendar_digest_contract.py`）仅验证公开契约兼容，不代表宿主已自动挂载。真实节奏联调（`DEV_ORDER.md` §五 第 5 项）与真实模型效果验证均未执行。详见 [DEV_ORDER.md](./DEV_ORDER.md) §四「M8-B 交付状态与遗留缺口」。
+
+> **`shared_shelf` M9 交付口径（2026-12-17）**：代码侧已闭环（书架层增量覆盖与确定性淘汰、别名归一化与全局唯一、零虚构词条护栏、CC-11 精准路 / 盘点路规则注册与热更新、只注入命中少数条目的动态块、`on_night_digest_done` 回传核验、`/shelf` 管理员子命令，含默认关闭零变更与静默降级单测）。**生产环境仍不会自动挂卡**：宿主未提供通用挂卡钩子，而本 Mod 按红线不 import 兄弟 mod，需外部装配方显式调用 `shared_shelf.bind_digest_card(night_digest.register_digest_card)`；单测中的 Fake 注册回调与测试侧显式装配仅验证公开契约兼容。立即触发夜间提取请用 `/night_digest run`。真实节奏联调（`DEV_ORDER.md` §五 第 5 / 7 项）与真实模型效果验证均未执行。详见 [DEV_ORDER.md](./DEV_ORDER.md) §四「M9 交付状态与遗留缺口」。
 
 ---
 
