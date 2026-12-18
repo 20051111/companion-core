@@ -25,7 +25,7 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.async_worker import AsyncWorker
+from app.async_worker import AsyncWorker as _AsyncWorker
 from app.capabilities import MEDIA_DESCRIBE, declared_capabilities
 from app.config import Config, ConfigError, LoggingCfg, find_repo_root, load_config
 from app.context_builder import ContextBuildError, ContextBuilder, format_local_time
@@ -994,6 +994,18 @@ def _configure_logging(cfg: LoggingCfg) -> None:
     for name in list(logging.root.manager.loggerDict):
         if name.startswith(NOISY_LOG_PREFIXES):
             logging.getLogger(name).setLevel(logging.WARNING)
+
+
+def _bind_profile_backup(core: CompanionCore, worker: _AsyncWorker) -> None:
+    if v8_enabled(core.config):
+        core.pager.bind_profile_backup(worker._commit_memory)
+
+
+def AsyncWorker(core: CompanionCore, **kwargs) -> _AsyncWorker:
+    """Bind the CLI worker's backup callback before the worker starts."""
+    worker = _AsyncWorker(core, **kwargs)
+    _bind_profile_backup(core, worker)
+    return worker
 
 
 def _start_purify_drain_timer(pager: MemoryPager) -> threading.Event:

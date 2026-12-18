@@ -8,7 +8,7 @@ if not __package__:
 
 from app.adapters.qq_gateway import QQGateway
 from app.async_worker import AsyncWorker
-from app.cli_chat import _configure_logging, build_core
+from app.cli_chat import _bind_profile_backup, _configure_logging, build_core
 from app.config import ConfigError, load_config
 from app.context_builder import ContextBuildError
 from app.core import CoreError
@@ -33,6 +33,7 @@ def main() -> int:
             is_busy = getattr(getattr(gateway, "coordinator", None), "is_busy", None)
             digest_stop = start_idle_digest(core, is_busy=is_busy)
             worker = AsyncWorker(core, is_busy=is_busy)
+            _bind_profile_backup(core, worker)
             rc = 0
             try:
                 worker.start()
