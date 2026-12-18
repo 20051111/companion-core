@@ -577,5 +577,3 @@ def test_module_calls_perform_no_filesystem_writes(tmp_path):
     net_explore_workdir(str(tmp_path))
     build_net_client_params(backend=_backend(workdir=str(tmp_path)), models=_models())
     assert list(tmp_path.iterdir()) == []
-    assert not hasattr(net_explore, "socket")
-    assert not hasattr(net_explore, "urllib_request")

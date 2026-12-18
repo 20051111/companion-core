@@ -35,7 +35,7 @@ def test_url_delegate_through_worker_and_chat(build, env, monkeypatch, outcome):
     mod.delegate_url_read_request = Mock(return_value=(URL,))
     mod.dynamic_blocks = lambda turn: ("原有动态材料",)
     body = "  " if outcome == "empty" else "正文 <节选>"
-    env.client.return_value.chat.return_value = json.dumps([dict(url=URL, body=body, summary="不要注入摘要")])
+    env.url_client.return_value.chat.return_value = json.dumps([dict(url=URL, body=body, summary="不要注入摘要")])
     suspended = Event()
     save = core.store.set_state
 
@@ -54,7 +54,8 @@ def test_url_delegate_through_worker_and_chat(build, env, monkeypatch, outcome):
         env.queue.submit.assert_called_once()
         turn = mod.delegate_url_read_request.call_args.args[0]
         assert (turn.msg_ids, turn.text) == ((1,), TEXT)
-        assert env.client.call_args.kwargs["json_schema"] == net.URL_BODY_SCHEMA
+        assert env.client.call_count == 0
+        assert env.url_client.call_args.kwargs["timeout_seconds"] == 60
         users = [("user", TEXT)]
         if outcome != "timeout":
             assert _rows(core) == users
@@ -64,11 +65,11 @@ def test_url_delegate_through_worker_and_chat(build, env, monkeypatch, outcome):
             env.queue.run_next()
         coordinator.barrier()
         if outcome == "timeout":
-            env.client.return_value.chat.assert_not_called()
+            env.url_client.return_value.chat.assert_not_called()
             env.queue.run_next()  # 迟到的正文不能补发一轮。
             coordinator.barrier()
 
-    request = env.client.return_value.chat.call_args.kwargs
+    request = env.url_client.return_value.chat.call_args.kwargs
     assert request["system_instruction"] == net.URL_BODY_SYSTEM_INSTRUCTION
     assert URL in request["user_text"]
     assert _rows(core) == users + [("assistant", "ok")]

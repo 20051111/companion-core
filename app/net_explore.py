@@ -36,15 +36,22 @@
 
 from __future__ import annotations
 
+import html
 import ipaddress
+import json
 import math
+import re
+import socket
 import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, NamedTuple
-from urllib.parse import urlsplit
+from urllib import request as urllib_request
+from urllib.error import HTTPError, URLError
+from urllib.parse import urljoin, urlsplit
 
 from app.agy_schema import validate_agy_schema
 
@@ -76,10 +83,12 @@ __all__ = [
     "NetExploreError",
     "NetExplorePrompt",
     "NetExploreLimiter",
+    "UrlBodyClient",
     "build_net_explore_prompt",
     "normalize_net_results",
     "net_explore_workdir",
     "build_net_client_params",
+    "fetch_url_body",
 ]
 
 
@@ -110,6 +119,17 @@ MAX_TITLE_CHARS = 120
 MAX_SUMMARY_CHARS = 400
 MAX_URL_CHARS = 500
 MAX_RELEVANCE_CHARS = 120
+
+#: 宿主直接只读抓取网页正文时的字节上限与最大重定向跳数。
+MAX_FETCH_BYTES = 2 * 1024 * 1024
+MAX_FETCH_REDIRECTS = 5
+_FETCH_USER_AGENT = "CompanionCore-UrlBody/1.0 (+read-only)"
+_SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template"})
+_BLOCK_TAGS = frozenset({
+    "p", "div", "section", "article", "header", "footer", "main", "aside", "nav",
+    "h1", "h2", "h3", "h4", "h5", "h6", "li", "tr", "br", "hr", "pre", "blockquote",
+})
+_UNTRUSTED_RE = re.compile(r"<untrusted_query>\s*(.*?)\s*</untrusted_query>", re.DOTALL)
 
 #: 结果槽位名（``AgyCliClient(result_key=...)``）。
 NET_EXPLORE_RESULT_KEY = "results"
@@ -635,3 +655,212 @@ def build_net_client_params(*, backend: Any, models: Any, mode: str = "search") 
         "settings": NET_EXPLORE_SETTINGS,
         "result_key": NET_EXPLORE_RESULT_KEY,
     }
+
+
+# --------------------------------------------------------------------------- 宿主受控只读 URL 正文抓取
+#
+# 背景（2026-12-19 真机实测 agy 1.5.29）：
+# * ``mode="search"`` 的 ``search_web`` + ``--json-schema`` + ``request-review`` 已端到端跑通；
+# * 但当前 agy 会话**未挂载** ``read_url_content`` 工具（仅 ``search_web``），导致 ``mode="url_body"``
+#   依赖 agy 工具时恒返回空数组。故 ``url_body`` 由宿主 Python 直接做受控只读 HTTP(S) 抓取正文。
+
+
+class _TextExtractor(HTMLParser):
+    """把 HTML 提取为可读纯文本，跳过 script/style/noscript/svg/template。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        low = tag.lower()
+        if low in _SKIP_TAGS:
+            self._skip_depth += 1
+        elif self._skip_depth == 0 and low in _BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        low = tag.lower()
+        if low in _SKIP_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+        elif self._skip_depth == 0 and low in _BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data:
+            self._parts.append(data)
+
+    def get_text(self) -> str:
+        return "".join(self._parts)
+
+
+def _resolve_public_ips(hostname: str, *, resolver: Callable[..., list[Any]] | None = None) -> bool:
+    """确认域名解析出的所有 IP 均非内网 / 环回 / 链路本地 / 保留地址。"""
+    lookup = socket.getaddrinfo if resolver is None else resolver
+    try:
+        infos = lookup(hostname, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            sockaddr = info[4]
+            ip_str = sockaddr[0] if isinstance(sockaddr, tuple) and sockaddr else ""
+        except (IndexError, TypeError):
+            return False
+        if not isinstance(ip_str, str) or _host_is_blocked(ip_str):
+            return False
+    return True
+
+
+def _extract_body_text(raw: bytes, content_type: str, charset: str | None) -> str:
+    """解码响应字节并抽取可读正文；仅接受文本 / HTML / JSON / XML。"""
+    ctype = content_type.split(";", 1)[0].strip().lower()
+    if ctype and not (
+        ctype.startswith("text/")
+        or ctype in ("application/json", "application/xml", "application/xhtml+xml")
+    ):
+        return ""
+    encoding = (charset or "").strip() or "utf-8"
+    try:
+        text = raw.decode(encoding, errors="replace")
+    except LookupError:
+        text = raw.decode("utf-8", errors="replace")
+    if "html" in ctype or (not ctype and "<html" in text[:1024].lower()):
+        parser = _TextExtractor()
+        try:
+            parser.feed(text)
+            parser.close()
+        except Exception:
+            return ""
+        text = parser.get_text()
+    # 折叠连续空白并保留单空格，剥离控制字符，截断到 MAX_BODY_CHARS。
+    cleaned = _clean_field(re.sub(r"\s+", " ", text), MAX_BODY_CHARS)
+    return cleaned or ""
+
+
+class _NoRedirectHandler(urllib_request.HTTPRedirectHandler):
+    """禁止 urllib 自动跳转，由 fetch_url_body 逐跳校验目标 URL 与 DNS。"""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+def fetch_url_body(
+    url: str,
+    *,
+    timeout_seconds: float = MAX_TIMEOUT_SECONDS,
+    resolver: Callable[..., list[Any]] | None = None,
+    opener: Any | None = None,
+) -> str:
+    """受控只读抓取单个 HTTP(S) URL 的可读正文；任何拦截或失败返回空字符串。"""
+    current = _clean_url(url, MAX_URL_BODY_QUERY_CHARS)
+    if current is None:
+        return ""
+    timeout = max(1.0, min(float(timeout_seconds), float(MAX_TIMEOUT_SECONDS)))
+    http_opener = (
+        urllib_request.build_opener(_NoRedirectHandler())
+        if opener is None
+        else opener
+    )
+    for _ in range(MAX_FETCH_REDIRECTS + 1):
+        hostname = urlsplit(current).hostname
+        if not isinstance(hostname, str) or _host_is_blocked(hostname):
+            return ""
+        if not _resolve_public_ips(hostname, resolver=resolver):
+            return ""
+        req = urllib_request.Request(
+            current,
+            headers={
+                "User-Agent": _FETCH_USER_AGENT,
+                "Accept": "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.1",
+            },
+            method="GET",
+        )
+        try:
+            with http_opener.open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", None)
+                if status is None:
+                    status = resp.getcode()
+                headers = resp.headers
+                if status in (301, 302, 303, 307, 308):
+                    location = headers.get("Location") if headers is not None else None
+                    if not isinstance(location, str) or not location.strip():
+                        return ""
+                    nxt = _clean_url(urljoin(current, location.strip()), MAX_URL_BODY_QUERY_CHARS)
+                    if nxt is None:
+                        return ""
+                    current = nxt
+                    continue
+                if not isinstance(status, int) or not 200 <= status < 300:
+                    return ""
+                raw = resp.read(MAX_FETCH_BYTES + 1)
+                if not isinstance(raw, (bytes, bytearray)):
+                    return ""
+                raw_bytes = bytes(raw[:MAX_FETCH_BYTES])
+                content_type = ""
+                charset: str | None = None
+                if headers is not None:
+                    content_type = str(headers.get("Content-Type") or "")
+                    get_charset = getattr(headers, "get_content_charset", None)
+                    if callable(get_charset):
+                        charset = get_charset()
+                return _extract_body_text(raw_bytes, content_type, charset)
+        except HTTPError as exc:
+            if exc.code in (301, 302, 303, 307, 308):
+                location = exc.headers.get("Location") if exc.headers is not None else None
+                if not isinstance(location, str) or not location.strip():
+                    return ""
+                nxt = _clean_url(urljoin(current, location.strip()), MAX_URL_BODY_QUERY_CHARS)
+                if nxt is None:
+                    return ""
+                current = nxt
+                continue
+            return ""
+        except (URLError, OSError, TimeoutError, ValueError):
+            return ""
+    return ""
+
+
+def _extract_url_from_user_text(user_text: str) -> str | None:
+    if not isinstance(user_text, str):
+        return None
+    match = _UNTRUSTED_RE.search(user_text)
+    if match is None:
+        return None
+    return html.unescape(match.group(1)).strip()
+
+
+class UrlBodyClient:
+    """实现 ``ChatClient`` 协议的宿主受控只读 URL 正文抓取器（不依赖 agy read_url_content）。"""
+
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = MAX_TIMEOUT_SECONDS,
+        resolver: Callable[..., list[Any]] | None = None,
+        opener: Any | None = None,
+    ) -> None:
+        self._timeout_seconds = max(1.0, min(float(timeout_seconds), float(MAX_TIMEOUT_SECONDS)))
+        self._resolver = resolver
+        self._opener = opener
+
+    def chat(self, *, system_instruction: str, history: list[dict], user_text: str) -> str:
+        url = _extract_url_from_user_text(user_text)
+        if not url:
+            return json.dumps({NET_EXPLORE_RESULT_KEY: []}, ensure_ascii=False)
+        body = fetch_url_body(
+            url,
+            timeout_seconds=self._timeout_seconds,
+            resolver=self._resolver,
+            opener=self._opener,
+        )
+        if not body:
+            return json.dumps({NET_EXPLORE_RESULT_KEY: []}, ensure_ascii=False)
+        return json.dumps(
+            {NET_EXPLORE_RESULT_KEY: [{"url": url, "body": body}]},
+            ensure_ascii=False,
+        )

@@ -142,7 +142,7 @@ def test_real_delegate_injects_body_or_host_placeholder(build, reader, env, outc
     core = build(media_enabled=False)
     core.config = replace(core.config, mod_host=replace(core.config.mod_host, url_body_enabled=True))
     body = "  " if outcome == "empty" else "离线正文<节选>"
-    env.client.return_value.chat.return_value = json.dumps([dict(url=URL, body=body)])
+    env.url_client.return_value.chat.return_value = json.dumps([dict(url=URL, body=body)])
 
     def submit(callback, *, priority, timeout):
         if outcome == "rejected":
@@ -170,11 +170,11 @@ def test_real_delegate_injects_body_or_host_placeholder(build, reader, env, outc
         assert (future is None) == (outcome == "rejected")
         assert reader.delegate_url_read_request(TurnInfo((2,), "刚才那篇呢？", 124)) == ()
 
-    assert env.client.call_args_list[0].kwargs["json_schema"] == net.URL_BODY_SCHEMA
+    assert env.url_client.call_args_list[0].kwargs["timeout_seconds"] == 60
     if outcome == "rejected":
-        env.client.return_value.chat.assert_not_called()
+        env.url_client.return_value.chat.assert_not_called()
     else:
-        request = env.client.return_value.chat.call_args_list[0].kwargs
+        request = env.url_client.return_value.chat.call_args_list[0].kwargs
         assert request["system_instruction"] == net.URL_BODY_SYSTEM_INSTRUCTION
         assert URL in request["user_text"]
     assert _rows(core) == [("user", TEXT), ("assistant", "ok")]

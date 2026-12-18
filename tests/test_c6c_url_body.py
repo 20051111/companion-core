@@ -92,6 +92,82 @@ def test_client_mode_only_switches_schema(tmp_path):
 def test_no_silent_fallback_to_search():
     with pytest.raises(net.NetExploreError):
         net.build_net_explore_prompt("普通检索主题", mode="url_body")
+
+
+class _FakeHeaders(dict):
+    def get_content_charset(self):
+        return self.get("_charset")
+
+
+class _FakeResponse:
+    def __init__(self, body: bytes, status: int = 200, headers: dict | None = None):
+        self._body = body
+        self.status = status
+        self.headers = _FakeHeaders(headers or {"Content-Type": "text/html; charset=utf-8"})
+
+    def read(self, n: int = -1) -> bytes:
+        return self._body if n < 0 else self._body[:n]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def _public_dns(host, port, type=0):
+    return [(0, 0, 0, "", ("93.184.216.34", 0))]
+
+
+def _private_dns(host, port, type=0):
+    return [(0, 0, 0, "", ("127.0.0.1", 0))]
+
+
+def test_url_body_client_extracts_html_text_and_filters_scripts():
+    html_bytes = (
+        "<html><head><title>Example</title><style>body{color:red}</style></head>"
+        "<body><h1>Hello</h1><script>alert(1)</script><p>World &amp; friends</p></body></html>"
+    ).encode("utf-8")
+    opener = SimpleNamespace(open=lambda req, timeout: _FakeResponse(html_bytes))
+    client = net.UrlBodyClient(timeout_seconds=10, resolver=_public_dns, opener=opener)
+    prompt = net.build_net_explore_prompt(URL, mode="url_body")
+    raw = client.chat(system_instruction=prompt.system_instruction, history=[], user_text=prompt.user_text)
+    rows = net.normalize_net_results(__import__("json").loads(raw), mode="url_body")
+    assert rows == [{"url": URL, "body": "Example Hello World & friends"}]
+
+
+def test_url_body_client_blocks_private_dns_and_bad_redirects():
+    called = []
+    opener = SimpleNamespace(open=lambda req, timeout: called.append(req.full_url) or _FakeResponse(b"ok"))
+    client = net.UrlBodyClient(timeout_seconds=10, resolver=_private_dns, opener=opener)
+    prompt = net.build_net_explore_prompt(URL, mode="url_body")
+    raw = client.chat(system_instruction=prompt.system_instruction, history=[], user_text=prompt.user_text)
+    assert raw == '{"results": []}'
+    assert called == []
+
+    # 302 重定向到内网 IP 必须拦截
+    def redirect_opener_fn(req, timeout):
+        return _FakeResponse(b"", status=302, headers={"Location": "http://127.0.0.1/secret"})
+
+    redirect_client = net.UrlBodyClient(
+        timeout_seconds=10,
+        resolver=_public_dns,
+        opener=SimpleNamespace(open=redirect_opener_fn),
+    )
+    assert redirect_client.chat(
+        system_instruction=prompt.system_instruction, history=[], user_text=prompt.user_text
+    ) == '{"results": []}'
+
+
+def test_url_body_client_skips_binary_content_type():
+    opener = SimpleNamespace(
+        open=lambda req, timeout: _FakeResponse(b"\x89PNG", headers={"Content-Type": "image/png"})
+    )
+    client = net.UrlBodyClient(timeout_seconds=10, resolver=_public_dns, opener=opener)
+    prompt = net.build_net_explore_prompt(URL, mode="url_body")
+    assert client.chat(
+        system_instruction=prompt.system_instruction, history=[], user_text=prompt.user_text
+    ) == '{"results": []}'
     with pytest.raises(net.NetExploreError):
         net.build_net_explore_prompt(URL, mode="unknown")
     with pytest.raises(net.NetExploreError):
