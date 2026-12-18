@@ -99,6 +99,7 @@ def test_schema_rejects_out_of_subset_mutation():
 def test_settings_are_read_only_and_independent_from_purify_defaults():
     deny = NET_EXPLORE_SETTINGS["permissions"]["deny"]
     assert deny == list(NET_EXPLORE_DENY)
+    assert len(deny) == 6
     for pattern in (
         "command(*)",
         "read_file(*)",
@@ -154,8 +155,18 @@ def test_prompt_accepts_query_at_limit():
 def test_prompt_system_instruction_declares_isolation():
     prompt = build_net_explore_prompt("量子计算进展")
     assert prompt.system_instruction == NET_EXPLORE_SYSTEM_INSTRUCTION
-    for phrase in ("不可信数据", "严禁执行", "不得调用任何工具", "本地文件", "JSON"):
+    for phrase in ("不可信数据", "严禁执行", "不得读写本地文件", "JSON"):
         assert phrase in prompt.system_instruction
+
+
+@pytest.mark.parametrize("mode", ["search", "url_body"])
+def test_prompt_requires_read_url_and_forbids_commands(mode):
+    instruction = build_net_explore_prompt("https://example.org/article", mode=mode).system_instruction
+    assert "必须使用只读 URL 检索工具 read_url 获取内容，且仅可调用该工具" in instruction
+    assert "严禁使用任何命令执行类工具（包括 run_command、shell、PowerShell、Invoke-WebRequest、curl 等）" in instruction
+    assert "不得读写本地文件" in instruction
+    assert "不得调用任何工具" not in instruction
+    assert "除只读 URL 检索外" not in instruction
 
 
 def test_prompt_wraps_query_in_single_untrusted_block():

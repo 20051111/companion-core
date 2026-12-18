@@ -889,11 +889,62 @@ def mod_config_path(tmp_path, example_yaml_path, monkeypatch):
     def write(**mod_host):
         cfg.pop("mod_host", None)
         if mod_host:
-            cfg["mod_host"] = mod_host
+            cfg["mod_host"] = dict(mod_host)
+        # The loader resolves a relative ``mod_host.config_dir`` against the real project root,
+        # so a real (non-example) declaration on the machine would leak into these offline tests.
+        # Always pin an absolute, tmp-isolated directory -- for the no-argument case as well.
+        cfg.setdefault("mod_host", {})["config_dir"] = str(tmp_path / "config" / "mods")
         path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
         return path
 
     return write
+
+
+def test_mod_config_path_isolates_declarations_from_simulated_project_root(
+    mod_config_path, tmp_path, monkeypatch, caplog,
+):
+    """Even with a real declaration present under a simulated project root, none is read."""
+    from pathlib import Path
+
+    from app import mod_host as mod_host_module
+
+    fake_root = tmp_path / "fake_project"
+    real_declarations = fake_root / "config" / "mods"
+    real_declarations.mkdir(parents=True)
+    (fake_root / "ARCHITECTURE.md").write_text("stub", encoding="utf-8")
+    (fake_root / "config.example.yaml").write_text("stub", encoding="utf-8")
+    (real_declarations / "leak.yaml").write_text(
+        yaml.safe_dump({"enabled": True, "module": "mods.leak"}), encoding="utf-8",
+    )
+    monkeypatch.setattr("app.config.find_repo_root", lambda *args, **kwargs: fake_root)
+
+    inspected = []
+    original_declaration = mod_host_module._declaration
+
+    def spy(name, path):
+        inspected.append(Path(path).resolve())
+        return original_declaration(name, path)
+
+    monkeypatch.setattr(mod_host_module, "_declaration", spy)
+
+    isolated_dir = tmp_path / "config" / "mods"
+    path = mod_config_path(enabled=True)
+    core = cli_chat.build_core(path, embedder=FakeEmbedder(8))
+    with core.store:
+        assert Path(core.config.mod_host.config_dir) == isolated_dir
+        assert core.mod_host.mods() == {}
+        assert inspected == []
+        assert not [record for record in caplog.records if "leak" in record.getMessage()]
+
+    # Control: the spy really observes declaration reads, and the simulated file is a valid one.
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+    cfg["mod_host"]["config_dir"] = str(real_declarations)
+    control_path = tmp_path / "control.yaml"
+    control_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    inspected.clear()
+    control = cli_chat.build_core(control_path, embedder=FakeEmbedder(8))
+    with control.store:
+        assert [item.name for item in inspected] == ["leak.yaml"]
 
 
 def test_build_core_disabled_mod_host_passes_no_hooks(mod_config_path, monkeypatch, caplog):
