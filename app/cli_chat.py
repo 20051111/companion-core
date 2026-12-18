@@ -44,7 +44,10 @@ from app.store import Store, StoreError
 from app.command_names import RESERVED_COMMAND_NAMES
 from app.commands import CommandRegistry, build_default_registry as _build_default_registry
 from app.snapshot import SnapshotError, SnapshotMetadata, SnapshotService, load_snapshot_config
-from app.prompts import PURIFY_AGY_TAIL, PURIFY_INSTRUCTION
+from app.prompts import (
+    PURIFY_AGY_TAIL, PURIFY_INSTRUCTION, PURIFY_V8_AGY_TAIL, PURIFY_V8_INSTRUCTION, PURIFY_V8_JSON_SCHEMA,
+)
+from app.purify_v8 import v8_enabled
 
 logger = logging.getLogger(__name__)
 _interactive = False
@@ -64,6 +67,15 @@ def _now() -> int:
 
 def _alert(message: str) -> None:
     logger.warning("提纯积压告警：%s", message)
+
+
+def _purify_instruction_for(config) -> str:
+    """The purify instruction actually in use.
+
+    C7: v8 is opt-in and agy-only, so the closed state (and every OpenAI purify backend)
+    keeps returning the legacy instruction object unchanged.
+    """
+    return PURIFY_V8_INSTRUCTION if v8_enabled(config) else PURIFY_INSTRUCTION
 
 
 class _CoreView:
@@ -157,13 +169,25 @@ def build_core(
             thinking_effort=cfg.models.main_chat_thinking_effort,
             reasoning_debug=cfg.logging.reasoning_debug,
         )
+    # C7: the v8 three-route contract is opt-in and agy-only. The closed state keeps the
+    # legacy construction call verbatim (same keywords, same tail, no schema keyword at all).
+    purify_v8 = v8_enabled(cfg)
+    purify_instruction = _purify_instruction_for(cfg)
     if cfg.purify_backend.kind == "agy_cli":
-        purify_client = AgyCliClient(
-            command=cfg.purify_backend.command, model=cfg.models.fast_worker_a,
-            effort=cfg.models.fast_worker_a_effort, workdir=cfg.purify_backend.workdir,
-            timeout_seconds=cfg.purify_backend.timeout_seconds, print_timeout=cfg.purify_backend.print_timeout,
-            tail=PURIFY_AGY_TAIL,
-        )
+        if purify_v8:
+            purify_client = AgyCliClient(
+                command=cfg.purify_backend.command, model=cfg.models.fast_worker_a,
+                effort=cfg.models.fast_worker_a_effort, workdir=cfg.purify_backend.workdir,
+                timeout_seconds=cfg.purify_backend.timeout_seconds, print_timeout=cfg.purify_backend.print_timeout,
+                json_schema=PURIFY_V8_JSON_SCHEMA, tail=PURIFY_V8_AGY_TAIL,
+            )
+        else:
+            purify_client = AgyCliClient(
+                command=cfg.purify_backend.command, model=cfg.models.fast_worker_a,
+                effort=cfg.models.fast_worker_a_effort, workdir=cfg.purify_backend.workdir,
+                timeout_seconds=cfg.purify_backend.timeout_seconds, print_timeout=cfg.purify_backend.print_timeout,
+                tail=PURIFY_AGY_TAIL,
+            )
     else:  # Explicitly configured "openai" backend, not a fallback.
         purify_client = OpenAICompatClient(
             api_key=cfg.api_keys.glm, model=cfg.models.fast_worker_a,
@@ -215,7 +239,7 @@ def build_core(
         descriptions_kwargs = {"descriptions": media_descriptions} if media_descriptions is not None else {}
         pager = MemoryPager(
             raw_log=raw_log, store=store, embedder=embedder, client=purify_client,
-            config=cfg, clock=_now, purify_instruction=PURIFY_INSTRUCTION,
+            config=cfg, clock=_now, purify_instruction=purify_instruction,
             alert_callback=_alert, probe=None, media_library=media_library,
             **descriptions_kwargs,
         )
@@ -251,7 +275,7 @@ def build_snapshot_service(core: CompanionCore, repo_root: str | Path) -> Snapsh
             timezone=cfg.timezone,
             models={name: getattr(cfg.models, name) for name in ("main_chat", "fast_worker_a", "fast_worker_b", "embedding")},
             window={name: getattr(cfg.window, name) for name in ("hard_limit_tokens", "evict_target_tokens")},
-            purify_instruction_sha=hashlib.sha256(PURIFY_INSTRUCTION.encode("utf-8")).hexdigest()[:12],
+            purify_instruction_sha=hashlib.sha256(_purify_instruction_for(cfg).encode("utf-8")).hexdigest()[:12],
             active_cursor_id=core.store.get_active_cursor(),
             retrieval={name: getattr(cfg.retrieval, name) for name in (
                 "sim_threshold", "top_k_recent", "top_k_far", "anchor_threshold",
