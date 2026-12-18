@@ -5,10 +5,9 @@
 
 四个切面：
 
-1. ``app.llm._AGY_DEFAULT_SETTINGS`` 与基线**逐字一致**（仍全量禁网、禁工具），且
-   ``app.net_explore.NET_EXPLORE_SETTINGS`` 与之**不同对象、不同内容**，同时仍显式拒绝
-   ``command(*)`` / ``read_file(*)`` / ``write_file(*)`` / ``execute_url(*)`` / ``mcp(*)`` /
-   ``unsandboxed(*)``；
+1. ``app.llm._AGY_DEFAULT_SETTINGS`` 与部署脚本和基线**逐字一致**（仅允许 finish），且
+   ``app.net_explore.NET_EXPLORE_SETTINGS`` 与之**不同对象、不同内容**，仅额外开放
+   ``read_url_content`` 和 ``search_web``，保留 ``unsandboxed(*)`` 等兜底；
 2. ``mod_host.background_client`` / ``background_task_client`` / ``_task_client_factory`` /
    ``_bind_fast_worker`` 构造出来的客户端 settings **恒为默认禁网设置**，绝不出现联网 settings，
    且它们的 workdir 与联网专用子目录互不覆盖；
@@ -38,19 +37,41 @@ _WAIT = 10.0
 
 # --------------------------------------------------------------------------- 基线（逐字）
 
+# 2026-12-19 真机 init.tools，独立于生产权限常量。
+_PROBE_TOOLS = """
+    read_url_content search_web open_browser_url read_browser_page execute_browser_javascript
+    browser_click_element browser_drag_pixel_to_pixel browser_get_dom browser_get_network_request
+    browser_input browser_list_network_requests browser_mouse_down browser_mouse_up browser_move_mouse
+    browser_press_key browser_refresh_page browser_resize_window browser_scroll browser_scroll_dom
+    browser_select_option browser_subagent capture_browser_console_logs capture_browser_screenshot
+    click_browser_pixel list_browser_pages run_command command_status send_command_input
+    view_file write_to_file replace_file_content multi_replace_file_content sed_file list_dir
+    grep_search find_by_name notebook_edit notebook_execution read_resource list_resources call_mcp_tool
+    schedule manage_task manage_inbox send_message search_marketplace generate_image delete_knowledge
+    define_subagent invoke_subagent manage_subagents run_workflow list_plugin_accounts ask_permission
+    ask_custom_permission ask_question list_permissions finish wait wait_5_seconds
+""".split()
+_NET_ALLOWED = {"read_url_content", "search_web", "finish"}
+
+
+def _allowed_probe_tools(deny):
+    return {name for name in _PROBE_TOOLS if f"{name}(*)" not in deny}
+
+
 #: 提纯 / 摘要 / 后台任务通道的默认 settings 基线。任何改动都会让本文件变红。
 _BASELINE_AGY_SETTINGS = {
     "permissions": {
         "deny": [
             "command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)",
             "mcp(*)", "unsandboxed(*)",
+            *(f"{name}(*)" for name in _PROBE_TOOLS if name != "finish"),
         ],
     },
     "toolPermission": "strict",
     "disableSlashCommands": True,
 }
 
-#: 联网通道必须继续显式拒绝的能力（只读 URL 检索之外的一切）。
+#: 联网通道保留旧兜底，并拒绝除正文、检索和收尾以外的全部真机工具。
 _REQUIRED_NET_DENY = (
     "command(*)",
     "read_file(*)",
@@ -58,6 +79,7 @@ _REQUIRED_NET_DENY = (
     "execute_url(*)",
     "mcp(*)",
     "unsandboxed(*)",
+    *(f"{name}(*)" for name in _PROBE_TOOLS if name not in _NET_ALLOWED),
 )
 
 _ITEM = {"title": "标题", "summary": "摘要", "url": "https://example.com/a", "relevance": "高"}
@@ -238,14 +260,24 @@ def test_default_agy_settings_match_the_baseline_verbatim():
     )
     permissions = llm._AGY_DEFAULT_SETTINGS["permissions"]
     assert set(permissions) == {"deny"}
-    assert permissions["deny"] == [
-        "command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)",
-        "mcp(*)", "unsandboxed(*)",
-    ]
-    # 默认通道连只读 URL 检索都是拒绝的：全量禁网、禁工具。
+    assert permissions["deny"] == _BASELINE_AGY_SETTINGS["permissions"]["deny"]
+    assert _allowed_probe_tools(permissions["deny"]) == {"finish"}
+    # 默认通道连只读 URL 检索都是拒绝的。
     assert "read_url(*)" in permissions["deny"]
     assert llm._AGY_DEFAULT_SETTINGS["toolPermission"] == "strict"
     assert llm._AGY_DEFAULT_SETTINGS["disableSlashCommands"] is True
+
+
+def test_windows_deploy_check_uses_default_agy_settings():
+    script = Path(__file__).resolve().parents[1] / "deploy/windows/agy_deploy_check.ps1"
+    assignments = [
+        line.partition("=")[2].strip()
+        for line in script.read_text(encoding="utf-8-sig").splitlines()
+        if line.partition("=")[0].strip() == "$denySettings"
+    ]
+    (literal,) = assignments
+    assert literal.startswith("'") and literal.endswith("'")
+    assert json.loads(literal[1:-1]) == llm._AGY_DEFAULT_SETTINGS == _BASELINE_AGY_SETTINGS
 
 
 def test_net_explore_settings_are_a_different_object_with_no_shared_state():
@@ -268,10 +300,14 @@ def test_net_explore_settings_still_deny_every_dangerous_capability():
         assert capability in deny
     assert settings["toolPermission"] == "strict"
     assert settings["disableSlashCommands"] is True
-    # 唯一的只读能力：read_url(*) 刻意不在 deny 列表里。
+    assert len(deny) == len(_REQUIRED_NET_DENY)
+    assert set(net_explore.NET_EXPLORE_ALLOWED_TOOLS) == _NET_ALLOWED
+    assert _allowed_probe_tools(deny) == _NET_ALLOWED
     assert "read_url(*)" not in deny
-    # 联网 deny 清单是默认 deny 清单去掉 read_url(*) 的子集：没有任何能力被额外放开。
-    assert set(deny) == set(_BASELINE_AGY_SETTINGS["permissions"]["deny"]) - {"read_url(*)"}
+    # 除旧占位名外，只有两个真实只读工具从默认 deny 中移除。
+    assert set(deny) == set(_BASELINE_AGY_SETTINGS["permissions"]["deny"]) - {
+        "read_url(*)", "read_url_content(*)", "search_web(*)",
+    }
 
 
 def test_net_explore_module_never_touches_the_default_settings_object():

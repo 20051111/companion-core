@@ -6,11 +6,14 @@
 
 设计要点：
 
-* :data:`NET_EXPLORE_SETTINGS` —— 联网客户端专用的**独立** settings：只保留只读 URL 检索，
-  显式 deny ``command(*)`` / ``read_file(*)`` / ``write_file(*)`` / ``execute_url(*)`` /
-  ``mcp(*)`` / ``unsandboxed(*)``，``toolPermission="strict"``、``disableSlashCommands=True``。
-  **本模块绝不复制、引用或修改** ``app.llm._AGY_DEFAULT_SETTINGS``（提纯 / 摘要通道的禁网边界
-  因此逐字节不变）；``read_url(*)`` 刻意不在 deny 列表中，这是本通道唯一的只读检索能力。
+* :data:`NET_EXPLORE_SETTINGS` —— 联网客户端专用的**独立** settings：只放行
+  :data:`NET_EXPLORE_ALLOWED_TOOLS`（``read_url_content`` 正文读取、``search_web`` 检索、
+  ``finish`` 收尾），其余真实工具名**逐项** deny（含整套浏览器自动化、命令执行、文件 / 目录、
+  notebook、资源 / MCP、消息与调度、subagent / workflow、账户与权限交互、问答与等待），
+  并保留历史兜底 ``command(*)`` / ``read_file(*)`` / ``write_file(*)`` / ``execute_url(*)`` /
+  ``mcp(*)`` / ``unsandboxed(*)``；``toolPermission="strict"``、``disableSlashCommands=True``，
+  **不引入** ``permissions.allow``。**本模块绝不复制、引用或修改** 提纯 / 摘要通道的默认
+  settings 对象（其禁网边界因此逐字节不变）。
 * :data:`NET_EXPLORE_SCHEMA` —— 根节点显式 ``{"type": "object"}`` 的严格子集 Schema，模块导入时
   用 :func:`app.agy_schema.validate_agy_schema` 自检（非法即导入失败，绝不带病上线）。
 * :func:`build_net_explore_prompt` —— 固定 system_instruction 声明外部内容为不可信数据、严禁执行
@@ -57,6 +60,8 @@ __all__ = [
     "MAX_SUMMARY_CHARS",
     "MAX_URL_CHARS",
     "MAX_RELEVANCE_CHARS",
+    "NET_EXPLORE_ALLOWED_TOOLS",
+    "NET_EXPLORE_DENY",
     "NET_EXPLORE_SETTINGS",
     "NET_EXPLORE_SCHEMA",
     "NET_EXPLORE_QUEUE_PRIORITY",
@@ -108,17 +113,94 @@ NET_EXPLORE_QUEUE_PRIORITY = "low"
 #: 联网通道专用 workdir 子目录名（与提纯 / 摘要的 workdir 物理隔离）。
 NET_EXPLORE_WORKDIR_NAME = "net-explore"
 
-#: 显式 deny 的能力清单（只读 URL 检索之外的一切能力）。
+#: 本通道**唯一放行**的真实工具名（按 2026-12-19 真机 ``init.tools`` 核定）：
+#: 正文模式用 ``read_url_content``、检索模式用 ``search_web``，外加收尾类 ``finish``。
+#: 除此之外的真实工具一律 deny；历史兜底模式（``command(*)`` 等）继续保留。
+NET_EXPLORE_ALLOWED_TOOLS = (
+    "read_url_content",
+    "search_web",
+    "finish",
+)
+
+#: 显式 deny 的能力清单（只读检索之外的一切能力）。
+#: 前六项是历史兜底（保留不变），其后按真机 ``init.tools`` 顺序逐项列出**除放行三项之外**的
+#: 全部真实工具名；模型自述的工具清单不可信，以 ``init.tools`` 为准。
 NET_EXPLORE_DENY = (
+    # —— 历史兜底（逐字保留）——
     "command(*)",
     "read_file(*)",
     "write_file(*)",
     "execute_url(*)",
     "mcp(*)",
     "unsandboxed(*)",
+    # —— 浏览器自动化族 ——
+    "open_browser_url(*)",
+    "read_browser_page(*)",
+    "execute_browser_javascript(*)",
+    "browser_click_element(*)",
+    "browser_drag_pixel_to_pixel(*)",
+    "browser_get_dom(*)",
+    "browser_get_network_request(*)",
+    "browser_input(*)",
+    "browser_list_network_requests(*)",
+    "browser_mouse_down(*)",
+    "browser_mouse_up(*)",
+    "browser_move_mouse(*)",
+    "browser_press_key(*)",
+    "browser_refresh_page(*)",
+    "browser_resize_window(*)",
+    "browser_scroll(*)",
+    "browser_scroll_dom(*)",
+    "browser_select_option(*)",
+    "browser_subagent(*)",
+    "capture_browser_console_logs(*)",
+    "capture_browser_screenshot(*)",
+    "click_browser_pixel(*)",
+    "list_browser_pages(*)",
+    # —— 命令执行族 ——
+    "run_command(*)",
+    "command_status(*)",
+    "send_command_input(*)",
+    # —— 文件 / 目录族 ——
+    "view_file(*)",
+    "write_to_file(*)",
+    "replace_file_content(*)",
+    "multi_replace_file_content(*)",
+    "sed_file(*)",
+    "list_dir(*)",
+    "grep_search(*)",
+    "find_by_name(*)",
+    # —— notebook ——
+    "notebook_edit(*)",
+    "notebook_execution(*)",
+    # —— 资源 / MCP ——
+    "read_resource(*)",
+    "list_resources(*)",
+    "call_mcp_tool(*)",
+    # —— 消息 / 调度 / 副作用 ——
+    "schedule(*)",
+    "manage_task(*)",
+    "manage_inbox(*)",
+    "send_message(*)",
+    "search_marketplace(*)",
+    "generate_image(*)",
+    "delete_knowledge(*)",
+    # —— subagent / workflow ——
+    "define_subagent(*)",
+    "invoke_subagent(*)",
+    "manage_subagents(*)",
+    "run_workflow(*)",
+    # —— 账户 / 权限交互 / 问答 / 等待 ——
+    "list_plugin_accounts(*)",
+    "ask_permission(*)",
+    "ask_custom_permission(*)",
+    "ask_question(*)",
+    "list_permissions(*)",
+    "wait(*)",
+    "wait_5_seconds(*)",
 )
 
-#: 联网客户端专用 settings（独立于提纯 / 摘要通道，**不引用** ``app.llm._AGY_DEFAULT_SETTINGS``）。
+#: 联网客户端专用 settings（独立于提纯 / 摘要通道，**不引用** 提纯 / 摘要的默认 settings）。
 NET_EXPLORE_SETTINGS: dict[str, Any] = {
     "permissions": {
         "deny": list(NET_EXPLORE_DENY),

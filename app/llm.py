@@ -439,8 +439,26 @@ def build_fallback_client(config: Config) -> ChatClient | None:
 _AGY_DEFAULT_SETTINGS = {
     "permissions": {
         "deny": [
+            # Keep legacy guards, then deny every observed init.tools entry except finish.
             "command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)",
             "mcp(*)", "unsandboxed(*)",
+            "read_url_content(*)", "search_web(*)", "open_browser_url(*)", "read_browser_page(*)",
+            "execute_browser_javascript(*)", "browser_click_element(*)", "browser_drag_pixel_to_pixel(*)",
+            "browser_get_dom(*)", "browser_get_network_request(*)", "browser_input(*)",
+            "browser_list_network_requests(*)", "browser_mouse_down(*)", "browser_mouse_up(*)",
+            "browser_move_mouse(*)", "browser_press_key(*)", "browser_refresh_page(*)",
+            "browser_resize_window(*)", "browser_scroll(*)", "browser_scroll_dom(*)",
+            "browser_select_option(*)", "browser_subagent(*)", "capture_browser_console_logs(*)",
+            "capture_browser_screenshot(*)", "click_browser_pixel(*)", "list_browser_pages(*)",
+            "run_command(*)", "command_status(*)", "send_command_input(*)",
+            "view_file(*)", "write_to_file(*)", "replace_file_content(*)", "multi_replace_file_content(*)",
+            "sed_file(*)", "list_dir(*)", "grep_search(*)", "find_by_name(*)",
+            "notebook_edit(*)", "notebook_execution(*)", "read_resource(*)", "list_resources(*)",
+            "call_mcp_tool(*)", "schedule(*)", "manage_task(*)", "manage_inbox(*)", "send_message(*)",
+            "search_marketplace(*)", "generate_image(*)", "delete_knowledge(*)", "define_subagent(*)",
+            "invoke_subagent(*)", "manage_subagents(*)", "run_workflow(*)", "list_plugin_accounts(*)",
+            "ask_permission(*)", "ask_custom_permission(*)", "ask_question(*)", "list_permissions(*)",
+            "wait(*)", "wait_5_seconds(*)",
         ],
     },
     "toolPermission": "strict",
