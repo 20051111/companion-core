@@ -70,7 +70,7 @@ def test_template_has_exactly_90_leaves(example_yaml_path):
         "mod_backend", "media", "c7_enabled", "c7e_enabled",
     }
     leaves = dict(_leaves(template))
-    assert len(leaves) == 120
+    assert len(leaves) == 121
     assert {path for path, value in leaves.items() if isinstance(value, list)} == {
         "retrieval.anchor_phrases.recall", "retrieval.anchor_phrases.decision", "pager.categories",
         "purify_backend.backoff_seconds", "qq.admin_user_ids", "qq.allow_group_ids",
@@ -82,7 +82,7 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
     template_leaves = dict(_leaves(_load_template_yaml(example_yaml_path)))
     declared = list(iter_leaf_fields())
     dataclass_leaves = dict(declared)
-    assert len(declared) == 120
+    assert len(declared) == 121
     assert template_leaves.keys() == dataclass_leaves.keys()
     assert list(dataclass_leaves) == list(template_leaves)
     for path, value in template_leaves.items():
@@ -209,6 +209,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "mod_host.host_turn_enabled": True,
         "mod_host.admin_commands_enabled": True,
         "mod_host.host_turn_timeout_seconds": 0.0,
+        "mod_host.url_body_enabled": False,
         "session_digest.enabled": True,
         "mod_backend.kind": "",
         "mod_backend.command": "",
@@ -228,7 +229,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "c7_enabled": False,
         "c7e_enabled": False,
     }
-    assert len(expected) == 120
+    assert len(expected) == 121
     assert list(expected) == [path for path, _ in iter_leaf_fields()]
     for path, value in expected.items():
         assert _get(cfg, path) == value, path
@@ -970,7 +971,7 @@ def test_c1_strip_rich_media_requires_bool(_mutate, bad_value):
 def test_c0_template_and_schema_media_leaf_order(example_yaml_path):
     template_paths = [path for path, _ in _leaves(_load_template_yaml(example_yaml_path))]
     declared_paths = [path for path, _ in iter_leaf_fields()]
-    assert len(template_paths) == len(declared_paths) == 120
+    assert len(template_paths) == len(declared_paths) == 121
     assert template_paths == declared_paths
     assert declared_paths.index("models.main_chat_input") == declared_paths.index("models.embedding") + 1
     assert declared_paths.index("output.strip_rich_media") == declared_paths.index("output.drop_trailing_reminder") + 1
@@ -1134,6 +1135,7 @@ _NEW_BOOL_DEFAULTS = {
     "session_digest.enabled": True,
     "mod_host.host_turn_enabled": True,
     "mod_host.admin_commands_enabled": True,
+    "mod_host.url_body_enabled": False,
     "media.inbound_enabled": True,
     "media.outbound_enabled": True,
 }
@@ -1143,6 +1145,7 @@ _NEW_LEAF_PATHS = (
     "async_worker.mod_jobs_enabled",
     "mod_host.host_turn_enabled",
     "mod_host.admin_commands_enabled",
+    "mod_host.url_body_enabled",
     "media.inbound_enabled",
     "media.outbound_enabled",
 )
@@ -1299,8 +1302,11 @@ def test_new_leaf_order_in_template_and_schema(example_yaml_path):
     assert declared_paths.index("mod_host.host_turn_timeout_seconds") == (
         declared_paths.index("mod_host.admin_commands_enabled") + 1
     )
-    assert declared_paths.index("session_digest.enabled") == (
+    assert declared_paths.index("mod_host.url_body_enabled") == (
         declared_paths.index("mod_host.host_turn_timeout_seconds") + 1
+    )
+    assert declared_paths.index("session_digest.enabled") == (
+        declared_paths.index("mod_host.url_body_enabled") + 1
     )
     assert declared_paths.index("mod_backend.kind") == declared_paths.index("session_digest.enabled") + 1
     assert declared_paths.index("media.inbound_enabled") == declared_paths.index("media.enabled") + 1
@@ -1351,3 +1357,49 @@ def test_c7_template_documents_default_off(example_yaml_path):
     text = example_yaml_path.read_text(encoding="utf-8")
     assert "c7_enabled: false" in text
     assert "c7e_enabled: false" in text
+
+
+# ---------- URL 正文读取 / URL 版代读开关：默认关闭 = 现状行为逐字节不变 ----------
+
+_URL_BODY_PATH = "mod_host.url_body_enabled"
+
+
+def test_url_body_enabled_defaults_to_false_when_omitted(_mutate):
+    """旧 config.yaml 不含该键（或整个 mod_host 段缺失）时仍可加载，且一律为 False。"""
+    assert _mutate(_URL_BODY_PATH, _DELETE).mod_host.url_body_enabled is False
+    assert _mutate("mod_host", _DELETE).mod_host.url_body_enabled is False
+    partial = _mutate("mod_host", {"enabled": True})
+    assert partial.mod_host.url_body_enabled is False
+    assert partial.mod_host.host_turn_enabled is True
+    assert partial.mod_host.host_turn_timeout_seconds == 0.0
+
+
+def test_url_body_enabled_defaults_to_false_in_template(example_yaml_path):
+    assert _load_example(example_yaml_path).mod_host.url_body_enabled is False
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_url_body_enabled_accepts_explicit_booleans(_mutate, value):
+    assert _get(_mutate(_URL_BODY_PATH, value), _URL_BODY_PATH) is value
+
+
+@pytest.mark.parametrize("bad_value", ["false", "true", 0, 1, None, [], 1.0])
+def test_url_body_enabled_rejects_non_bool(_mutate, bad_value):
+    with pytest.raises(ConfigError, match=r"^mod_host\.url_body_enabled: expected a boolean$"):
+        _mutate(_URL_BODY_PATH, bad_value)
+
+
+def test_url_body_enabled_does_not_relax_mod_host_strictness(_mutate):
+    with pytest.raises(ConfigError, match=r"^mod_host\.extra: unknown field$"):
+        _mutate("mod_host.extra", 1, (_URL_BODY_PATH, True))
+    with pytest.raises(ConfigError, match=r"^mod_host: expected a mapping$"):
+        _mutate("mod_host", [])
+
+
+def test_url_body_enabled_template_documents_default_off(example_yaml_path):
+    text = example_yaml_path.read_text(encoding="utf-8")
+    assert "url_body_enabled: false" in text
+    # 其它 mod_host 开关默认值不受影响。
+    raw = _load_template_yaml(example_yaml_path)["mod_host"]
+    assert raw["enabled"] is False
+    assert raw["host_turn_timeout_seconds"] == 0.0

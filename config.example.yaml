@@ -176,6 +176,7 @@ mod_host:
   host_turn_enabled: true       # 宿主主动回合开关（默认随总开关，保持现状）
   admin_commands_enabled: true  # 管理员 Mod 命令开关（默认随总开关，保持现状）
   host_turn_timeout_seconds: 0.0  # 宿主主动回合模型等待上限（秒，含护栏重试）；0 = 不额外限时，不影响普通对话
+  url_body_enabled: false       # 仅控制显式 URL 正文读取与 URL 版代读请求；默认 false = 既有检索与媒体代读行为不变
 
 # ---------- 空闲摘要（默认保持现状） ----------
 session_digest:
