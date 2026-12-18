@@ -458,6 +458,10 @@ class QQGateway:
             if is_admin:
                 dispatch = getattr(getattr(self._core, "mod_host", None), "dispatch_mod_command", None)
                 if callable(dispatch):
+                    # A Mod can enqueue a host turn before dispatch returns. Keep its
+                    # destination until the next command or target switch drains it.
+                    with self._pending_lock:
+                        self._routing_target = target
                     response = dispatch(command, argument, is_admin=is_admin)
                     if response is not None:
                         return response

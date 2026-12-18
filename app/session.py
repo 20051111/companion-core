@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.capabilities import MEDIA_DESCRIBE, MEDIA_IN_AUDIO, declared_capabilities
-from app.core import CompanionCore, CoreError, sanitize_reply
+from app.core import CompanionCore, CoreError, HostTurnTimeout, sanitize_reply
 from app.host_turn import (
     HOST_TURN_FAILED, HOST_TURN_OK, HOST_TURN_REJECTED, HostTurnOutcome, HostTurnRequest,
 )
@@ -902,6 +902,9 @@ class TurnCoordinator:
                 logger.warning("Host turn dispatch failed")
                 return False
             return True
+        except HostTurnTimeout:
+            logger.warning("Host turn generation failed (model timeout)")
+            return False
         except (Exception, SystemExit):
             logger.warning("Host turn %s failed", phase)
             return False

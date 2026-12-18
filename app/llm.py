@@ -7,6 +7,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -103,6 +104,40 @@ def _openai_media_element(item: dict) -> dict[str, Any]:
 class ChatClient(Protocol):
     def chat(self, *, system_instruction: str, history: list[dict], user_text: str) -> str:
         ...
+
+
+# Only a deadline-bound call's dedicated thread sees this value. Never change the
+# shared SDK client or the chat/chat_rich signatures for ordinary turns and workers.
+_chat_request = threading.local()
+
+
+def _remaining_chat_seconds() -> float | None:
+    deadline = getattr(_chat_request, "deadline", None)
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining
+
+
+def chat_with_deadline(client: ChatClient, *, deadline: float, **request: Any) -> str:
+    """Bound wall time even for clients without transport timeouts or with SDK retries."""
+    result: Future[str] = Future()
+
+    def run() -> None:
+        _chat_request.deadline = deadline
+        try:
+            _remaining_chat_seconds()
+            reply = client.chat(**request)
+            _remaining_chat_seconds()  # The waiter may not have resumed at the deadline yet.
+            result.set_result(reply)
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    # This private future has no callback; a late answer cannot trigger a retry or delivery.
+    threading.Thread(target=run, name="host-turn-model", daemon=True).start()
+    return result.result(timeout=max(0.0, deadline - time.monotonic()))
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +276,9 @@ class GeminiClient(_MainChatOptions):
             )
             for attempt in range(3):
                 try:
+                    remaining = _remaining_chat_seconds()
+                    if remaining is not None:
+                        request["config"].http_options = gt.HttpOptions(timeout=max(1, int(remaining * 1000)))
                     response = self._client.models.generate_content(**request)
                 except Exception as exc:
                     message = str(exc)
@@ -358,8 +396,16 @@ class OpenAICompatClient(_MainChatOptions):
             content = user_text
         messages.append({"role": "user", "content": content})
         try:
-            response = self._get_client().chat.completions.create(
+            sdk = self._get_client()
+            remaining = _remaining_chat_seconds()
+            options = {}
+            if remaining is not None:
+                if hasattr(sdk, "with_options"):
+                    sdk = sdk.with_options(max_retries=0)
+                options["timeout"] = remaining
+            response = sdk.chat.completions.create(
                 model=self.model, messages=messages, **self._thinking_kwargs(), **self._web_search_kwargs(),
+                **options,
             )
         except Exception as exc:
             raise LLMError(f"openai-compat call failed: {exc}") from exc

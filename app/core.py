@@ -11,7 +11,7 @@ from app.capabilities import MEDIA_STRIPPED_NOTICE, declared_capabilities, negot
 from app.config import Config, OutputCfg
 from app.context_builder import BuiltContext, ContextBuildError, ContextBuilder
 from app.host_turn import HostTurnRequest
-from app.llm import ChatClient, LLMError
+from app.llm import ChatClient, LLMError, chat_with_deadline
 from app.memory_pager import EvictResult, MemoryPager, PagerError, estimate_tokens
 from app.media import MediaLibrary, is_local_media_ref
 from app.rawlog import RawLog, RawLogError, RawMessage
@@ -64,6 +64,10 @@ def _strip_rich_media(text: str) -> str:
 
 class CoreError(Exception):
     """The core is unconfigured or a local conversation operation failed."""
+
+
+class HostTurnTimeout(CoreError):
+    """The host model exhausted its configured wait budget."""
 
 
 def split_bubbles(text: str) -> list[str]:
@@ -520,14 +524,22 @@ class CompanionCore:
         # next ordinary turn; everything is restored in ``finally`` whatever happened above.
         self._rich_request = ()
         try:
-            # Not timed against the fallback threshold either: the direct call skips ``_chat``
-            # altogether, so no monotonic clock is consumed and the fallback client is never asked.
-            return self._guarded_call(
-                lambda: self.client.chat(
-                    system_instruction=ctx.system_instruction, history=ctx.history, user_text=ctx.user_text,
-                ),
-                quiet=True,
+            request = dict(
+                system_instruction=ctx.system_instruction, history=ctx.history, user_text=ctx.user_text,
             )
+            timeout = getattr(getattr(self.config, "mod_host", None), "host_turn_timeout_seconds", 0)
+            if not timeout:
+                return self._guarded_call(lambda: self.client.chat(**request), quiet=True)
+
+            # Only the model call may outlive the wait. Guard retries share one deadline;
+            # guard state, fallback restoration and commit stay on the coordinator thread.
+            deadline = time.monotonic() + timeout
+            try:
+                return self._guarded_call(
+                    lambda: chat_with_deadline(self.client, deadline=deadline, **request), quiet=True,
+                )
+            except TimeoutError:
+                raise HostTurnTimeout("host turn model timeout") from None
         except LLMError as exc:
             raise CoreError(str(exc)) from exc
         finally:
