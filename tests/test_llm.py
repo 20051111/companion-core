@@ -610,17 +610,25 @@ def test_agy_cli_client_exposes_read_only_model_for_archive_provenance(tmp_path)
 
 # ---- B1.6 hotfix 2: real agy 1.5.27 stream-json envelopes (verified against live output) ----
 
-def _agy_stream(facts, *, tool_steps=0, finished_reason=None, status="SUCCESS"):
-    """Build a stream in the *real* nested envelope shape agy emits with --output-format stream-json."""
+def _agy_stream(
+    facts, *, tool_steps=0, finished_reason=None, status="SUCCESS",
+    init_tools=("finish",), step_tool="run_command", step_extra=None, result_key="facts",
+):
+    """Build a stream in the *real* nested envelope shape agy emits with --output-format stream-json.
+
+    ``init_tools`` defaults to the only tool name the default purify / digest channel may register;
+    the historical ``run_command`` registration has its own rejection regression below.
+    """
     lines = [
-        json.dumps({"event": "init", "conversation_id": "c1", "init": {"model": "m", "cwd": "w", "tools": ["run_command"], "permission_mode": "strict"}}),
+        json.dumps({"event": "init", "conversation_id": "c1", "init": {"model": "m", "cwd": "w", "tools": list(init_tools), "permission_mode": "strict"}}),
         json.dumps({"event": "step_update", "step_update": {"step_index": 0, "state": "DONE", "step_type": "user_input", "text_delta": None}}),
     ]
     for i in range(tool_steps):
-        lines.append(json.dumps({"event": "step_update", "step_update": {"step_index": i + 1, "state": "ERROR", "step_type": "tool", "tool_info": {"name": "run_command"}}}))
+        tool_info = {"name": step_tool, **(step_extra or {})}
+        lines.append(json.dumps({"event": "step_update", "step_update": {"step_index": i + 1, "state": "ERROR", "step_type": "tool", "tool_info": tool_info}}))
     lines.append(json.dumps({"event": "step_update", "step_update": {"step_index": 99, "state": "DONE", "step_type": "agent_response", "text_delta": "{\"facts\":[]}"}}))
     result = {"conversation_id": "c1", "status": status, "response": "```json\n{}\n```", "duration_seconds": 1.5, "num_turns": 2,
-              "structured_output": {"facts": facts}, "json_schema": {"type": "object"},
+              "structured_output": {result_key: facts}, "json_schema": {"type": "object"},
               "usage": {"input_tokens": 1, "output_tokens": 1, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 2}}
     if finished_reason is not None:
         result["finished_reason"] = finished_reason
@@ -646,6 +654,227 @@ def test_agy_nested_result_finished_reason_is_a_timeout(tmp_path):
     with pytest.raises(LLMError) as info:
         _agy_chat(client)
     assert info.value.kind == "timeout"
+
+
+# ---- 2026-12-19 真机 init.tools 核定 + 事后（post-hoc）工具校验 ----
+
+#: 2026-12-19 真机探针 NDJSON 的 ``init.tools``（模型自述清单不可信，以此为准）。
+_PROBE_TOOLS = """
+    read_url_content search_web open_browser_url read_browser_page execute_browser_javascript
+    browser_click_element browser_drag_pixel_to_pixel browser_get_dom browser_get_network_request
+    browser_input browser_list_network_requests browser_mouse_down browser_mouse_up browser_move_mouse
+    browser_press_key browser_refresh_page browser_resize_window browser_scroll browser_scroll_dom
+    browser_select_option browser_subagent capture_browser_console_logs capture_browser_screenshot
+    click_browser_pixel list_browser_pages run_command command_status send_command_input
+    view_file write_to_file replace_file_content multi_replace_file_content sed_file list_dir
+    grep_search find_by_name notebook_edit notebook_execution read_resource list_resources call_mcp_tool
+    schedule manage_task manage_inbox send_message search_marketplace generate_image delete_knowledge
+    define_subagent invoke_subagent manage_subagents run_workflow list_plugin_accounts ask_permission
+    ask_custom_permission ask_question list_permissions finish wait wait_5_seconds
+""".split()
+
+_NET_ALLOWED = frozenset({"read_url_content", "search_web", "finish"})
+
+
+def _not_denied(deny):
+    return {name for name in _PROBE_TOOLS if f"{name}(*)" not in deny}
+
+
+def _audit_warnings(caplog):
+    return [
+        record for record in caplog.records
+        if record.name == "app.llm" and record.levelno >= logging.WARNING
+    ]
+
+
+def _net_client(tmp_path, *, stdout):
+    from app import net_explore
+
+    return AgyCliClient(**_agy_args(
+        tmp_path,
+        command=_fake_agy_cli(tmp_path, stdout=stdout),
+        json_schema=net_explore.NET_EXPLORE_SCHEMA,
+        settings=net_explore.NET_EXPLORE_SETTINGS,
+        result_key=net_explore.NET_EXPLORE_RESULT_KEY,
+    ))
+
+
+def test_default_channel_denies_every_real_tool_except_finish():
+    from app.llm import _AGY_DEFAULT_ALLOWED_TOOLS, _AGY_DEFAULT_SETTINGS
+
+    deny = _AGY_DEFAULT_SETTINGS["permissions"]["deny"]
+    assert _not_denied(deny) == {"finish"}
+    assert _AGY_DEFAULT_ALLOWED_TOOLS == frozenset({"finish"})
+    for name in (
+        "read_url_content", "search_web", "open_browser_url", "execute_browser_javascript",
+        "browser_subagent", "capture_browser_screenshot", "run_command", "command_status",
+        "send_command_input", "view_file", "write_to_file", "sed_file", "list_dir", "grep_search",
+        "notebook_execution", "call_mcp_tool", "send_message", "schedule", "manage_task",
+        "define_subagent", "invoke_subagent", "manage_subagents", "run_workflow", "delete_knowledge",
+    ):
+        assert f"{name}(*)" in deny
+    assert "unsandboxed(*)" in deny
+    assert _AGY_DEFAULT_SETTINGS["toolPermission"] == "strict"
+    assert _AGY_DEFAULT_SETTINGS["disableSlashCommands"] is True
+
+
+def test_net_channel_allows_only_read_url_content_search_web_and_finish():
+    from app import net_explore
+    from app.llm import _AGY_DEFAULT_ALLOWED_TOOLS, _agy_channel_policy
+
+    deny = net_explore.NET_EXPLORE_SETTINGS["permissions"]["deny"]
+    assert _not_denied(deny) == set(_NET_ALLOWED)
+    assert frozenset(net_explore.NET_EXPLORE_ALLOWED_TOOLS) == _NET_ALLOWED
+    for name in (
+        "open_browser_url", "execute_browser_javascript", "browser_get_dom", "run_command",
+        "view_file", "write_to_file", "send_message", "schedule", "invoke_subagent", "run_workflow",
+        "call_mcp_tool", "notebook_execution",
+    ):
+        assert f"{name}(*)" in deny
+    assert "unsandboxed(*)" in deny
+    assert "read_url_content(*)" not in deny and "search_web(*)" not in deny
+    # 通道识别：只有联网 settings 才放宽；未知 / 默认配置一律落回最严策略。
+    assert _agy_channel_policy(net_explore.NET_EXPLORE_SETTINGS) == (_NET_ALLOWED, True)
+    assert _agy_channel_policy(dict(net_explore.NET_EXPLORE_SETTINGS)) == (_NET_ALLOWED, True)
+    assert _agy_channel_policy(None) == (_AGY_DEFAULT_ALLOWED_TOOLS, False)
+    assert _agy_channel_policy({"permissions": {"deny": []}}) == (_AGY_DEFAULT_ALLOWED_TOOLS, False)
+
+
+def test_windows_deploy_check_matches_the_code_deny_list():
+    from app.llm import _AGY_DEFAULT_SETTINGS
+
+    script = Path(__file__).resolve().parents[1] / "deploy/windows/agy_deploy_check.ps1"
+    assignments = [
+        line.partition("=")[2].strip()
+        for line in script.read_text(encoding="utf-8-sig").splitlines()
+        if line.partition("=")[0].strip() == "$denySettings"
+    ]
+    (literal,) = assignments
+    assert literal.startswith("'") and literal.endswith("'")
+    assert json.loads(literal[1:-1]) == _AGY_DEFAULT_SETTINGS
+
+
+def test_post_hoc_audit_rejects_the_historical_run_command_registration(tmp_path, caplog):
+    secret = "".join(["sk-", "live-", "sentinel"])
+    facts = [{"fact": "must-not-be-adopted", "category": "fact", "importance": 3}]
+    stdout = _agy_stream(facts, init_tools=("finish", "run_command")) + f"\nbanner {secret}"
+    client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=stdout)))
+    with caplog.at_level(logging.DEBUG, logger="app.llm"):
+        with pytest.raises(LLMError) as caught:
+            _agy_chat(client)
+    assert caught.value.kind == "tool_attempt"
+    warnings = _audit_warnings(caplog)
+    assert len(warnings) == 1
+    # 脱敏：既不打印原始输出 / 工具名，也不打印凭据。
+    assert "must-not-be-adopted" not in caplog.text
+    assert "run_command" not in warnings[0].getMessage()
+    assert secret not in caplog.text
+    assert "must-not-be-adopted" not in str(caught.value)
+
+
+def test_post_hoc_audit_accepts_a_fully_allowed_default_registration(tmp_path, caplog):
+    facts = [{"fact": "ok", "category": "fact", "importance": 3}]
+    stdout = _agy_stream(facts, init_tools=("finish",))
+    client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=stdout)))
+    with caplog.at_level(logging.DEBUG, logger="app.llm"):
+        assert json.loads(_agy_chat(client)) == facts
+    assert _audit_warnings(caplog) == []
+
+
+def test_post_hoc_audit_unions_every_init_envelope(tmp_path):
+    facts = [{"fact": "must-not-be-adopted", "category": "fact", "importance": 3}]
+    stdout = "\n".join([
+        json.dumps({"event": "init", "conversation_id": "c0", "init": {"tools": ["finish"]}}),
+        _agy_stream(facts, init_tools=("finish", "search_web")),
+    ])
+    client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=stdout)))
+    with pytest.raises(LLMError) as caught:
+        _agy_chat(client)
+    assert caught.value.kind == "tool_attempt"
+
+
+def test_post_hoc_audit_rejects_an_unverifiable_tools_value(tmp_path):
+    stdout = _agy_stream([]).replace('"tools": ["finish"]', '"tools": "finish"')
+    client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=stdout)))
+    with pytest.raises(LLMError) as caught:
+        _agy_chat(client)
+    assert caught.value.kind == "tool_attempt"
+
+
+def test_post_hoc_audit_is_skipped_when_no_init_envelope_is_present(tmp_path, caplog):
+    facts = [{"fact": "legacy shape", "category": "fact", "importance": 2}]
+    stdout = "\n".join([
+        json.dumps({"event": "step_update", "step_update": {"step_index": 0, "state": "DONE", "step_type": "agent_response"}}),
+        json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": {"facts": facts}}}),
+    ])
+    client = AgyCliClient(**_agy_args(tmp_path, command=_fake_agy_cli(tmp_path, stdout=stdout)))
+    with caplog.at_level(logging.DEBUG, logger="app.llm"):
+        assert json.loads(_agy_chat(client)) == facts
+    assert _audit_warnings(caplog) == []
+
+
+def test_net_channel_adopts_legitimate_read_only_tool_steps(tmp_path, caplog):
+    results = [{"title": "标题", "summary": "摘要", "url": "https://example.com/a", "relevance": "高"}]
+    stdout = _agy_stream(
+        results, tool_steps=2, step_tool="read_url_content", result_key="results",
+        init_tools=("read_url_content", "search_web", "finish"),
+    )
+    client = _net_client(tmp_path, stdout=stdout)
+    with caplog.at_level(logging.DEBUG, logger="app.llm"):
+        assert json.loads(_agy_chat(client)) == results
+    assert _audit_warnings(caplog) == []
+
+
+def test_net_channel_discards_a_run_that_registered_a_denied_tool(tmp_path, caplog):
+    results = [{"title": "标题", "summary": "摘要", "url": "https://example.com/a", "relevance": "高"}]
+    stdout = _agy_stream(
+        results, result_key="results",
+        init_tools=("read_url_content", "search_web", "finish", "run_command"),
+    )
+    client = _net_client(tmp_path, stdout=stdout)
+    with caplog.at_level(logging.DEBUG, logger="app.llm"):
+        with pytest.raises(LLMError) as caught:
+            _agy_chat(client)
+    assert caught.value.kind == "tool_attempt"
+    assert len(_audit_warnings(caplog)) == 1
+    assert "标题" not in caplog.text
+
+
+@pytest.mark.parametrize("step", [
+    {"step_type": "tool", "tool_info": {"name": "run_command"}},
+    {"step_type": "tool", "tool_info": {"name": "send_message"}},
+    {"step_type": "tool"},
+])
+def test_net_channel_discards_unauthorized_or_unnamed_tool_steps(tmp_path, caplog, step):
+    results = [{"title": "标题", "summary": "摘要", "url": "https://example.com/a", "relevance": "高"}]
+    stdout = "\n".join([
+        json.dumps({"event": "init", "conversation_id": "c1", "init": {"tools": ["read_url_content", "search_web", "finish"]}}),
+        json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", **step}}),
+        json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": {"results": results}}}),
+    ])
+    client = _net_client(tmp_path, stdout=stdout)
+    with caplog.at_level(logging.DEBUG, logger="app.llm"):
+        with pytest.raises(LLMError) as caught:
+            _agy_chat(client)
+    assert caught.value.kind == "tool_attempt"
+    assert len(_audit_warnings(caplog)) == 1
+
+
+def test_net_channel_never_leaks_tool_arguments_or_credentials(tmp_path, caplog):
+    secret = "".join(["sk-", "live-", "sentinel"])
+    results = [{"title": "标题", "summary": "摘要", "url": "https://example.com/a", "relevance": "高"}]
+    stdout = _agy_stream(
+        results, tool_steps=1, step_tool="run_command", step_extra={"args": {"cmd": secret}},
+        result_key="results", init_tools=("read_url_content", "search_web", "finish"),
+    )
+    client = _net_client(tmp_path, stdout=stdout)
+    with caplog.at_level(logging.DEBUG, logger="app.llm"):
+        with pytest.raises(LLMError) as caught:
+            _agy_chat(client)
+    assert caught.value.kind == "tool_attempt"
+    assert len(_audit_warnings(caplog)) == 1
+    assert secret not in caplog.text
+    assert secret not in str(caught.value)
 
 
 def test_agy_parses_live_captured_stream_sample():

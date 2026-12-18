@@ -579,6 +579,160 @@ def _parse_agy_output(stdout: str) -> tuple[dict | None, int]:
     return result, _count_tool_steps(documents)
 
 
+# --------------------------------------------------------------------------- 事后工具校验
+#
+# 这是**第二道防线**，不是执行前拦截：``subprocess.run`` 一次性跑完才返回，``init.tools`` 只能在
+# 进程结束之后拿到，所以无法在模型启动前检查。静态 deny 清单是第一道防线（若 agy 尊重 deny，
+# 副作用不会发生）；这里只保证「deny 若未生效，能发现并整次丢弃产出」，绝不声称副作用不会发生。
+# 校验失败时一律走既有失败隔离路径（``LLMError(kind="tool_attempt")``），不向外抛新异常类型。
+
+#: 提纯 / 摘要 / 后台任务通道唯一允许出现在 ``init.tools`` 里的工具名。
+_AGY_DEFAULT_ALLOWED_TOOLS = frozenset({"finish"})
+
+
+def _agy_channel_policy(settings: dict | None) -> tuple[frozenset[str], bool]:
+    """Return ``(allowed_tools, allow_tool_steps)`` for the channel identified by ``settings``.
+
+    The C6c read-only network channel is recognised **only** by the exact
+    ``app.net_explore.NET_EXPLORE_SETTINGS`` object (or an equal copy). Everything else — the
+    default settings, ``None`` and any unknown custom settings — falls back to the strictest
+    default policy, so an unknown configuration can never widen the permission set.
+    """
+    if settings is not None:
+        try:
+            from app.net_explore import NET_EXPLORE_ALLOWED_TOOLS, NET_EXPLORE_SETTINGS
+        except Exception:  # pragma: no cover - defensive: the net channel module is optional
+            return _AGY_DEFAULT_ALLOWED_TOOLS, False
+        try:
+            is_net_channel = settings is NET_EXPLORE_SETTINGS or settings == NET_EXPLORE_SETTINGS
+        except Exception:  # pragma: no cover - defensive: exotic mapping types
+            is_net_channel = False
+        if is_net_channel:
+            return frozenset(NET_EXPLORE_ALLOWED_TOOLS), True
+    return _AGY_DEFAULT_ALLOWED_TOOLS, False
+
+
+def _agy_documents(stdout: str) -> list[Any]:
+    """Every JSON document in ``stdout`` (a superset of what ``_parse_agy_output`` inspects)."""
+    documents: list[Any] = list(_iter_json_lines(stdout))
+    try:
+        whole = json.loads(stdout)
+    except (json.JSONDecodeError, ValueError):
+        whole = None
+    if isinstance(whole, dict) and whole not in documents:
+        documents.append(whole)
+    return documents
+
+
+def _collect_init_tools(documents) -> tuple[list[str] | None, bool]:
+    """Return ``(registered_tool_names, malformed)`` from every ``init`` envelope.
+
+    ``None`` means no ``init`` document listed ``tools`` at all: legacy output shapes stay
+    compatible and keep relying on the static deny list. ``malformed`` is ``True`` when an
+    ``init`` envelope carried a ``tools`` value that cannot be verified.
+    """
+    names: list[str] | None = None
+    malformed = False
+    stack = list(documents)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            init = node.get("init")
+            is_envelope = node.get("event") == "init" or node.get("type") == "init"
+            # 只有 init 信封才读 tools：结果载荷里的任意 "init" 字段是模型数据，不能当注册表。
+            if is_envelope or (
+                isinstance(init, dict) and "tools" in init
+                and node.get("event") != "result" and "structured_output" not in node
+            ):
+                holders = [init] if isinstance(init, dict) else []
+                if not holders and is_envelope:
+                    holders = [node]
+                for holder in holders:
+                    if "tools" not in holder:
+                        continue
+                    tools = holder["tools"]
+                    if not isinstance(tools, (list, tuple)):
+                        malformed = True
+                        continue
+                    if names is None:
+                        names = []
+                    for tool in tools:
+                        if isinstance(tool, str):
+                            names.append(tool)
+                        elif isinstance(tool, dict) and isinstance(tool.get("name"), str):
+                            names.append(tool["name"])
+                        else:
+                            malformed = True
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return names, malformed
+
+
+def _tool_step_name(node: dict) -> str | None:
+    """Best-effort tool name of a ``step_type == "tool"`` step; ``None`` when it cannot be read."""
+    for key in ("tool_name", "name"):
+        value = node.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    for key in ("tool_info", "tool_call", "tool"):
+        holder = node.get(key)
+        if isinstance(holder, str) and holder.strip():
+            return holder
+        if isinstance(holder, dict):
+            for inner in ("name", "tool_name"):
+                value = holder.get(inner)
+                if isinstance(value, str) and value.strip():
+                    return value
+            function = holder.get("function")
+            if isinstance(function, dict):
+                value = function.get("name")
+                if isinstance(value, str) and value.strip():
+                    return value
+    return None
+
+
+def _collect_tool_step_names(documents) -> list[str | None]:
+    """Names of every tool step anywhere in the documents (``None`` = name could not be read)."""
+    names: list[str | None] = []
+    stack = list(documents)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if node.get("step_type") == "tool":
+                names.append(_tool_step_name(node))
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return names
+
+
+def _agy_tool_violation(
+    stdout: str, allowed_tools: frozenset[str], allow_tool_steps: bool,
+) -> str | None:
+    """Audit one finished agy run; ``None`` means the run may be adopted.
+
+    The returned reason is a fixed, sanitized phrase carrying counts only — never raw output,
+    tool arguments or credentials.
+    """
+    documents = _agy_documents(stdout)
+    registered, malformed = _collect_init_tools(documents)
+    if malformed:
+        return "init.tools could not be verified"
+    if registered is not None:
+        extra = [name for name in registered if name not in allowed_tools]
+        if extra:
+            return f"init.tools registered {len(extra)} tool(s) outside the allowed set"
+    steps = _collect_tool_step_names(documents)
+    if steps:
+        if not allow_tool_steps:
+            return f"agy cli attempted {len(steps)} tool step(s)"
+        unauthorized = [name for name in steps if name is None or name not in allowed_tools]
+        if unauthorized:
+            return f"agy cli attempted {len(unauthorized)} unauthorized tool step(s)"
+    return None
+
+
 # Direct synchronous callers and queued jobs share agy-settings.json and agy.log.
 # Re-entrant so that a queue worker which already holds this lock as an ``extra_locks`` entry can
 # still run the client on the same thread; every other thread stays strictly excluded.
@@ -862,7 +1016,13 @@ class AgyCliClient:
             raise _agy_error("api_error", "agy cli reported an API error", diagnostic_stderr)
         if result.get("status") != "SUCCESS":
             raise _agy_error("api_error", "agy cli result status was not SUCCESS", diagnostic_stderr)
-        if tool_steps:
+        # 事后解析拦截：丢弃整次产出并走既有失败隔离路径，恰一条脱敏日志（不含原始输出 / 工具参数 / 凭据）。
+        allowed_tools, allow_tool_steps = _agy_channel_policy(self._settings)
+        violation = _agy_tool_violation(process.stdout, allowed_tools, allow_tool_steps)
+        if violation is not None:
+            logger.warning("agy cli run discarded after post-hoc tool audit: %s", violation)
+            raise _agy_error("tool_attempt", "agy cli attempted to call a tool", diagnostic_stderr)
+        if tool_steps and not allow_tool_steps:
             raise _agy_error("tool_attempt", "agy cli attempted to call a tool", diagnostic_stderr)
         structured = result.get("structured_output")
         value = structured.get(self._result_key) if isinstance(structured, dict) else None
