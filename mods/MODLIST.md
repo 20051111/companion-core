@@ -17,13 +17,13 @@
 | :--- | :--- | :--- | :--- | :--- |
 | 1 | **`weather_sense`** | 纯规则零 LLM 异常气象感知（断崖温差/体感背离/恶劣降水/久阴骤晴）+ 按需问天气 | C6a 公共口（CC-03 / CC-11 规则匹配）+ 天气 API 白名单 | [DESIGN](./weather_sense/DESIGN.md) · [LINKAGE](./weather_sense/LINKAGE.md) |
 | 2 | **`emoji_tone`** | 动态区灵活调控 Emoji 频率/风格/黑名单（不改 `SOUL.md`，可随情绪退回纯文字） | 无（可选 CC-03 调试口） | [DESIGN](./emoji_tone/DESIGN.md) · [LINKAGE](./emoji_tone/LINKAGE.md) |
-| 3 | **`life_calendar`** | 法定节假日与调休补班 + 个人重大事件与纪念日（三段式时间感，手动清单独立可用） | C6a 公共口（CC-03 / CC-11 规则匹配；自动提取待 `night_digest`） | [DESIGN](./life_calendar/DESIGN.md) · [LINKAGE](./life_calendar/LINKAGE.md) |
+| 3 | **`life_calendar`** · ✅ 已交付 | 法定节假日与调休补班 + 个人重大事件与纪念日（三段式时间感，手动清单独立可用）。**M3-A 已交付，验收提交号 Stage 1 `54c56c9b` / Stage 2 `37967b0b`；夜间自动提取与行程改期/取消回传仍属 M8-B，未交付** | C6a 公共口（CC-03 / CC-11 规则匹配；自动提取待 `night_digest`） | [DESIGN](./life_calendar/DESIGN.md) · [LINKAGE](./life_calendar/LINKAGE.md) |
 
 ### 第二梯队：活人感核心底座与夜间大脑（需 v0.3 末期 C6a / C6b，4 个）
 
 | 序 | Mod | 核心定位 | 内核前置 | 专属文档 |
 | :--- | :--- | :--- | :--- | :--- |
-| 4 | **`sleep_rhythm`** | 围绕睡眠周期的在场节律、睡前收敛、底线果断下线、醒来到点通读补课 | C6a（CC-01/03/11）+ C6b（CC-02） | [DESIGN](./sleep_rhythm/DESIGN.md) · [LINKAGE](./sleep_rhythm/LINKAGE.md) · [CORE](./sleep_rhythm/CORE_CHANGES.md) |
+| 4 | **`sleep_rhythm`** · ✅ 已交付 | 围绕睡眠周期的在场节律、睡前收敛、底线果断下线、醒来到点通读补课。**M4 已交付，验收提交号 `5ebad370`** | C6a（CC-01/03/11）+ C6b（CC-02） | [DESIGN](./sleep_rhythm/DESIGN.md) · [LINKAGE](./sleep_rhythm/LINKAGE.md) · [CORE](./sleep_rhythm/CORE_CHANGES.md) |
 | 5 | **`mood_climate`** | 双轴情绪气候（心情 + 社交自尊心粘人度），坦诚克制、隔夜留有余温 | C6a（CC-01/03/06/07） | [DESIGN](./mood_climate/DESIGN.md) · [LINKAGE](./mood_climate/LINKAGE.md) · [CORE](./mood_climate/CORE_CHANGES.md) |
 | 6 | **`mind_spark`** | 短期挂念回响 + 统一外部引信枢纽 + 四道活人滤网 + 不回无下一条 + 专属早晚安 | C6a（CC-01/03/06/07/11）+ C6b（CC-04/05） | [DESIGN](./mind_spark/DESIGN.md) · [LINKAGE](./mind_spark/LINKAGE.md) · [CORE](./mind_spark/CORE_CHANGES.md) |
 | 7 | **`night_digest`** | 睡后/定时全天一次统一反刍中枢：近 3–5 日客观阶段印象 + 其它 Mod 提示词插入总线 | C6a（CC-01/03/06/07） | [DESIGN](./night_digest/DESIGN.md) · [LINKAGE](./night_digest/LINKAGE.md) · [CORE](./night_digest/CORE_CHANGES.md) |
