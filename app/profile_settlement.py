@@ -1,4 +1,4 @@
-"""C7b：由后台轮询触发的本地日结；不修改当前进程的静态提示头。"""
+"""后台轮询与显式请求共用的画像日结；不修改当前进程的静态提示头。"""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from threading import Lock
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.deterministic_state import c7e_enabled
 from app.profile_queue import ProfileQueue
 from app.profile_writer import apply_profile_deltas
 from app.purify_v8 import v8_enabled
@@ -72,7 +73,20 @@ def settle_profiles(
     now = datetime.fromtimestamp(clock(), ZoneInfo(config.timezone))
     if not 3 <= now.hour < 5:
         return SettlementResult("outside_window")
-    day = now.date().isoformat()
+    return _settle_day(config, now.date().isoformat(), commit_memory)
+
+
+def settle_requested_profiles(
+    config: Any, *, commit_memory: Callable[[], None], clock: Callable[[], float] = time.time,
+) -> SettlementResult:
+    """供 C7e 后台任务显式调用，不受自动轮询开关和时段限制。"""
+    if not c7e_enabled(config):
+        return SettlementResult("disabled")
+    now = datetime.fromtimestamp(clock(), ZoneInfo(config.timezone))
+    return _settle_day(config, now.date().isoformat(), commit_memory)
+
+
+def _settle_day(config: Any, day: str, commit_memory: Callable[[], None]) -> SettlementResult:
     size = 0
     failure = "database_failed"
     try:
