@@ -168,7 +168,7 @@ class AsyncWorker:
             return fast_worker_queue.get_fast_worker_queue().submit(callback, **kwargs)
 
     def _poll_digest(self) -> bool:
-        if session_digest._digest_disabled():
+        if session_digest.digest_disabled_for(getattr(self._core, "config", None)):
             return False
         if self._busy():
             return True
@@ -221,8 +221,11 @@ class AsyncWorker:
         now = time.monotonic_ns()
         drain_ns = self._cfg.drain_interval_seconds * _NS_PER_SECOND
         digest_ns = session_digest.DIGEST_IDLE_POLL_SECONDS * _NS_PER_SECOND
+        # 0 disables automatic git commits entirely: no commit on any cycle and no deadline entry,
+        # so the loop keeps its normal drain/digest cadence instead of spinning on a zero interval.
         git_ns = self._cfg.git_commit_interval_seconds * _NS_PER_SECOND
-        next_drain, next_digest, next_git = now, now + digest_ns, now + git_ns
+        next_git = now + git_ns if self._cfg.git_commit_interval_seconds > 0 else None
+        next_drain, next_digest = now, now + digest_ns
         has_direct_jobs = bool(self._mod_jobs)
         host = getattr(self._core, "mod_host", None)
         # Track registrations, not callbacks: the same callable may also be registered directly.
@@ -283,13 +286,16 @@ class AsyncWorker:
                 next_digest = time.monotonic_ns() + digest_ns if keep_polling else None
             if self._stop_event.is_set():
                 return
-            if time.monotonic_ns() >= next_git:
+            if next_git is not None and time.monotonic_ns() >= next_git:
                 self._commit_memory()
                 next_git = time.monotonic_ns() + git_ns
             if polls:
-                deadline = min([next_git] + [due for due in poll_deadlines if due is not None])
+                candidates = [due for due in poll_deadlines if due is not None]
+                if next_git is not None:
+                    candidates.append(next_git)
+                deadline = min(candidates) if candidates else time.monotonic_ns() + drain_ns
             else:
-                deadline = min(next_drain, next_git)
+                deadline = next_drain if next_git is None else min(next_drain, next_git)
                 if next_digest is not None:
                     deadline = min(deadline, next_digest)
             for index, (next_job, interval, callback) in enumerate(schedule):

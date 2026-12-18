@@ -3,6 +3,7 @@
 import inspect
 import json
 import logging
+import re
 import threading
 import time
 from contextlib import contextmanager
@@ -137,6 +138,66 @@ def test_s3_disabled_does_not_read_call_or_write(digest_core, summary_path, monk
     assert client.calls == []
     assert summary_path.exists() == False
     assert caplog.records == []
+
+
+def test_config_switch_defaults_to_enabled_and_can_close_digest(digest_core, summary_path, monkeypatch):
+    _append_turns(digest_core.raw_log, 3)
+    client = FakeDigestClient()
+    assert digest.digest_disabled_for(None) is False
+    assert digest.digest_disabled_for(SimpleNamespace()) is False
+    assert digest.digest_disabled_for(SimpleNamespace(session_digest=SimpleNamespace(enabled=True))) is False
+    assert digest.digest_disabled_for(SimpleNamespace(session_digest=SimpleNamespace(enabled=False))) is True
+
+    # 默认（无 session_digest 段）= 现状：正常生成。
+    assert digest.run_session_digest(digest_core, client=client) == "ok"
+    assert len(client.calls) == 1
+
+    digest_core.config.session_digest = SimpleNamespace(enabled=False)
+    monkeypatch.setattr(digest_core.raw_log, "read_all", lambda: pytest.fail("raw log read with digest disabled"))
+    assert digest.run_session_digest(digest_core, client=client) == "disabled"
+    assert len(client.calls) == 1
+
+
+def test_env_switch_still_closes_digest_when_config_is_enabled(digest_core, summary_path, monkeypatch):
+    _append_turns(digest_core.raw_log, 3)
+    client = FakeDigestClient()
+    digest_core.config.session_digest = SimpleNamespace(enabled=True)
+    monkeypatch.setenv("COMPANION_SESSION_DIGEST", "false")
+    monkeypatch.setattr(digest_core.raw_log, "read_all", lambda: pytest.fail("raw log read with digest disabled"))
+
+    assert digest.digest_disabled_for(digest_core.config) is True
+    assert digest.run_session_digest(digest_core, client=client) == "disabled"
+    assert client.calls == []
+    assert summary_path.exists() == False
+
+
+def test_config_section_false_closes_digest_after_load(tmp_path, example_yaml_path, monkeypatch):
+    monkeypatch.delenv("COMPANION_SESSION_DIGEST", raising=False)
+    text = example_yaml_path.read_text(encoding="utf-8")
+    patched, count = re.subn(r"(?m)^(session_digest:\n[ \t]*enabled:[ \t]*)true", r"\g<1>false", text)
+    assert count == 1
+    (tmp_path / "config.yaml").write_text(patched, encoding="utf-8")
+
+    cfg = load_config("config.yaml", repo_root=tmp_path)
+    assert cfg.session_digest.enabled is False
+    assert digest.digest_disabled_for(cfg) is True
+    # The environment variable keeps its own meaning and stays authoritative.
+    monkeypatch.setenv("COMPANION_SESSION_DIGEST", "1")
+    assert digest.digest_disabled_for(cfg) is True
+
+
+def test_env_only_helper_keeps_its_no_argument_signature(monkeypatch):
+    monkeypatch.delenv("COMPANION_SESSION_DIGEST", raising=False)
+    assert digest._digest_disabled() is False
+    monkeypatch.setenv("COMPANION_SESSION_DIGEST", "0")
+    assert digest._digest_disabled() is True
+
+
+def test_loaded_config_keeps_digest_enabled_by_default(fake_config):
+    assert fake_config.session_digest.enabled is True
+    assert digest.digest_disabled_for(fake_config) is False
+    closed = replace(fake_config, session_digest=replace(fake_config.session_digest, enabled=False))
+    assert digest.digest_disabled_for(closed) is True
 
 
 def test_s4_success_writes_exact_record_and_prompt(digest_core, summary_path):

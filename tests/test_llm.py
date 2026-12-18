@@ -1160,17 +1160,61 @@ def _openai_compat_with_recorded_create(fake_config, **kwargs):
 def test_openai_compat_web_search_off_by_default_keeps_request_body_unchanged(fake_config):
     client, captured = _openai_compat_with_recorded_create(fake_config)
     assert client.web_search is False
+    assert client.web_search_form == "web_search_options"
     assert client.chat(**_call_args()) == "ok"
     assert "tools" not in captured
+    assert "web_search_options" not in captured
     assert set(captured) == {"model", "messages"}
 
 
-def test_openai_compat_web_search_on_adds_server_side_search_tool(fake_config):
+def test_openai_compat_web_search_on_uses_web_search_options_by_default(fake_config):
     client, captured = _openai_compat_with_recorded_create(fake_config, web_search=True)
+    assert client.web_search_form == "web_search_options"
     assert client.chat(**_call_args()) == "ok"
-    assert captured["tools"] == [{"type": "web_search"}]
+    # Default wire form: the measured-working {"web_search_options": {}}.
+    assert captured["web_search_options"] == {}
+    assert "tools" not in captured
     # Search rides alongside, never instead of, the thinking kwargs.
     assert "reasoning_effort" not in captured
+
+
+def test_openai_compat_web_search_openai_tools_form_is_explicit_opt_in(fake_config):
+    client, captured = _openai_compat_with_recorded_create(
+        fake_config, web_search=True, web_search_form="openai_tools",
+    )
+    assert client.web_search_form == "openai_tools"
+    assert client.chat(**_call_args()) == "ok"
+    assert captured["tools"] == [{"type": "web_search"}]
+    assert "web_search_options" not in captured
+
+
+@pytest.mark.parametrize("web_search", [False, True])
+def test_openai_main_chat_web_search_rides_alongside_thinking(fake_config, web_search):
+    client, captured = _openai_compat_with_recorded_create(fake_config, web_search=web_search)
+    client.configure_main_chat(thinking_effort="low", reasoning_debug=False)
+    assert client.chat(**_call_args()) == "ok"
+    assert captured["reasoning_effort"] == "low"
+    if web_search:
+        assert captured["web_search_options"] == {}
+    else:
+        # Closed state: the main-chat request body keeps exactly the pre-patch keys.
+        assert set(captured) == {"model", "messages", "reasoning_effort"}
+    assert "tools" not in captured
+
+
+def test_openai_compat_web_search_form_is_ignored_when_search_is_off(fake_config):
+    for form in ("web_search_options", "openai_tools"):
+        client, captured = _openai_compat_with_recorded_create(
+            fake_config, web_search=False, web_search_form=form,
+        )
+        assert client.chat(**_call_args()) == "ok"
+        assert set(captured) == {"model", "messages"}
+
+
+def test_openai_compat_web_search_form_rejects_unknown_value(fake_config):
+    for bad in ("tools", "", "WEB_SEARCH_OPTIONS", None):
+        with pytest.raises(ConfigError, match="web_search_form"):
+            _openai_compat_with_recorded_create(fake_config, web_search=True, web_search_form=bad)
 
 
 def test_openai_compat_web_search_is_normalized_to_bool(fake_config):
@@ -1194,3 +1238,4 @@ def test_openai_compat_web_search_does_not_touch_fallback_or_workers(fake_config
     )
     fallback = build_fallback_client(config)
     assert isinstance(fallback, OpenAICompatClient) and fallback.web_search is False
+    assert fallback.web_search_form == "web_search_options"

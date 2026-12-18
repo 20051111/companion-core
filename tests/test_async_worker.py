@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import re
 import subprocess
 import threading
 from dataclasses import replace
@@ -14,7 +15,7 @@ import pytest
 
 from app import async_worker, core as core_module, session_digest
 from app.async_worker import AsyncWorker, RedlineGuardClient, scan_redline
-from app.config import AsyncWorkerCfg, load_config
+from app.config import AsyncWorkerCfg, ConfigError, load_config
 from app.context_builder import ContextBuilder
 from app.embedder import FakeEmbedder
 from app.llm import FakeClient, LLMError
@@ -232,6 +233,85 @@ def test_s2_digest_uses_existing_idle_trigger_and_injects_guard(tmp_path, monkey
     else:
         run.assert_not_called()
         factory.assert_not_called()
+
+
+@pytest.mark.parametrize("interval,expected_commits", [(0, []), (90, [90, 180, 270])])
+def test_git_commit_interval_zero_disables_auto_commit_entirely(tmp_path, monkeypatch, interval, expected_commits):
+    core = _stub_core(tmp_path, drain_interval_seconds=40, git_commit_interval_seconds=interval)
+    nanoseconds = 0
+    drains, commits = [], []
+    ns_per_second = 1_000_000_000
+
+    def elapsed():
+        return nanoseconds // ns_per_second
+
+    class VirtualStop:
+        def is_set(self):
+            return elapsed() >= 281
+
+        def wait(self, seconds):
+            nonlocal nanoseconds
+            assert seconds > 0  # A disabled git switch must not turn the loop into a zero-wait spin.
+            nanoseconds += round(seconds * ns_per_second)
+            return self.is_set()
+
+    core.pager = SimpleNamespace(periodic_drain=lambda: drains.append(elapsed()))
+    worker = AsyncWorker(core)
+    worker._stop_event = VirtualStop()
+    commit = Mock(side_effect=lambda: commits.append(elapsed()))
+    monkeypatch.setattr(async_worker, "time", SimpleNamespace(monotonic_ns=lambda: nanoseconds))
+    monkeypatch.setattr(session_digest, "DIGEST_IDLE_POLL_SECONDS", 60)
+    monkeypatch.setattr(session_digest, "_digest_disabled", lambda: True)
+    monkeypatch.setattr(worker, "_commit_memory", commit)
+
+    worker._run()
+
+    assert commits == expected_commits
+    assert commit.call_count == len(expected_commits)
+    assert drains == [0, 40, 80, 120, 160, 200, 240, 280]
+
+
+def _config_with_git_interval(tmp_path, example_yaml_path, value):
+    text = example_yaml_path.read_text(encoding="utf-8")
+    patched, count = re.subn(r"(?m)^([ \t]*git_commit_interval_seconds:[ \t]*)\S+", rf"\g<1>{value}", text)
+    assert count == 1
+    name = f"config-{str(value).replace('-', 'neg')}.yaml"
+    (tmp_path / name).write_text(patched, encoding="utf-8")
+    return name
+
+
+def test_config_keeps_zero_git_interval_as_disable_and_rejects_negative(tmp_path, example_yaml_path):
+    # Default stays unchanged; 0 is a legal "never commit" value; negatives stay invalid.
+    assert AsyncWorkerCfg().git_commit_interval_seconds == 3600
+    zero = load_config(_config_with_git_interval(tmp_path, example_yaml_path, 0), repo_root=tmp_path)
+    assert zero.async_worker.git_commit_interval_seconds == 0
+    with pytest.raises(ConfigError, match="async_worker.git_commit_interval_seconds: must be at least 0"):
+        load_config(_config_with_git_interval(tmp_path, example_yaml_path, -1), repo_root=tmp_path)
+
+
+def test_poll_digest_follows_config_switch_and_env(tmp_path, monkeypatch):
+    monkeypatch.delenv("COMPANION_SESSION_DIGEST", raising=False)
+    core = _stub_core(tmp_path)
+    read_all = Mock(return_value=[])
+    core.raw_log = SimpleNamespace(read_all=read_all)
+    busy = Mock(return_value=False)
+    run = Mock(return_value="ok")
+    monkeypatch.setattr(session_digest, "run_session_digest", run)
+    monkeypatch.setattr(session_digest, "build_digest_client", Mock(return_value=FakeClient(["unused"])))
+    worker = AsyncWorker(core, is_busy=busy, clock=lambda: _NOW)
+
+    assert worker._poll_digest() is True  # No session_digest section: today's behaviour.
+    assert read_all.call_count == 1
+
+    core.config.session_digest = SimpleNamespace(enabled=False)
+    assert worker._poll_digest() is False
+    assert read_all.call_count == 1
+
+    core.config.session_digest = SimpleNamespace(enabled=True)
+    monkeypatch.setenv("COMPANION_SESSION_DIGEST", "false")
+    assert worker._poll_digest() is False
+    assert read_all.call_count == 1
+    run.assert_not_called()
 
 
 def _git(repo, *args):
