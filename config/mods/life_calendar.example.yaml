@@ -1,0 +1,33 @@
+# life_calendar 声明模板（示例）。
+# 使用方法：复制为同目录下的 `life_calendar.yaml` 后才会被宿主加载
+# （模板入库、本地正式声明被 .gitignore 忽略）。
+#
+# 本文件只放身份与开关；宿主对声明字段做严格校验，仅认可
+# enabled / module / snapshot_exclude / requires / optional / network，
+# 未知字段或类型错误会整份拒绝加载，因此这里不得添加任何业务参数。
+#
+# 业务参数（个人事件提前预热天数、近期扫描天数、注入条数上限、按需顺延轮数、
+# 重大日 spark_signal 同类长冷却、当日防复读窗口、农历 / 节假日判定开关等）
+# 不在本声明内，统一外置到 `modsdata/life_calendar/params.yaml`
+# （缺失时由 Mod 在启动期原子生成带中文注释的模板）；参数只在进程启动时读取，不热重载，改后须重启。
+# 个人重大事件清单在 `modsdata/life_calendar/events.yaml`（可用管理员 `/cal add|del|list` 维护），
+# 可选的法定节假日 / 调休覆盖表在 `modsdata/life_calendar/holidays_override.yaml`。
+#
+# 开启前提（三项都必须显式打开，缺一即关闭态）：
+#   1) 宿主总开关 `mod_host.enabled`（config.yaml，默认 false）；
+#   2) 动态区注入开关 `mod_host.inject_enabled`（config.yaml，默认 false）；
+#   3) 本 Mod 的 `enabled: true`。
+#
+# 关闭态（默认）：宿主不 import 本 Mod，主链路输出与静态 system_instruction 逐字节不变，
+# 零额外 IO、零日志、零网络。
+#
+# 网络：本 Mod 为纯本地纯规则实现（内置公历 / 农历 / 法定节假日与调休表驱动），
+# 零网络、零 LLM、零新增依赖，不实现宿主 CC-08 的网络探索句柄。
+#
+# 本文件不含任何密钥、凭据或登录态。
+
+enabled: false               # 出厂默认 false；关闭态不注入任何动态块、零额外 IO、零日志、零网络
+module: mods.life_calendar   # 解析后必须落在 <repo_root>/mods/life_calendar/ 内
+network: false               # 零网络：不发起任何外部访问，节假日 / 调休 / 农历全部由内置纯代码表判定
+snapshot_exclude: []         # 本 Mod 无在线缓存目录；L0 个性化数据（params.yaml / events.yaml /
+                             # holidays_override.yaml / cooldown.json）随 config/ 与 modsdata/ 整目录进快照
