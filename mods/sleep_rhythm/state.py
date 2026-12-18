@@ -6,6 +6,7 @@
 - 本周期**已采样**的计划入睡 / 计划起床时间与基准类型（工作日 / 休息日；重启后原样沿用，不重抽）；
 - 昨晚晚睡偏移（客观分钟数）与本周期已生效的熬夜补偿分钟数；
 - 离线积压水位；
+- 手动唤醒宽限的绝对截止时间（epoch 秒，重启不续期）；
 - 上次采样周期标识（``cycle_id``）。
 
 硬口径：
@@ -56,6 +57,7 @@ class State:
     rest_day: bool = False
     pending_count: int = 0
     sampled_at: float = 0.0
+    manual_wake_until: float = 0.0
 
     @property
     def has_plan(self) -> bool:
@@ -146,6 +148,7 @@ _PARSERS = {
     "rest_day": _parse_bool,
     "pending_count": _bounded_int(0, _MAX_PENDING),
     "sampled_at": _epoch,
+    "manual_wake_until": _epoch,
 }
 
 _FIELD_NAMES = frozenset(_PARSERS)
@@ -161,6 +164,7 @@ _EXPECTED: dict[str, str] = {
     "rest_day": "bool (true = 本周期按休息日基准采样)",
     "pending_count": f"int in [0, {_MAX_PENDING}]",
     "sampled_at": "finite number >= 0 (epoch seconds)",
+    "manual_wake_until": "finite number >= 0 (epoch seconds; 0 = no grace)",
 }
 
 
