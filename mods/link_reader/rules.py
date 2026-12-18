@@ -77,7 +77,7 @@ def is_own_rule(rule_id: object) -> bool:
 
 
 def asks_for_excerpt(text: object) -> bool:
-    """窗口外仅点名域名还不够，必须明确询问内容才可单次查缓存。"""
+    """窗口内点名非当前域名时，明确询问内容才查对应缓存。"""
     return isinstance(text, str) and any(
         word in text for word in ("要点", "摘要", "总结", "概括", "主要内容", "讲了什么", "说了什么")
     )
@@ -86,7 +86,7 @@ def asks_for_excerpt(text: object) -> bool:
 def carry_turns(params: object) -> int:
     """从 ``params`` 取追问顺延轮数；非法 / 缺失回退 :data:`DEFAULT_CARRY_TURNS`。"""
     value = getattr(params, "carry_turns", None)
-    if type(value) is int and 0 <= value <= 10:
+    if type(value) is int and value in (2, 3):
         return value
     return DEFAULT_CARRY_TURNS
 

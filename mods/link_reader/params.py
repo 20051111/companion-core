@@ -34,7 +34,7 @@ PARAMS_FILE_NAME = "params.yaml"
 class Params:
     """外置参数全集（追问窗口 / 取回上限 / 缓存与注入体积）。"""
 
-    #: 命中规则后顺延保留摘要的追问轮数（0 表示只在当轮有效）。
+    #: 从链接提交轮之后算起的追问轮数（2 或 3）。
     carry_turns: int = 2
     #: 每次探索最多采纳的结果条数（宿主硬上限 5）。
     max_results: int = 1
@@ -53,7 +53,7 @@ class Params:
 DEFAULTS = Params()
 
 _DESCRIPTIONS: dict[str, str] = {
-    "carry_turns": "命中链接规则后顺延保留摘要的追问轮数（0–10）",
+    "carry_turns": "链接提交后的追问轮数（2–3，域名命中不续期）",
     "max_results": "每次探索最多采纳的结果条数（1–5）",
     "timeout_seconds": "单次探索的等待超时（秒，必须 > 0 且 ≤ 60）",
     "result_ttl_seconds": "取回结果在本地缓存中的有效期（秒，至少 60）",
@@ -93,7 +93,7 @@ def _bounded_int(low: int, high: int):
 
 
 _PARSERS = {
-    "carry_turns": _bounded_int(0, 10),
+    "carry_turns": _bounded_int(2, 3),
     "max_results": _bounded_int(1, 5),
     "timeout_seconds": _bounded_number(0, 60, low_open=True),
     "result_ttl_seconds": _bounded_int(60, 604800),
@@ -103,7 +103,7 @@ _PARSERS = {
 }
 
 _EXPECTED: dict[str, str] = {
-    "carry_turns": "int in [0, 10]",
+    "carry_turns": "int in [2, 3]",
     "max_results": "int in [1, 5]",
     "timeout_seconds": "finite number in (0, 60]",
     "result_ttl_seconds": "int in [60, 604800]",

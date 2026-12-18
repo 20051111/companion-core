@@ -386,6 +386,12 @@ def test_cc11_new_domain_preserves_followup_window_and_expires(box):
     hits, blocks = scan_turn("a.example 呢？", window + 3)
     assert any(h.rule_id == rules.DOMAIN_RULE_ID and not h.carried for h in hits)
     assert blocks == (), "域名命中不得重新打开已结束的摘录窗口"
+    hits, blocks = scan_turn("a.example 的摘要是什么？", window + 4)
+    assert any(h.rule_id == rules.DOMAIN_RULE_ID and not h.carried for h in hits)
+    assert blocks == ()
+    hits, blocks = scan_turn("继续讲讲", window + 5)
+    assert any(h.rule_id == rules.DOMAIN_RULE_ID and h.carried for h in hits)
+    assert blocks == ()
     assert len(explorer.calls) == 1 and future.result_calls == 1
 
 

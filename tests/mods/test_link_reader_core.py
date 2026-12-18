@@ -85,7 +85,7 @@ def test_second_load_of_generated_template_emits_no_warning(tmp_path, caplog):
 def test_valid_overrides_take_effect_without_rewriting_file(tmp_path):
     path = tmp_path / PARAMS_FILE_NAME
     path.write_text(
-        "carry_turns: 5\n"
+        "carry_turns: 3\n"
         "max_results: 3\n"
         "timeout_seconds: 12.5\n"
         "result_ttl_seconds: 120\n"
@@ -97,7 +97,7 @@ def test_valid_overrides_take_effect_without_rewriting_file(tmp_path):
     written = path.read_bytes()
 
     assert load_params(path) == Params(
-        carry_turns=5,
+        carry_turns=3,
         max_results=3,
         timeout_seconds=12.5,
         result_ttl_seconds=120,
@@ -106,6 +106,13 @@ def test_valid_overrides_take_effect_without_rewriting_file(tmp_path):
         cache_max_entries=7,
     )
     assert path.read_bytes() == written
+
+
+@pytest.mark.parametrize("value", [0, 1, 4, 5, 10])
+def test_out_of_window_carry_turns_use_default(tmp_path, value):
+    path = tmp_path / PARAMS_FILE_NAME
+    path.write_text(f"carry_turns: {value}\nmax_results: 3\n", encoding="utf-8")
+    assert load_params(path) == Params(carry_turns=2, max_results=3)
 
 
 def test_invalid_values_fall_back_per_key_with_one_warning_each(tmp_path, caplog):
@@ -147,12 +154,12 @@ def test_non_finite_numbers_fall_back(tmp_path, caplog, literal):
 
 def test_unknown_key_logs_name_only(tmp_path, caplog):
     path = tmp_path / PARAMS_FILE_NAME
-    path.write_text("mystery_key: SECRET_UNKNOWN_VALUE\ncarry_turns: 4\n", encoding="utf-8")
+    path.write_text("mystery_key: SECRET_UNKNOWN_VALUE\ncarry_turns: 3\n", encoding="utf-8")
 
     with caplog.at_level(logging.WARNING, logger=PARAMS_LOGGER):
         params = load_params(path)
 
-    assert params == Params(carry_turns=4)
+    assert params == Params(carry_turns=3)
     records = _warnings(caplog)
     assert len(records) == 1
     message = records[0].getMessage()

@@ -84,12 +84,12 @@ def test_is_own_rule_rejects_everything_else(bad):
 # --------------------------------------------------------------------------- 追问顺延轮数
 
 
-@pytest.mark.parametrize("value", [0, 1, 2, 10])
+@pytest.mark.parametrize("value", [2, 3])
 def test_carry_turns_accepts_in_range_ints(value):
     assert carry_turns(SimpleNamespace(carry_turns=value)) == value
 
 
-@pytest.mark.parametrize("bad", [None, -1, 11, 1.5, "2", True, False, [2], object()])
+@pytest.mark.parametrize("bad", [None, -1, 0, 1, 4, 10, 11, 1.5, "2", True, False, [2], object()])
 def test_carry_turns_falls_back_on_invalid_values(bad):
     assert carry_turns(SimpleNamespace(carry_turns=bad)) == DEFAULT_CARRY_TURNS
 
@@ -233,13 +233,28 @@ def test_domain_refresh_preserves_real_url_window(tmp_path, monkeypatch, window)
 
     hits, blocks = turn(30, "second.example 的要点呢？")
     assert [(hit.rule_id, hit.carried) for hit in hits] == [(DOMAIN_RULE_ID, False)]
-    assert "离线摘录2" in blocks[0]
+    assert blocks == (), "明确询问要点也不能绕过期限"
     hits, blocks = turn(31, "继续")
     assert [(hit.rule_id, hit.carried) for hit in hits] == [(DOMAIN_RULE_ID, True)]
     assert blocks == (), "点名查缓存不能续期自动摘录"
     hits, blocks = turn(32, "first.example 的摘要是什么？")
-    assert "离线摘录1" in blocks[0] and "离线摘录2" not in blocks[0]
+    assert [(hit.rule_id, hit.carried) for hit in hits] == [(DOMAIN_RULE_ID, False)]
+    assert blocks == ()
     assert len(requests) == 2
+
+    # 连续提交两条链接，让两个独立的追问窗口重叠。
+    for number, domain in enumerate(("first.example", "second.example"), start=33):
+        url = f"https://{domain}/new"
+        _, (placeholder,) = turn(number, url)
+        assert "尚未读取到该链接内容" in placeholder
+        requests[-1].set_result([{"title": f"离线摘录{number - 32}", "url": url}])
+    hits, blocks = turn(35, "first.example 的摘要是什么？")
+    assert any(h.rule_id == DOMAIN_RULE_ID and not h.carried for h in hits)
+    assert "离线摘录1" in blocks[0] and "离线摘录2" not in blocks[0]
+    hits, blocks = turn(36, "second.example 的要点呢？")
+    assert any(h.rule_id == DOMAIN_RULE_ID and not h.carried for h in hits)
+    assert "离线摘录2" in blocks[0] and "离线摘录1" not in blocks[0]
+    assert len(requests) == 4
 
 
 # --------------------------------------------------------------------------- 源码纪律

@@ -217,7 +217,6 @@ class Runtime:
         self._hosts: list[str] = []
         self._hit_domain = ""
         self._turn_index = 0
-        self._followup_until = 0
         self._hit = False
         self._hit_key: object = None
         self._counters = {
@@ -308,13 +307,17 @@ class Runtime:
             self._turn_index += 1
             urls = extract_urls(_field(turn, "text"))
             if urls:
-                self._followup_until = self._turn_index + carry_turns(self.params)
                 self._start_request(urls, key)
         except Exception as exc:
             self._warn("turn start failed", exc)
 
     def _has_hit(self, key: object) -> bool:
         return self._hit and key is not None and self._hit_key == key
+
+    def _in_window(self, record: dict) -> bool:
+        # 只认本进程的提交轮；完成、命中域名、重启加载缓存都不能续期。
+        start = record.get("submitted_turn")
+        return start is not None and 1 <= self._turn_index - start <= carry_turns(self.params)
 
     def dynamic_blocks(self, turn: object = None) -> tuple:
         """提交当轮只报占位或失败；即使结果已缓存，也仅在后续轮次命中本 Mod 规则时展示。"""
@@ -325,17 +328,17 @@ class Runtime:
             hit = self._has_hit(key)
             record = self._current
             same_turn = record is not None and key is not None and record.get("turn_key") == key
-            # 域名直接命中可以重置宿主规则倒计时，但不能续期这条链接的摘录。
-            followup = hit and not same_turn and self._turn_index <= self._followup_until
             domain = self._hit_domain if hit else ""
-            if followup and domain and record is not None:
-                followup = domain == _host_of(record["display_url"])
-            if record is not None and (same_turn or followup):
-                block = self._render_record(record, allow_results=followup)
-            elif hit and (record is None or (domain and asks_for_excerpt(_field(turn, "text")))):
-                # 点名追问只查对应域名的有效缓存，不提交探索，也不延长原顺延窗口。
-                entry = self._latest_entry(domain)
-                if entry is not None:
+            if same_turn:
+                block = self._render_record(record, allow_results=False)
+            elif hit and record is not None and self._in_window(record):
+                if not domain or domain == _host_of(record["display_url"]):
+                    block = self._render_record(record, allow_results=True)
+                elif asks_for_excerpt(_field(turn, "text")):
+                    # 点名旧链接时还要检查它自己的窗口，不能借新链接续期。
+                    entry = self._latest_entry(domain)
+                    if entry is None or not self._in_window(entry):
+                        return ()
                     block = render_results(
                         entry.get("display_url", ""),
                         entry.get("results", ()),
@@ -386,6 +389,7 @@ class Runtime:
             "results": (),
             "unread": unread,
             "turn_key": turn_key,
+            "submitted_turn": self._turn_index,
         }
         self._remember_hosts(urls)
         query, reason = _prepare_query(first)
@@ -485,6 +489,7 @@ class Runtime:
             "key": key,
             "display_url": record.get("display_url", ""),
             "results": tuple(record.get("results", ())),
+            "submitted_turn": record["submitted_turn"],  # 仅内存，不能跨进程恢复轮次
             "saved_at": now,
             "expires_at": now + self.ttl_seconds,
         }
@@ -693,7 +698,9 @@ class Runtime:
                 "results": (),
                 "unread": (),
                 "turn_key": None,
+                "submitted_turn": self._turn_index,
             }
+            self._current = record
             if record["key"]:
                 self._pending[record["key"]] = {"future": future, "record": record}
                 self._trim_pending()
