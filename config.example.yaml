@@ -200,3 +200,13 @@ media:
   max_items: 4                   # 单回合允许的媒体条数上限（正整数；超出即拒绝）
   max_audio_bytes: 10485760      # 单段音频的字节上限（正整数；C1 仅作闸门，不做转码）
   max_image_pixels: 40000000     # 单张图片的像素总数上限（宽×高，正整数；防解压炸弹）
+
+# ---------- C7 记忆双轨（默认关闭；关闭态与现状逐字节一致） ----------
+# 只能写 true / false（严格布尔），其他值一律报 expected a boolean。
+# 开启前必须做的真机验证：
+#   1) 用真实 agy CLI 提纯一批同时含 hard_fact / profile / episode 的 JSON，确认成功落库；
+#   2) 确认同一批内 glossary 与 hard_fact upsert 共存时分别落各自表、无整批拒绝；
+#   3) 确认画像日结在 03:00–05:00 窗口成功，且 memory/ 内 USER.md 有 git 备份；
+#   4) 确认 system_state 写入与过期清理正常。
+c7_enabled: false   # v8 提纯契约开关。开启后效果：启用 v8 提纯契约、硬事实与画像 delta 入队；开启前提：purify_backend.kind == "agy_cli"，否则不生效（保持关闭态行为）；默认关闭
+c7e_enabled: false  # C7e 确定性状态开关。开启后效果：启用确定性状态写入、过期清理与画像显式日结；独立于 v8，不依赖 purify_backend.kind；默认关闭

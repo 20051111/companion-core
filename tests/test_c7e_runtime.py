@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app import cli_chat, deterministic_state, qq_bot
+from app import cli_chat, qq_bot
 from app.async_worker import AsyncWorker
 from app.config import PathsCfg, load_config
 from app.embedder import FakeEmbedder
@@ -32,8 +32,9 @@ def runtime(tmp_path, env, local_mods, example_yaml_path, monkeypatch):
         cfg, paths=PathsCfg(str(env.user.parent), str(tmp_path / 'queue.db')),
         mod_host=replace(cfg.mod_host, enabled=True),
         models=replace(cfg.models, main_chat_thinking_effort='none'),
+        # 显式布尔开关：正式配置字段优先，不再依赖模块常量回退。
+        c7e_enabled=True,
     )
-    monkeypatch.setattr(deterministic_state, 'C7E_ENABLED', True)
     assert not cli_chat.v8_enabled(cfg)
     monkeypatch.setattr(cli_chat, 'load_config', lambda path: cfg)
     monkeypatch.setattr(cli_chat, '_default_client_factory', lambda *a, **kw: FakeClient(['照常回复']))
