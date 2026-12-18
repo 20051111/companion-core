@@ -1,0 +1,41 @@
+# link_reader 声明模板（示例）。
+# 使用方法：复制为同目录下的 `link_reader.yaml` 后才会被宿主加载
+# （模板入库、本地正式声明被 .gitignore 忽略）。
+#
+# 本文件只放身份与开关；宿主对声明字段做严格校验，仅认可
+# enabled / module / snapshot_exclude / requires / optional / network，
+# 未知字段或类型错误会整份拒绝加载，因此这里不得添加任何业务参数。
+#
+# 业务参数（追问窗口轮数、每次探索采纳条数、等待超时、缓存 TTL 与条数上限、
+# 注入块字符上限、未读标注条数上限等）不在本声明内，统一外置到
+# `modsdata/link_reader/params.yaml`（缺失时由 Mod 在启动期原子生成带中文注释的模板）；
+# 参数只在进程启动时读取，不热重载，改后须重启。
+#
+# 开启前提（三项都必须显式打开，缺一即关闭态）：
+#   1) 宿主总开关 `mod_host.enabled`（config.yaml，默认 false）；
+#   2) 动态区注入开关 `mod_host.inject_enabled`（config.yaml，默认 false）；
+#   3) 本 Mod 的 `enabled: true`。
+#
+# 关闭态（默认）：宿主不 import 本 Mod，主链路输出与静态 system_instruction 逐字节不变，
+# 零额外 IO、零日志、零网络。
+#
+# 网络：唯一审批来源就是本文件的 `network: true`（缺省 = 拒绝，宿主不提供任何其它开启途径）。
+# 获批后本 Mod 仅经宿主 CC-08 只读探索句柄（bind_net_explorer）提交一次探索，
+# 只读、无凭据；不自行实现 HTTP 抓取器（不引入 urllib / httpx 等任何新出口）、
+# 不新增第三方依赖，URL 里的 token 不外传、不落日志、不写 media_refs。
+# 注入动态区的外部材料一律视为不可信数据。
+#
+# 已知限制（MVP，必须如实理解）：本 Mod 在 `on_turn_start` 提交一次只读探索，
+# 结果**当轮拿不到**，需在后续 2–3 轮追问窗口内经宿主 CC-11 规则命中才注入；
+# 当轮未就绪时只注入客观占位「尚未读取到该链接内容」，绝不声称已读、绝不编造页面内容。
+# 每轮只取首条 URL，其余链接坦诚标注未读；超长 URL（query 超宿主 200 字符上限）坦诚拒绝。
+#
+# 本文件不含任何密钥、凭据或登录态。
+
+enabled: false                     # 出厂默认 false；关闭态不注入任何动态块、零额外 IO、零日志、零网络
+module: mods.link_reader           # 解析后必须落在 <repo_root>/mods/link_reader/ 内
+network: true                      # 唯一网络审批来源：仅经宿主只读探索句柄，无凭据；缺省即拒绝
+snapshot_exclude:
+  # 探索结果的本地缓存，含不可信第三方正文，可随时重拉，属 L1 缓存；
+  # 必须排除以防外部正文里的示例 Token 误触发全局密钥扫描中止整次快照。路径相对仓库根。
+  - modsdata/link_reader/cache
