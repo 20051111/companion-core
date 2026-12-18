@@ -39,6 +39,12 @@ def assemble(tmp_path, monkeypatch):
             purify_backend=replace(base.purify_backend, kind=backend),
         )
         monkeypatch.setattr(cli_chat, "load_config", lambda path: cfg)
+        # ContextBuilder reads the static prompt profile at construction; the isolated
+        # workspace needs its own copies so no real memory/ file is ever touched.
+        memory = tmp_path / "memory"
+        memory.mkdir(parents=True, exist_ok=True)
+        (memory / "SOUL.md").write_text("# SOUL\n", encoding="utf-8")
+        (memory / "USER.md").write_text("# USER\n", encoding="utf-8")
         core = cli_chat.build_core(tmp_path / "config.yaml", embedder=object())
         cores.append(core)
         core._now = clock
