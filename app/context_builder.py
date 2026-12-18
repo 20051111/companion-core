@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_HARD_FACT_BLOCK_CHARS = 4096
+
 
 class ContextBuildError(Exception):
     """Raised when the static prompt files or dynamic context are invalid."""
@@ -322,13 +324,13 @@ class ContextBuilder:
             logger.warning("hard fact upcoming lookup failed", exc_info=True)
             upcoming = []
         try:
-            matches = store.search(query, limit=8)
+            matches = store.search(query, limit=8, now=now, timezone_name=self._timezone_name)
         except Exception:
             logger.warning("hard fact search failed", exc_info=True)
             matches = []
 
         seen = set()
-        lines = []
+        rows = []
         for fact in upcoming + matches:
             if fact.fact_id in seen or (fact.valid_until is not None and fact.valid_until <= now):
                 continue
@@ -340,8 +342,27 @@ class ContextBuilder:
                 except ContextBuildError:
                     logger.warning("invalid hard fact target time for %s", fact.fact_id)
                     continue
-            lines.append(f"- {stamp}{xml_escape(fact.text)}\n")
-        return "<hard_facts>\n" + "".join(lines) + "</hard_facts>\n" if lines else ""
+            rows.append((f"- {stamp}", fact.text))
+        if not rows:
+            return ""
+
+        opening, closing = "<hard_facts>\n", "</hard_facts>\n"
+        remaining = _HARD_FACT_BLOCK_CHARS - len(opening) - len(closing)
+        remaining -= sum(len(prefix) + 1 for prefix, _ in rows)
+        lines = []
+        for index, (prefix, text) in enumerate(rows):
+            # Reserve space for later search hits even when upcoming facts are long.
+            budget = remaining // (len(rows) - index)
+            body = xml_escape(text[:budget + 1])
+            if len(body) > budget:
+                body = body[:budget - 1]
+                # Never leave a partial XML entity before the ellipsis.
+                if body.rfind("&") > body.rfind(";"):
+                    body = body[:body.rfind("&")]
+                body += "…"
+            lines.append(f"{prefix}{body}\n")
+            remaining -= len(body)
+        return opening + "".join(lines) + closing
 
     def _turn_context(self, now: int, prev: RawMessage | None) -> str:
         lines = [f"当前时间：{format_local_time(now, self._timezone_name)}"]

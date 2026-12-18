@@ -1,7 +1,9 @@
 import sqlite3
 from contextlib import closing
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
+from xml.etree import ElementTree
 
 import pytest
 
@@ -100,9 +102,49 @@ def test_host_uses_same_query_as_vector(args, facts, catchup):
     spy = Mock(wraps=facts)
     ctx = ContextBuilder(**args, hard_facts=spy).build_host_turn(request)
     args['retriever'].search.assert_called_once_with(query, mark_accessed=False)
-    spy.search.assert_called_once_with(query, limit=8)
+    spy.search.assert_called_once_with(query, limit=8, now=NOW, timezone_name='Asia/Shanghai')
     assert ctx.user_text.index('相关事实') < ctx.user_text.index('<injected_blocks>')
     assert '相关事实' not in ctx.system_instruction
+
+
+def test_next_wednesday_afternoon_recalled_only_in_dynamic_tail(args, facts):
+    now = int(datetime.fromisoformat('2026-12-19T03:00:00+08:00').timestamp())
+    target = now + 108 * 3600  # Wednesday 15:00 Shanghai, 07:00 UTC
+    args['clock'] = lambda: now
+    for label, offset in [('评审会', 0), ('上午体检', -6), ('次日聚餐', 24), ('已取消的培训', 1)]:
+        fact = facts.upsert(
+            kind='日程约定', text=label, target_time=target + offset * 3600,
+            source_msg_ids=(1,), now=now - 60,
+        )
+        if label == '已取消的培训':
+            facts.invalidate(fact.fact_id, now=now)
+    assert facts.upcoming(now=now) == []
+    query = '下周三下午我要干嘛？'
+    baseline = ContextBuilder(**args).build(query)
+    builder = ContextBuilder(**args, hard_facts=facts)
+    ctx = builder.build(query)
+    block = '<hard_facts>\n- [2026-12-23 15:00:00 星期三] 评审会\n</hard_facts>\n'
+    assert ctx.user_text == baseline.user_text.replace('<turn_context>', block + '<turn_context>')
+    assert ctx.system_instruction == baseline.system_instruction
+    assert '<hard_facts>' not in builder.build('怎么做番茄炒蛋？').user_text
+
+
+def test_escaped_block_budget_and_both_channel_limits(args, facts):
+    for i in range(10):
+        add(facts, f'近期{i} ' + '<&>' * 2000, i + 1)
+        add(facts, f'图书馆{i} ' + '&<>' * 2000)
+    ctx = ContextBuilder(**args, hard_facts=facts).build('图书馆')
+    start = ctx.user_text.index('<hard_facts>')
+    end = ctx.user_text.index('</hard_facts>\n') + len('</hard_facts>\n')
+    block = ctx.user_text[start:end]
+    assert len(block) <= 4096
+    root = ElementTree.fromstring(block)
+    assert len(root) == 0
+    lines = root.text.strip().splitlines()
+    assert len(lines) == 16
+    assert all(f'近期{i} <&>' in line for i, line in enumerate(lines[:8]))
+    assert all('图书馆' in line and '&<>' in line for line in lines[8:])
+    assert all(line.endswith('…') for line in lines)
 
 
 def test_empty_and_disabled_are_identical(args, facts):

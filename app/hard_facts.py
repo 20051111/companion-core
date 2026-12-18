@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 
 HARD_FACT_KINDS = ("日程约定", "短期状态", "明确属性变更")
@@ -93,6 +96,64 @@ def _limit(value: int) -> int:
     return value
 
 
+_MAX_QUERY_CHARS = 512
+_MAX_KEYWORDS = 6
+_RELATIVE_DAYS = {"前天": -2, "昨天": -1, "今天": 0, "明天": 1, "后天": 2, "大后天": 3}
+_DAY = re.compile(
+    r"大后天|[前昨今明后]天|(?:(下下|下|本|这|上)个?)?(?:周|星期|礼拜)([一二三四五六日天])"
+)
+_PERIODS = {
+    "凌晨": (0, 6), "早上": (6, 12), "上午": (6, 12), "中午": (11, 14),
+    "下午": (12, 18), "傍晚": (17, 19), "晚上": (18, 24), "夜里": (18, 24),
+}
+_PERIOD = re.compile("|".join(_PERIODS))
+_AGENDA = re.compile(
+    r"干嘛|干吗|干啥|干什么|做什么|做啥|(?:什么|哪些|啥)事(?:情)?|有事|有空|安排|日程|行程|约定|计划"
+)
+_QUESTION = re.compile(r"[？?吗呢啥哪几]|什么|何时|怎么|如何|有没有|是不是|记得|请问|帮我|告诉我|查一下|想知道")
+# Split at question scaffolding, not arbitrary overlapping bigrams: a two-character
+# topic like 体检 is useful, but incidental pairs in a longer word usually aren't.
+_QUESTION_WORDS = re.compile(
+    r"请问|麻烦|帮忙|帮我|告诉我|查一下|看一下|想知道|还记得|记得|之前|上次|下次|最近|现在|"
+    r"提到过|提到|说过|关于|那个|这个|具体|到底|什么时候|什么时间|几点钟?|哪[天里个些]|"
+    r"什么|啥时候|何时|怎么样|怎么|如何|是不是|有没有|来着|开始|时间|需要|还要|要做|"
+    r"[我你的是在有要去还了呢吗啊呀么说和与]|[^\w]+"
+)
+
+
+def _schedule_window(query: str, now: int, timezone_name: str) -> tuple[int, int] | None:
+    day = _DAY.search(query)
+    period = _PERIOD.search(query)
+    if not day and not period:
+        return None
+    local = datetime.fromtimestamp(now, ZoneInfo(timezone_name))
+    offset = 0
+    if day and day[0] in _RELATIVE_DAYS:
+        offset = _RELATIVE_DAYS[day[0]]
+    elif day:
+        week, weekday = day.groups()
+        offset = "一二三四五六日".index(weekday.replace("天", "日")) - local.weekday()
+        # Bare 周三 means the next occurrence (including today); 下周三 is
+        # relative to the start of the next calendar week, even on a Monday.
+        if week:
+            offset += 7 * {"上": -1, "本": 0, "这": 0, "下": 1, "下下": 2}[week]
+        else:
+            offset %= 7
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=offset)
+    start, end = _PERIODS[period[0]] if period else (0, 24)
+    # Convert both local boundaries independently (a DST day need not be 24 hours).
+    return (int((midnight + timedelta(hours=start)).timestamp()),
+            int((midnight + timedelta(hours=end)).timestamp()))
+
+
+def _keywords(query: str) -> list[str]:
+    if not re.search(r"[\u4e00-\u9fff]", query) or not (_QUESTION.search(query) or _AGENDA.search(query)):
+        return []
+    topic = _AGENDA.sub(" ", _PERIOD.sub(" ", _DAY.sub(" ", query)))
+    words = (word for word in _QUESTION_WORDS.split(topic) if len(word) >= 2 and word != query)
+    return list(dict.fromkeys(words))[:_MAX_KEYWORDS]
+
+
 class HardFactStore:
     def __init__(self, conn: sqlite3.Connection):
         self._conn = conn
@@ -124,22 +185,49 @@ class HardFactStore:
     def fts_available(self) -> bool:
         return self._fts_available
 
-    def search(self, query: str, *, limit: int = 8) -> list[HardFact]:
-        """Find active facts containing a literal phrase, newest updates first."""
-        query = query.strip()
+    def search(
+        self, query: str, *, limit: int = 8, now: int | None = None,
+        timezone_name: str = "Asia/Shanghai",
+    ) -> list[HardFact]:
+        """Search active facts; supplying the turn clock also enables dated agenda questions."""
+        query = query.strip()[:_MAX_QUERY_CHARS]
         if not _limit(limit) or len(query) < 2:
             return []
-        if self.fts_available and len(query) >= 3:
-            # One quoted FTS phrase, not a user-supplied MATCH expression.
-            needle = '"' + query.replace('"', '""') + '"'
-            predicate = "fact_id IN (SELECT fact_id FROM hard_facts_fts WHERE hard_facts_fts MATCH ?)"
-        else:
-            # Two-character Chinese words do not yield any trigram tokens.
-            needle = query
-            predicate = "instr(lower(text), lower(?)) > 0"
+        if now is not None:
+            _epoch(now)
+        keywords = _keywords(query)
+        predicates = []
+        params: list[str | int] = []
+        phrases = []
+        for term in (query, *keywords):
+            if self.fts_available and len(term) >= 3:
+                # Each term is a literal phrase, never a user-supplied MATCH expression.
+                phrases.append('"' + term.replace('"', '""') + '"')
+            else:
+                # Two-character Chinese words do not yield any trigram tokens.
+                predicates.append("instr(lower(text), lower(?)) > 0")
+                params.append(term)
+        if phrases:
+            predicates.append("fact_id IN (SELECT fact_id FROM hard_facts_fts WHERE hard_facts_fts MATCH ?)")
+            params.append(" OR ".join(phrases))
+
+        predicate = " OR ".join(predicates)
+        if now is not None and (keywords or _AGENDA.search(query)):
+            window = _schedule_window(query, now, timezone_name)
+            if window:
+                # Only an open agenda question can match on time alone. For a topic
+                # like 评审会, exclude other dates but keep undated textual evidence.
+                span = "(target_time >= ? AND target_time < ?)"
+                if keywords:
+                    predicate = f"({predicate}) AND (target_time IS NULL OR {span})"
+                else:
+                    predicate = f"{predicate} OR {span}"
+                params.extend(window)
+
+        # One outer filter, sort and limit also deduplicate hits across all routes.
         rows = self._conn.execute(
-            f"""SELECT {_FIELDS} FROM hard_facts WHERE status = 'active' AND {predicate}
-                ORDER BY updated_at DESC, fact_id LIMIT ?""", (needle, limit),
+            f"""SELECT {_FIELDS} FROM hard_facts WHERE status = 'active' AND ({predicate})
+                ORDER BY updated_at DESC, fact_id LIMIT ?""", (*params, limit),
         )
         return [_decode(row) for row in rows]
 
