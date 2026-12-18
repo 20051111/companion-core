@@ -1,0 +1,9 @@
+# 复制为 routine_keeper.yaml 后按需开启；宿主总开关 mod_host.enabled 也须打开。
+# 动态提示需 mod_host.inject_enabled，后台核查需 async_worker.enabled。
+# 业务参数首次启动生成于 modsdata/routine_keeper/params.yaml。
+# params.yaml 与 reminders.yaml 均为 L0 个性化数据，无需排除缓存。
+enabled: false
+module: mods.routine_keeper
+optional: [life_calendar, sleep_rhythm]
+network: false
+snapshot_exclude: []
