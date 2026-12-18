@@ -104,7 +104,10 @@ def test_settings_are_read_only_and_independent_from_purify_defaults():
     assert deny == list(NET_EXPLORE_DENY)
     # 6 项旧兜底 + 真机 60 项工具中除正文、检索和收尾之外的 57 项。
     assert len(deny) == len(set(deny)) == 63
-    assert set(NET_EXPLORE_SETTINGS["permissions"]) == {"deny"}
+    assert set(NET_EXPLORE_SETTINGS["permissions"]) == {"allow", "deny"}
+    # read_url 是权限 action 规则名（对应工具 read_url_content），本通道显式放行；
+    # strict 会强制逐次审批、headless 下被 soft-deny，故必须是 request-review。
+    assert NET_EXPLORE_SETTINGS["permissions"]["allow"] == ["read_url(*)"]
     for pattern in (
         "command(*)",
         "read_file(*)",
@@ -114,10 +117,10 @@ def test_settings_are_read_only_and_independent_from_purify_defaults():
         "unsandboxed(*)",
     ):
         assert pattern in deny
-    # read_url 是旧占位名；实际放行两个只读工具和 finish。
+    # read_url 只能出现在 allow，不得出现在 deny。
     assert "read_url(*)" not in deny
     assert {"read_url_content(*)", "search_web(*)", "finish(*)"}.isdisjoint(deny)
-    assert NET_EXPLORE_SETTINGS["toolPermission"] == "strict"
+    assert NET_EXPLORE_SETTINGS["toolPermission"] == "request-review"
     assert NET_EXPLORE_SETTINGS["disableSlashCommands"] is True
     # 提纯 / 摘要通道的默认禁网边界必须逐字节不变（未被本模块触碰）。
     assert NET_EXPLORE_SETTINGS is not llm._AGY_DEFAULT_SETTINGS
@@ -181,7 +184,7 @@ def test_prompt_forbids_commands_and_local_files_in_both_modes(mode):
 
 def test_search_prompt_names_search_web_only():
     instruction = build_net_explore_prompt("量子计算进展").system_instruction
-    assert f"必须使用只读检索工具 {SEARCH_TOOL_NAME} 搜索获取结果" in instruction
+    assert f"必须使用内置只读检索工具 {SEARCH_TOOL_NAME}（参数 query，可选 domain）搜索获取结果" in instruction
     assert SEARCH_TOOL_NAME in instruction
     # 检索模式不得要求读取网页正文，也不得点名正文工具。
     assert URL_TOOL_NAME not in instruction
@@ -192,7 +195,7 @@ def test_search_prompt_names_search_web_only():
 def test_url_body_prompt_names_read_url_content_only():
     instruction = build_net_explore_prompt("https://example.org/article", mode="url_body").system_instruction
     assert instruction == URL_BODY_SYSTEM_INSTRUCTION
-    assert f"必须使用只读网页正文工具 {URL_TOOL_NAME} 读取指定 URL 的内容" in instruction
+    assert f"必须使用内置只读网页正文工具 {URL_TOOL_NAME}（参数名 Url）读取指定 URL 的内容" in instruction
     assert "只允许只读访问指定 URL，不做搜索" in instruction
     # 正文模式不得要求搜索，也不得点名检索工具。
     assert URL_TOOL_NAME in instruction
