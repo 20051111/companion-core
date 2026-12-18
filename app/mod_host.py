@@ -623,6 +623,10 @@ class ModHost:
         self._media_bound: dict[str, ModuleType] = {}
         self._media_loading: ModCommandRegistry | None = None
         self._modules: dict[str, ModuleType] = {}
+        # Successful pairs are independent of the optional registry snapshot/cleanup API.
+        self._digest_pairs: set[tuple[ModuleType, ModuleType]] = set()
+        # Provider -> slot -> (binding module, mounted snapshot, displaced manual card).
+        self._digest_mounts: dict[ModuleType, dict[str, tuple[ModuleType, object, object | None]]] = {}
         self._capabilities: frozenset[str] = frozenset()
         self._state_cache = ModStateCache()  # bind_peer may read during initial loading
         self._state_closed = False
@@ -1327,6 +1331,77 @@ class ModHost:
             except (Exception, SystemExit) as exc:
                 logger.error("mod_host: mods.%s.on_rule_hits failed: %s", _label(owner), type(exc).__name__)
 
+    def _bind_digest_cards(self) -> None:
+        binders = [(name, module, bind) for name, module in self._modules.items()
+                   if callable(bind := getattr(module, "bind_digest_card", None))]
+        if not binders:
+            return
+        for name, provider in self._modules.items():
+            register = getattr(provider, "register_digest_card", None)
+            if not callable(register):
+                continue
+            snapshot = getattr(provider, "registered_cards", None)
+            tracked = callable(snapshot) and callable(getattr(provider, "clear_digest_cards", None))
+            for owner, module, bind in binders:
+                if (provider, module) in self._digest_pairs:
+                    continue
+                before = call(f"mods.{name}.registered_cards", snapshot) if tracked else None
+                call(f"mods.{owner}.bind_digest_card", bind, self._digest_register(provider, module, register))
+                if before is not None:
+                    call(f"mods.{name}.registered_cards", self._record_digest_cards,
+                         provider, module, before)
+
+    def _digest_register(self, provider: ModuleType, module: ModuleType, register: Callable) -> Callable:
+        # A binder can submit several cards and need not return the registration result.
+        def submit(slot, prompt_fragment, schema):
+            accepted = register(slot, prompt_fragment, schema)
+            if accepted is True:
+                self._digest_pairs.add((provider, module))
+            return accepted
+
+        return submit
+
+    def _record_digest_cards(self, provider: ModuleType, module: ModuleType, before: tuple) -> None:
+        previous = {card.slot: card for card in before}
+        for card in provider.registered_cards():
+            old = previous.get(card.slot)
+            if old != card:
+                mounts = self._digest_mounts.setdefault(provider, {})
+                if card.slot in mounts:
+                    old = mounts[card.slot][2]
+                mounts[card.slot] = (module, card, old)
+
+    def _release_digest_cards(self, keep: tuple[ModuleType, ...] = ()) -> None:
+        self._digest_pairs = {(provider, module) for provider, module in self._digest_pairs
+                              if provider in keep and module in keep}
+        for provider, mounts in tuple(self._digest_mounts.items()):
+            expired = {slot: item for slot, item in mounts.items()
+                       if provider not in keep or item[0] not in keep}
+            if not expired:
+                continue
+            call(f"{provider.__name__}.clear_digest_cards", self._restore_digest_cards, provider, expired)
+            for slot in expired:
+                del mounts[slot]
+            if not mounts:
+                del self._digest_mounts[provider]
+
+    @staticmethod
+    def _restore_digest_cards(provider: ModuleType, expired: dict) -> None:
+        # The public registry only supports a full clear. Replay unrelated cards in order,
+        # preserving manual replacements made after startup as well as pre-existing cards.
+        current = provider.registered_cards()
+        retained = []
+        for card in current:
+            entry = expired.get(card.slot)
+            if entry is not None and card == entry[1]:
+                card = entry[2]
+            if card is not None:
+                retained.append(card)
+        if tuple(retained) != tuple(current):
+            provider.clear_digest_cards()
+            for card in retained:
+                provider.register_digest_card(card.slot, card.prompt_fragment, card.schema)
+
     def call_hook(self, name: str, *args: object, default: object | None = None) -> tuple[object, ...]:
         if not self._config.mod_host.enabled:
             return ()
@@ -1341,6 +1416,10 @@ class ModHost:
             result = call(f"mods.{mod_name}.{name}", callback, *args, default=default)
             if result is not None:
                 results.append(result)
+        if name == "on_process_start" and not self._state_closed:
+            self._bind_digest_cards()
+        elif name == "on_process_stop":
+            self._release_digest_cards()
         if name in _STATE_REFRESH_HOOKS:
             self._refresh_states()
         return tuple(results)
@@ -1424,6 +1503,7 @@ class ModHost:
             self._media_loading = None
             self._settlement_backup = None
             settlement, self._daily_settlement = self._daily_settlement, None
+        self._release_digest_cards()
         if settlement is not None:
             settlement.close()
 
@@ -1836,6 +1916,8 @@ class ModHost:
                     self._command_state.finish_locked(building, publish=False)
                     self._rule_state.finish_locked(rules, publish=False)
 
+        if self._digest_pairs or self._digest_mounts:
+            self._release_digest_cards(tuple(modules.values()))
         for name, missing in blocked.items():
             logger.warning('mod_host: declaration for %s rejected (ValueError: missing capabilities: %s)',
                            _label(name), ', '.join(map(_label, missing)))
