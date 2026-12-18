@@ -55,8 +55,9 @@ _rule_handle: object = None
 _runtime: object = None
 #: 运行态数据目录（``<repo_root>/modsdata/link_reader``）。
 _data_dir: object = None
-#: 已注册到规则总线的域名关键词（``None`` = 尚未注册过，用于判断是否需要重注册）。
-_registered_terms: object = None
+#: 当前句柄已接受的 URL 顺延轮数和域名规则规格；两条规则独立更新。
+_registered_url_carry: int | None = None
+_registered_terms: tuple | None = None
 #: 上一次已提交探索的回合指纹（防同一回合被重复通知导致重复提交）。
 _last_turn_key: object = None
 
@@ -158,7 +159,10 @@ def bind_net_explorer(handle: object) -> None:
 
 def bind_rules(handle: object) -> None:
     """CC-11：注册 URL 字面词规则（``carry_turns`` 取 ``params``），并保留句柄供域名关键词热更新。"""
-    global _rule_handle
+    global _rule_handle, _registered_url_carry, _registered_terms
+    if handle is not _rule_handle:
+        _registered_url_carry = None
+        _registered_terms = None
     _rule_handle = handle
     _refresh_rules()
 
@@ -178,35 +182,41 @@ def bind_commands(register: object) -> None:
 
 
 def _refresh_rules() -> None:
-    """按当前参数与已出现的域名重注册规则；词表未变化时不重复注册。"""
-    global _registered_terms
+    """同一句柄只在顺延轮数变化时重注册 URL；注册成功后才记住规格，失败留待重试。"""
+    global _registered_url_carry, _registered_terms
     handle = _rule_handle
     if handle is None:
         return
     try:
         rules = _module("rules")
         runtime = _runtime
-        params = getattr(runtime, "params", None) if runtime is not None else None
-        terms: tuple = ()
-        if runtime is not None:
-            getter = getattr(runtime, "rule_terms", None)
-            if callable(getter):
-                value = getter()
-                terms = tuple(value) if isinstance(value, (tuple, list)) else ()
-        if _registered_terms is not None and terms == _registered_terms:
-            return
+        params = getattr(runtime, "params", None)
+        carry = rules.carry_turns(params)
         register = getattr(handle, "register", None)
         if not callable(register):
             _warn("link_reader: rule handle unavailable; link matching stays off")
             return
-        spec = rules.rule_spec(params, terms)
-        accepted = register(
-            spec["rule_id"], keywords=tuple(spec["keywords"]), carry_turns=spec["carry_turns"]
-        )
-        if accepted is False:
-            _warn("link_reader: rule registration rejected (rule=%s)", spec["rule_id"])
+        if _registered_url_carry != carry:
+            if register(**rules.rule_spec(params)) is False:
+                _warn("link_reader: rule registration rejected (rule=%s)", rules.URL_RULE_ID)
+                return
+            _registered_url_carry = carry
+
+        terms = runtime.rule_terms() if runtime is not None else ()
+        if not terms:
+            # 同一句柄重启运行态时，旧域名不能继续命中新运行态的缓存。
+            if _registered_terms is not None:
+                unregister = getattr(handle, "unregister", None)
+                if callable(unregister):
+                    unregister(rules.DOMAIN_RULE_ID)
+                _registered_terms = None
             return
-        _registered_terms = terms
+        if _registered_terms == (terms, carry):
+            return
+        if register(rules.DOMAIN_RULE_ID, keywords=terms, carry_turns=carry) is False:
+            _warn("link_reader: rule registration rejected (rule=%s)", rules.DOMAIN_RULE_ID)
+            return
+        _registered_terms = (terms, carry)
     except Exception as exc:
         _warn("link_reader: rule registration failed (error=%s)", _type_name(exc))
 
@@ -219,10 +229,9 @@ def on_process_start() -> None:
 
     任何失败 → 记 1 条脱敏 WARNING，本 Mod 保持**未激活**（全部钩子返回安全默认值）。
     """
-    global _runtime, _data_dir, _registered_terms, _last_turn_key
+    global _runtime, _data_dir, _last_turn_key
     _runtime = None
     _data_dir = None
-    _registered_terms = None
     _last_turn_key = None
     try:
         from pathlib import Path
@@ -251,10 +260,9 @@ def on_process_stop() -> None:
     规则句柄与探索句柄**保留**：宿主重新加载时会重新注入新句柄；旧代句柄若已失效，
     后续注册会被宿主拒绝（记 1 条脱敏 WARNING），不影响主链路。
     """
-    global _runtime, _data_dir, _registered_terms, _last_turn_key
+    global _runtime, _data_dir, _last_turn_key
     _runtime = None
     _data_dir = None
-    _registered_terms = None
     _last_turn_key = None
 
 

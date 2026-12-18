@@ -14,6 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.mod_rule_state import ModRuleState
+from mods import link_reader
 from mods.link_reader.blocks import (
     PENDING_TEXT,
     UNTRUSTED_NOTICE,
@@ -25,7 +27,7 @@ from mods.link_reader.runtime import (
     MAX_PENDING,
     Runtime,
 )
-from mods.link_reader.rules import URL_RULE_ID
+from mods.link_reader.rules import DOMAIN_RULE_ID, URL_RULE_ID
 from mods.link_reader.urls import MAX_QUERY_CHARS, MAX_URL_CHARS, QUERY_INSTRUCTION
 
 DATA_DIR_PARTS = ("modsdata", "link_reader")
@@ -157,7 +159,7 @@ def test_only_first_url_is_submitted_and_rest_marked_unread(tmp_path):
     future = FakeFuture([item(title="首条标题", summary="首条摘要", url="https://a.example/1")])
     explorer = FakeExplorer([future])
     runtime = make_runtime(tmp_path, explorer=explorer)
-    text = "先看 https://a.example/1?token=SECRET_ONE 再看 https://b.example/2 和 https://c.example/3"
+    text = "先看 https://a.example/1?token=SECRET_ONE&q=7 再看 https://b.example/2 和 https://c.example/3"
     t = turn(text)
 
     runtime.note_hits(t, (SimpleNamespace(rule_id=URL_RULE_ID, carried=False),))
@@ -165,7 +167,8 @@ def test_only_first_url_is_submitted_and_rest_marked_unread(tmp_path):
 
     assert len(explorer.calls) == 1
     call = explorer.calls[0]
-    assert call["query"].startswith("https://a.example/1?token=SECRET_ONE ")
+    assert call["query"] == f"https://a.example/1?q=7 {QUERY_INSTRUCTION}"
+    assert "SECRET_ONE" not in call["query"]
     assert QUERY_INSTRUCTION in call["query"]
     assert len(call["query"]) <= MAX_QUERY_CHARS
     assert call["max_results"] == DEFAULTS.max_results
@@ -279,15 +282,20 @@ def test_overlong_url_is_rejected_honestly_without_truncation(tmp_path):
     assert runtime.exposed()["counters"]["rejected"] == 1
 
 
-def test_url_over_hard_limit_is_ignored_entirely(tmp_path):
+def test_first_url_over_hard_limit_is_rejected_without_trying_second(tmp_path):
     explorer = FakeExplorer([FakeFuture([item()])])
     runtime = make_runtime(tmp_path, explorer=explorer)
-    t = turn("https://example.com/" + "a" * (MAX_URL_CHARS + 10))
+    overlong = "https://example.com/" + "a" * (MAX_URL_CHARS + 10)
+    t = turn(f"{overlong} https://b.example/2")
 
     runtime.on_turn_start(t)
 
     assert explorer.calls == []
-    assert runtime.dynamic_blocks(t) == ()
+    (block,) = runtime.dynamic_blocks(t)
+    assert "未能读取该链接内容" in block
+    assert "链接过长" in block
+    assert "本轮另有 1 条链接未读取" in block and "https://b.example/2" in block
+    assert runtime.exposed()["counters"]["rejected"] == 1
 
 
 def test_missing_explore_handle_records_not_submitted(tmp_path):
@@ -377,6 +385,49 @@ def test_followup_window_injects_only_on_rule_hit(tmp_path):
 
     t4 = turn("再问一句", number=4)
     assert runtime.dynamic_blocks(t4) == (), "命中标记只生效一轮"
+
+
+@pytest.mark.parametrize("window", [2, 3])
+def test_cc11_carries_new_host_then_expires_without_reopening_excerpt(tmp_path, monkeypatch, window):
+    future = FakeFuture([item(title="真实顺延标题")])
+    explorer = FakeExplorer([future])
+    runtime = make_runtime(tmp_path, params=Params(carry_turns=window), explorer=explorer)
+    monkeypatch.setattr(link_reader, "_runtime", runtime)
+    monkeypatch.setattr(link_reader, "_rule_handle", None)
+    monkeypatch.setattr(link_reader, "_registered_url_carry", None)
+    monkeypatch.setattr(link_reader, "_registered_terms", None)
+    monkeypatch.setattr(link_reader, "_last_turn_key", None)
+
+    rules = ModRuleState()
+    generation = rules.begin_locked()
+    assert rules.bind(generation, "link_reader", link_reader.bind_rules)
+    assert rules.finish_locked(generation, publish=True)
+    view = rules.current()
+    assert view is not None
+
+    def run(text, number):
+        current = turn(text, number=number)
+        hits = view.scan_turn(text)
+        if hits:
+            link_reader.on_rule_hits(current, hits)
+        link_reader.on_turn_start(current)
+        return hits, link_reader.dynamic_blocks(current)
+
+    (direct,), (placeholder,) = run("https://a.example/1", 1)
+    assert not direct.carried
+    assert PENDING_TEXT in placeholder and "真实顺延标题" not in placeholder
+    assert [hit.rule_id for hit in view.preview("a.example")] == [DOMAIN_RULE_ID]
+    for index in range(window):
+        (carried,), (excerpt,) = run("那篇讲了什么？", 10 + index)
+        assert carried.carried
+        assert UNTRUSTED_NOTICE in excerpt and "真实顺延标题" in excerpt
+    assert run("普通聊天", 20) == ((), ())
+    (domain_hit,), blocks = run("a.example", 21)
+    assert not domain_hit.carried and domain_hit.fragment == "a.example"
+    assert blocks == (), "域名命中不得重新打开已结束的摘录窗口"
+    (carried,), blocks = run("继续", 22)
+    assert carried.carried and blocks == ()
+    assert len(explorer.calls) == future.result_calls == 1
 
 
 def test_foreign_rule_hit_does_not_inject(tmp_path):
@@ -539,12 +590,14 @@ def test_status_text_is_plain_and_redacted(tmp_path):
 
 def test_manual_submit_reports_honestly_without_blocking(tmp_path):
     future = FakeFuture([item()], done=False)
-    runtime = make_runtime(tmp_path, explorer=FakeExplorer([future]))
+    explorer = FakeExplorer([future])
+    runtime = make_runtime(tmp_path, explorer=explorer)
 
-    message = runtime.submit_url("https://a.example/1?token=SECRET")
+    message = runtime.submit_url("https://a.example/1?q=ok&access_token=SECRET&sig=SECRET_SIG")
 
     assert "已提交" in message
     assert "SECRET" not in message
+    assert [call["query"] for call in explorer.calls] == [f"https://a.example/1?q=ok {QUERY_INSTRUCTION}"]
     assert future.result_calls == 0
     assert runtime.exposed()["pending"] is True
 
