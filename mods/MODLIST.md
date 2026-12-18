@@ -17,7 +17,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | 1 | **`weather_sense`** | 纯规则零 LLM 异常气象感知（断崖温差/体感背离/恶劣降水/久阴骤晴）+ 按需问天气 | C6a 公共口（CC-03 / CC-11 规则匹配）+ 天气 API 白名单 | [DESIGN](./weather_sense/DESIGN.md) · [LINKAGE](./weather_sense/LINKAGE.md) |
 | 2 | **`emoji_tone`** | 动态区灵活调控 Emoji 频率/风格/黑名单（不改 `SOUL.md`，可随情绪退回纯文字） | 无（可选 CC-03 调试口） | [DESIGN](./emoji_tone/DESIGN.md) · [LINKAGE](./emoji_tone/LINKAGE.md) |
-| 3 | **`life_calendar`** · ✅ 已交付 | 法定节假日与调休补班 + 个人重大事件与纪念日（三段式时间感，手动清单独立可用）。**M3-A 已交付，验收提交号 Stage 1 `54c56c9b` / Stage 2 `37967b0b`；夜间自动提取与行程改期/取消回传仍属 M8-B，未交付** | C6a 公共口（CC-03 / CC-11 规则匹配；自动提取待 `night_digest`） | [DESIGN](./life_calendar/DESIGN.md) · [LINKAGE](./life_calendar/LINKAGE.md) |
+| 3 | **`life_calendar`** · ✅ 已交付（A + B） | 法定节假日与调休补班 + 个人重大事件与纪念日（三段式时间感，手动清单独立可用）。**M3-A 已交付，验收提交号 Stage 1 `54c56c9b` / Stage 2 `37967b0b`（历史记录保留）；M8-B 夜间自动提取与行程改期/取消回传代码已交付（`527989d7` / `aad4ffea`），但生产自动挂卡仍需外部装配，不得视为已联通** | C6a 公共口（CC-03 / CC-11 规则匹配；自动提取运行期仍需 `night_digest` 启用并完成挂卡装配） | [DESIGN](./life_calendar/DESIGN.md) · [LINKAGE](./life_calendar/LINKAGE.md) |
 
 ### 第二梯队：活人感核心底座与夜间大脑（需 v0.3 末期 C6a / C6b，4 个）
 
@@ -41,6 +41,8 @@
 | 序 | Mod | 核心定位 | 内核前置 | 专属文档 |
 | :--- | :--- | :--- | :--- | :--- |
 | 11 | **`link_reader`** | 专注 URL、视频与长文档代读（读不到坦诚不装懂，不污染个人记忆；部分能力待 v0.3 细化） | v0.3 C3 + C4'（CC-10）+ C6a（CC-03/11）+ 网络出口审批 | [DESIGN](./link_reader/DESIGN.md) · [LINKAGE](./link_reader/LINKAGE.md) · [CORE](./link_reader/CORE_CHANGES.md) |
+
+> **`life_calendar` M8-B 交付口径（2026-12-17）**：代码侧已闭环（任务卡 `digest_card` / 回传核验 `digest_bridge` / 自动账本 `auto_events` + 手动清单合并，含幂等、手动优先冲突裁决、提取失败静默降级）。**生产环境仍不会自动挂卡**：宿主未提供 `bind_digest_card` 钩子，而本 Mod 按红线不 import 兄弟 mod，需外部装配方显式调用 `life_calendar.bind_digest_card(night_digest.register_digest_card)`；单测中的 Fake 注册回调与测试侧显式装配（`tests/test_mod_life_calendar_digest_contract.py`）仅验证公开契约兼容，不代表宿主已自动挂载。真实节奏联调（`DEV_ORDER.md` §五 第 5 项）与真实模型效果验证均未执行。详见 [DEV_ORDER.md](./DEV_ORDER.md) §四「M8-B 交付状态与遗留缺口」。
 
 ---
 
