@@ -1,0 +1,37 @@
+# sleep_rhythm 声明模板（示例）。
+# 使用方法：复制为同目录下的 `sleep_rhythm.yaml` 后才会被宿主加载
+# （模板入库、本地正式声明被 .gitignore 忽略）。
+#
+# 本文件只放身份与开关；宿主对声明字段做严格校验，仅认可
+# enabled / module / snapshot_exclude / requires / optional / network，
+# 未知字段或类型错误会整份拒绝加载，因此这里不得添加任何业务参数。
+#
+# 业务参数（工作日 / 周末双基准入睡与起床时间、入睡 / 起床抖动幅度、睡前窗口提前量、
+# 热聊粘滞冷却、道别软加速缓冲、最晚硬上限顺延与预告提前量、熬夜单次补偿比例与上限、
+# 离线积压条数安全上限、醒来到点通读补课开关）不在本声明内，统一外置到
+# `modsdata/sleep_rhythm/params.yaml`（缺失时由 Mod 在启动期原子生成带中文注释的模板）；
+# 参数只在进程启动时读取，不热重载，改后须重启。
+# 运行态（当前四态、已采样的计划入睡 / 起床时间、昨晚晚睡偏移、积压水位）
+# 持久化在 `modsdata/sleep_rhythm/state.json`，重启后沿用、不重抽。
+#
+# 开启前提（都必须显式打开，缺一即关闭态）：
+#   1) 宿主总开关 `mod_host.enabled`（config.yaml，默认 false）；
+#   2) 动态区注入开关 `mod_host.inject_enabled`（config.yaml，默认 false）；
+#   3) 推理闸门开关 `mod_host.gate_enabled`（config.yaml，默认 false）——本 Mod 的离线挂起
+#      靠闸门生效；闸门关闭时本 Mod 仍会推进四态与广播事件，但不会拦截任何用户消息；
+#   4) 本 Mod 的 `enabled: true`。
+#
+# 关闭态（默认）：宿主不 import 本 Mod，主链路输出与静态 system_instruction 逐字节不变，
+# 零额外 IO、零日志、零网络。
+#
+# 网络：本 Mod 为纯本地纯规则实现（零网络、零 LLM、零 fast_worker、零新增依赖），
+# 不实现宿主 CC-08 的网络探索句柄；醒来到点补课只经宿主 `bind_host_turn` 的
+# `request_catchup` 请求，是否开口由宿主与下游总闸门裁决。
+#
+# 本文件不含任何密钥、凭据或登录态。
+
+enabled: false              # 出厂默认 false；关闭态不注入任何动态块、不推进四态、零额外 IO、零日志
+module: mods.sleep_rhythm   # 解析后必须落在 <repo_root>/mods/sleep_rhythm/ 内
+network: false              # 零网络：不发起任何外部访问，作息判定全部由本地纯规则 + 持久化状态完成
+snapshot_exclude: []        # 本 Mod 无在线缓存目录；L0 个性化数据（params.yaml / state.json）
+                            # 随 config/ 与 modsdata/ 整目录进快照
