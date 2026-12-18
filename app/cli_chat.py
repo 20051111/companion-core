@@ -20,6 +20,7 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
+from types import MappingProxyType
 
 # Allow both `python app/cli_chat.py` and `python -m app.cli_chat`.
 if not __package__:
@@ -32,7 +33,7 @@ from app.context_builder import ContextBuildError, ContextBuilder, format_local_
 from app.core import CompanionCore, CoreError, split_bubbles
 from app.deterministic_state import c7e_enabled
 from app.embedder import Embedder, FastEmbedEmbedder
-from app.hard_facts import HardFactStore
+from app.hard_facts import HardFact, HardFactStore
 from app.llm import AgyCliClient, ChatClient, GeminiClient, LLMError, OpenAICompatClient, build_fallback_client
 from app.media import MediaLibrary
 from app.media_descriptions import MediaDescriptionLog
@@ -80,14 +81,28 @@ def _purify_instruction_for(config) -> str:
     return PURIFY_V8_INSTRUCTION if v8_enabled(config) else PURIFY_INSTRUCTION
 
 
+def _upcoming_provider(store: Store, facts: HardFactStore | None) -> Callable[[], list[HardFact]]:
+    def upcoming() -> list[HardFact]:
+        nonlocal facts
+        # Non-agy backends have no context-side store. Initialize only on first read.
+        if facts is None:
+            facts = HardFactStore(store._require_open())
+        return facts.upcoming(now=_now(), horizon_hours=48, limit=8)
+
+    return upcoming
+
+
 class _CoreView:
     """Read-only mod view, bound after the core is assembled."""
 
     def __init__(self) -> None:
         self._core: CompanionCore | None = None
 
-    def bind(self, core: CompanionCore) -> None:
+        self._upcoming_facts: Callable[[], list[HardFact]] | None = None
+
+    def bind(self, core: CompanionCore, *, upcoming_facts: Callable[[], list[HardFact]] | None = None) -> None:
         self._core = core
+        self._upcoming_facts = upcoming_facts
 
     def active_window(self) -> tuple[RawMessage, ...]:
         if self._core is None:
@@ -103,6 +118,27 @@ class _CoreView:
         return prompt.recalled_ids if prompt is not None else ()
 
     def system_state(self, key: str) -> object:
+        """With c7_enabled, enabled mods implementing bind_view(view) can read
+        view.system_state("c7.upcoming_facts"): up to 8 immutable mappings for the
+        next 48 hours (fact_id, text, target_time, reminded, status). Reminders belong to mods.
+        """
+        if key == "c7.upcoming_facts":
+            if self._upcoming_facts is None:
+                return ()
+            try:
+                return tuple(
+                    MappingProxyType({
+                        "fact_id": fact.fact_id,
+                        "text": fact.text,
+                        "target_time": fact.target_time,
+                        "reminded": fact.reminded,
+                        "status": fact.status,
+                    })
+                    for fact in self._upcoming_facts()[:8]
+                )
+            except Exception:
+                logger.warning("mod_host: upcoming facts unavailable")
+                return ()
         if self._core is None:
             return None
         try:
@@ -273,7 +309,11 @@ def build_core(
             fallback_client=fallback_client, gate=gate, inject=inject,
             media_library=media_library,
         )
-        view.bind(core)
+        # Reading existing facts is independent of the agy-only v8 extraction contract.
+        upcoming_facts = None
+        if getattr(cfg, "c7_enabled", False) is True:
+            upcoming_facts = _upcoming_provider(store, hard_facts_kwargs.get("hard_facts"))
+        view.bind(core, upcoming_facts=upcoming_facts)
         mod_host.set_capabilities(core.capabilities())
         core.mod_host = mod_host if hooks_on else None
         core.lifecycle = _CoreLifecycle(mod_host, close_on_stop=c7e_enabled(cfg)) if hooks_on else None
