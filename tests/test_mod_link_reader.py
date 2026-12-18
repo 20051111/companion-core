@@ -1,10 +1,10 @@
-"""M10 `link_reader` 宿主挂钩级验收单测（全部 Fake 句柄 + ``tmp_path``）。
+"""M10 `link_reader` 宿主挂钩级验收单测（离线句柄 + ``tmp_path``）。
 
 口径：
 
 - 只通过 ``mods/link_reader/__init__.py`` 暴露的**宿主挂钩**驱动本 Mod（``bind_net_explorer`` /
   ``bind_rules`` / ``bind_commands`` / ``on_process_start`` / ``on_turn_start`` / ``on_rule_hits`` /
-  ``dynamic_blocks`` / ``exposed_state``），宿主侧一律用 Fake 句柄替身；
+  ``dynamic_blocks`` / ``exposed_state``），除 CC-11 窗口集成测试使用真实内存规则总线外，宿主侧均用 Fake 句柄；
 - 源码复制到 ``tmp_path`` 下的独立沙箱包后再 import，因此 ``find_repo_root`` 落在 ``tmp_path``，
   运行态与缓存只写 ``<tmp_path>/modsdata/link_reader/``；**零真实网络 / 零 LLM / 零 embedding**，
   绝不读写真实 ``memory/`` · ``data/`` · ``modsdata/``；
@@ -25,6 +25,8 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+
+from app.mod_rule_state import ModRuleState
 
 PKG = "link_reader_sandbox"
 MOD = "link_reader"
@@ -266,7 +268,8 @@ def test_only_first_url_is_submitted_and_rest_marked_unread(box, done):
 
     assert len(explorer.calls) == 1, "每轮只提交首条 URL"
     call = explorer.calls[0]
-    assert call["query"].startswith("https://a.example/1?token=SECRET_MAIN ")
+    assert call["query"] == f"https://a.example/1 {urls.QUERY_INSTRUCTION}"
+    assert "SECRET_MAIN" not in call["query"] and "token=" not in call["query"]
     assert len(call["query"]) <= urls.MAX_QUERY_CHARS
     assert call["max_results"] <= 5
     assert len(blocks) == 1
@@ -292,6 +295,21 @@ def test_overlong_url_is_rejected_honestly_without_submission(box):
     assert "未能读取该链接内容" in block
     assert "链接过长" in block
     assert "不得声称已读" in block
+    assert mod.exposed_state()["counters"]["rejected"] == 1
+
+
+@pytest.mark.parametrize("path_length", [300, 501])
+def test_overlong_first_url_never_falls_through_to_second(box, path_length):
+    explorer = FakeExplorer([FakeFuture([item()])])
+    mod = box.activate(explorer=explorer)
+    first = "https://a.example/" + "a" * path_length
+    current = box.turn_start(f"先看 {first} 再看 https://b.example/2")
+    (block,) = mod.dynamic_blocks(current)
+
+    assert explorer.calls == []
+    assert "链接过长" in block and "未能读取该链接内容" in block
+    assert "不得声称已读" in block
+    assert "本轮另有 1 条链接未读取" in block and "https://b.example/2" in block
     assert mod.exposed_state()["counters"]["rejected"] == 1
 
 
@@ -332,6 +350,43 @@ def test_followup_window_injects_plain_untrusted_excerpt(box):
     assert "追问窗口标题" in block and "追问摘要" in block
     assert "<" not in block and ">" not in block, "注入必须是纯文本块（宿主会 xml_escape 标签）"
     assert future.result_calls == 1
+
+
+def test_cc11_new_domain_preserves_followup_window_and_expires(box):
+    rules = box.sub("rules")
+    bus = ModRuleState()
+    generation = bus.begin_locked()
+    assert bus.bind(generation, MOD, box.module.bind_rules)
+    assert bus.finish_locked(generation, publish=True)
+    view = bus.current()
+    assert view is not None
+    future = FakeFuture([item(title="窗口标题")], done=False)
+    explorer = FakeExplorer([future])
+    mod = box.activate(explorer=explorer)
+
+    def scan_turn(text, number):
+        hits = view.scan_turn(text)
+        current = box.turn_start(text, number, hits=hits)
+        return hits, mod.dynamic_blocks(current)
+
+    hits, (placeholder,) = scan_turn("看看 https://a.example/1", 1)
+    assert any(h.rule_id == rules.URL_RULE_ID and not h.carried for h in hits)
+    assert "尚未读取到该链接内容" in placeholder and "窗口标题" not in placeholder
+    assert len(explorer.calls) == 1 and future.result_calls == 0
+
+    future.set_done()
+    window = rules.DEFAULT_CARRY_TURNS
+    assert window in (2, 3)
+    for number in range(2, window + 2):
+        hits, (block,) = scan_turn("文章还有什么要点？", number)
+        assert any(h.rule_id == rules.URL_RULE_ID and h.carried for h in hits)
+        assert "窗口标题" in block and "外部摘要" in block
+
+    assert scan_turn("再说一点？", window + 2) == ((), ())
+    hits, blocks = scan_turn("a.example 呢？", window + 3)
+    assert any(h.rule_id == rules.DOMAIN_RULE_ID and not h.carried for h in hits)
+    assert blocks == (), "域名命中不得重新打开已结束的摘录窗口"
+    assert len(explorer.calls) == 1 and future.result_calls == 1
 
 
 def test_block_never_reaches_static_head_and_never_settles_into_later_turns(box):
@@ -432,7 +487,46 @@ def test_rule_registration_and_domain_keyword_hot_refresh(box):
 
     latest = handle.specs[-1]
     assert "a.example" in latest["keywords"], "出现过的域名应热更新进追问窗口关键词"
-    assert latest["rule_id"] == rules.URL_RULE_ID
+    assert latest["rule_id"] == rules.DOMAIN_RULE_ID
+    assert latest["carry_turns"] == rules.DEFAULT_CARRY_TURNS
+    assert [s for s in handle.specs if s["rule_id"] == rules.URL_RULE_ID] == [first]
+
+
+@pytest.mark.parametrize("bind_first", [True, False])
+def test_rule_binding_tracks_effective_window_and_handle_generation(box, bind_first):
+    rules = box.sub("rules")
+    box.data_dir.mkdir(parents=True)
+    (box.data_dir / "params.yaml").write_text("carry_turns: 3\n", encoding="utf-8")
+    handle = FakeRuleHandle()
+    mod = box.activate(rule_handle=handle if bind_first else None)
+    mod.bind_rules(handle)
+    box.turn_start("https://a.example/1")
+    mod.bind_rules(handle)
+
+    expected = [(rules.URL_RULE_ID, 3), (rules.DOMAIN_RULE_ID, 3)]
+    initial = [(rules.URL_RULE_ID, rules.DEFAULT_CARRY_TURNS)] if bind_first else []
+    assert [(s["rule_id"], s["carry_turns"]) for s in handle.specs] == initial + expected
+
+    replacement = FakeRuleHandle()
+    mod.bind_rules(replacement)
+    assert [(s["rule_id"], s["carry_turns"]) for s in replacement.specs] == expected
+    assert replacement.specs[-1]["keywords"] == ("a.example",)
+
+
+def test_rule_registration_retries_only_failed_rule(box):
+    rules = box.sub("rules")
+    handle = FakeRuleHandle(accepted=False)
+    box.module.bind_rules(handle)
+    handle._accepted = True
+    box.module.on_process_start()
+    handle._accepted = False
+    box.turn_start("https://a.example/1")
+    handle._accepted = True
+    box.turn_start("继续", number=2)
+    box.turn_start("继续", number=3)
+    assert [spec["rule_id"] for spec in handle.specs] == [
+        rules.URL_RULE_ID, rules.URL_RULE_ID, rules.DOMAIN_RULE_ID, rules.DOMAIN_RULE_ID,
+    ]
 
 
 def test_rejected_rule_registration_is_isolated(box, caplog):
@@ -547,7 +641,8 @@ def test_link_command_registers_once_and_covers_all_subcommands(box):
     commands = box.sub("commands")
     registry = FakeCommandRegistry()
     future = FakeFuture([item()], done=False)
-    box.activate(explorer=FakeExplorer([future]), registry=registry)
+    explorer = FakeExplorer([future])
+    box.activate(explorer=explorer, registry=registry)
 
     assert len(registry.calls) == 1
     assert registry.calls[0]["name"] == "/link"
@@ -559,6 +654,10 @@ def test_link_command_registers_once_and_covers_all_subcommands(box):
 
     reply = handler("read https://a.example/1?token=SECRET_READ")
     assert "已提交" in reply and "SECRET_READ" not in reply
+    (call,) = explorer.calls
+    assert call["query"] == f"https://a.example/1 {box.sub('urls').QUERY_INSTRUCTION}"
+    assert "SECRET_READ" not in call["query"] and "token=" not in call["query"]
+    assert len(call["query"]) <= 200 and future.result_calls == 0
 
     assert "用法：/link read <url>" in handler("read")
     assert "已清空本地缓存" in handler("clear")

@@ -2,7 +2,7 @@
 
 本模块只提供三样东西：
 
-1. **稳定规则 ID**（:data:`URL_RULE_ID`）与 :func:`is_own_rule`；
+1. **稳定规则 ID**（:data:`URL_RULE_ID` / :data:`DOMAIN_RULE_ID`）与命中判定；
 2. **URL 触发关键词**（:data:`URL_KEYWORDS`）：全部是**普通字面词**，由宿主统一做字面安全转义，
    本模块内不写任何正则、不做任何模式编译；宿主匹配器区分大小写，因此同时收录常见大小写形态；
 3. **追问窗口轮数**（:func:`carry_turns`）与可直接注册的一组规格（:func:`rule_spec`）、
@@ -25,22 +25,25 @@ from .urls import validate_url
 
 __all__ = (
     "DEFAULT_CARRY_TURNS",
+    "DOMAIN_RULE_ID",
     "HOST_MAX_KEYWORDS",
     "HOST_MAX_KEYWORD_CHARS",
     "HOST_MAX_KEYWORD_LENGTH",
     "RULE_IDS",
     "URL_KEYWORDS",
     "URL_RULE_ID",
+    "asks_for_excerpt",
     "carry_turns",
     "domain_keywords",
     "is_own_rule",
     "rule_spec",
 )
 
-#: 本 Mod 唯一的规则 ID（当轮消息含链接时直接命中；``carry_turns`` 顺延出追问短窗口）。
+#: URL 规则负责稳定顺延；增量域名词表使用独立 ID，避免重置 URL 的剩余轮数。
 URL_RULE_ID = "link_reader_url"
+DOMAIN_RULE_ID = "link_reader_domain"
 
-#: 本 Mod 注册的全部规则 ID。
+#: 启动时固定注册的规则 ID（域名规则有词时才注册）。
 RULE_IDS: tuple[str, ...] = (URL_RULE_ID,)
 
 #: 追问顺延轮数兜底默认值（与 ``params.DEFAULTS.carry_turns`` 同一口径）。
@@ -70,7 +73,14 @@ URL_KEYWORDS: tuple[str, ...] = (
 
 def is_own_rule(rule_id: object) -> bool:
     """是否本 Mod 注册的规则 ID（只做字面比较，非 ``str`` 一律 ``False``）。"""
-    return type(rule_id) is str and rule_id in RULE_IDS
+    return type(rule_id) is str and (rule_id in RULE_IDS or rule_id == DOMAIN_RULE_ID)
+
+
+def asks_for_excerpt(text: object) -> bool:
+    """窗口外仅点名域名还不够，必须明确询问内容才可单次查缓存。"""
+    return isinstance(text, str) and any(
+        word in text for word in ("要点", "摘要", "总结", "概括", "主要内容", "讲了什么", "说了什么")
+    )
 
 
 def carry_turns(params: object) -> int:
@@ -119,7 +129,7 @@ def domain_keywords(urls: object) -> tuple[str, ...]:
 def rule_spec(params: object, extra_keywords: object = ()) -> dict:
     """一组可直接交给宿主规则句柄 ``register(**spec)`` 的规格。
 
-    ``extra_keywords`` 用于追加域名关键词（追问窗口）；非法输入一律忽略。
+    ``extra_keywords`` 仅用于静态扩展；运行时域名热更新必须另用 ``DOMAIN_RULE_ID``。
     """
     words: list[str] = list(URL_KEYWORDS)
     if isinstance(extra_keywords, (tuple, list)):

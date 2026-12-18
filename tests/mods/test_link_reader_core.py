@@ -239,12 +239,13 @@ def test_extract_only_http_and_https():
     assert extract_urls(text) == ("http://g.example/b",)
 
 
-def test_extract_caps_count_and_skips_overlong():
+def test_extract_caps_count_and_keeps_overlong_first_in_place():
     many = " ".join(f"https://h{i}.example/x" for i in range(MAX_URLS_PER_TEXT + 3))
     assert len(extract_urls(many)) == MAX_URLS_PER_TEXT
 
     overlong = "https://i.example/" + "a" * (MAX_URL_CHARS + 10)
-    assert extract_urls(f"{overlong} https://j.example/ok") == ("https://j.example/ok",)
+    assert extract_urls(f"{overlong} https://j.example/ok") == (overlong, "https://j.example/ok")
+    assert build_query(overlong) is None
 
 
 @pytest.mark.parametrize("bad", [None, "", 123, b"https://k.example/", ["https://k.example/"], object()])
@@ -339,6 +340,20 @@ def test_build_query_appends_instruction_within_limit():
 
     assert query == f"{url} {QUERY_INSTRUCTION}"
     assert len(query) <= MAX_QUERY_CHARS
+
+
+@pytest.mark.parametrize("key", ["token", "access_token", "API-Key", "%73ig", "Signature", "X-Amz-Signature"])
+def test_build_query_removes_credentials_and_preserves_business_params(key):
+    query = build_query(f"https://example.com/a?q=a%2Bb&{key}=SECRET&tag=x&tag=y#SECRET_FRAGMENT")
+
+    assert query == f"https://example.com/a?q=a%2Bb&tag=x&tag=y {QUERY_INSTRUCTION}"
+    assert "SECRET" not in query
+
+
+def test_raw_query_over_budget_is_rejected_even_if_redaction_would_fit():
+    url = "https://example.com/a?q=1&access_token=" + "s" * MAX_QUERY_CHARS
+    assert len(url) < MAX_URL_CHARS
+    assert build_query(url) is None
 
 
 def test_build_query_boundary_is_inclusive_and_never_truncates():

@@ -41,7 +41,7 @@ from .blocks import (
     render_results,
 )
 from .params import DEFAULTS
-from .rules import is_own_rule
+from .rules import DOMAIN_RULE_ID, asks_for_excerpt, carry_turns, is_own_rule
 from .urls import MAX_URL_CHARS, build_query, extract_urls, redact, validate_url
 
 logger = logging.getLogger(__name__)
@@ -154,17 +154,15 @@ def _cache_key(url: object) -> str:
         return ""
 
 
-def _classify(url: object) -> str | None:
-    """首条 URL 的拒绝原因；``None`` 表示可以构造 query。"""
-    if not isinstance(url, str) or not url:
-        return REASON_INVALID
-    if len(url) > MAX_URL_CHARS:
-        return REASON_TOO_LONG
-    if validate_url(url) is None:
-        return REASON_INVALID
-    if build_query(url) is None:
-        return REASON_TOO_LONG
-    return None
+def _prepare_query(url: object) -> tuple[str | None, str | None]:
+    """聊天和管理命令共用的脱敏 query 与拒绝原因。"""
+    if isinstance(url, str) and len(url) > MAX_URL_CHARS:
+        return None, REASON_TOO_LONG
+    valid = validate_url(url)
+    if valid is None:
+        return None, REASON_INVALID
+    query = build_query(valid)
+    return query, None if query is not None else REASON_TOO_LONG
 
 
 def _normalize_results(payload: object, limit: object) -> tuple[dict[str, str], ...]:
@@ -217,6 +215,9 @@ class Runtime:
         self._pending: dict[str, dict] = {}
         self._current: dict | None = None
         self._hosts: list[str] = []
+        self._hit_domain = ""
+        self._turn_index = 0
+        self._followup_until = 0
         self._hit = False
         self._hit_key: object = None
         self._counters = {
@@ -289,6 +290,13 @@ class Runtime:
                 return
             self._hit = True
             self._hit_key = _turn_key(turn)
+            self._hit_domain = ""
+            for hit in candidates:
+                if _field(hit, "rule_id") == DOMAIN_RULE_ID and not _field(hit, "carried"):
+                    fragment = _field(hit, "fragment")
+                    if isinstance(fragment, str):
+                        self._hit_domain = fragment.lower()
+                    break
         except Exception as exc:
             self._warn("rule hit handling failed", exc)
 
@@ -296,12 +304,17 @@ class Runtime:
         """当轮开始：先做一次非阻塞轮询，再只对**当轮文本里的首条 URL** 提交一次探索。"""
         try:
             self.poll()
+            key = _turn_key(turn)
+            self._turn_index += 1
             urls = extract_urls(_field(turn, "text"))
-            if not urls:
-                return
-            self._start_request(urls, _turn_key(turn))
+            if urls:
+                self._followup_until = self._turn_index + carry_turns(self.params)
+                self._start_request(urls, key)
         except Exception as exc:
             self._warn("turn start failed", exc)
+
+    def _has_hit(self, key: object) -> bool:
+        return self._hit and key is not None and self._hit_key == key
 
     def dynamic_blocks(self, turn: object = None) -> tuple:
         """提交当轮只报占位或失败；即使结果已缓存，也仅在后续轮次命中本 Mod 规则时展示。"""
@@ -309,14 +322,19 @@ class Runtime:
         try:
             self.poll()
             key = _turn_key(turn)
-            hit = self._hit and key is not None and self._hit_key == key
+            hit = self._has_hit(key)
             record = self._current
             same_turn = record is not None and key is not None and record.get("turn_key") == key
-            if record is not None and (same_turn or hit):
-                # URL 本身也会触发 CC-11，不能把提交当轮的命中当成追问。
-                block = self._render_record(record, allow_results=hit and not same_turn)
-            elif hit:
-                entry = self._latest_entry()
+            # 域名直接命中可以重置宿主规则倒计时，但不能续期这条链接的摘录。
+            followup = hit and not same_turn and self._turn_index <= self._followup_until
+            domain = self._hit_domain if hit else ""
+            if followup and domain and record is not None:
+                followup = domain == _host_of(record["display_url"])
+            if record is not None and (same_turn or followup):
+                block = self._render_record(record, allow_results=followup)
+            elif hit and (record is None or (domain and asks_for_excerpt(_field(turn, "text")))):
+                # 点名追问只查对应域名的有效缓存，不提交探索，也不延长原顺延窗口。
+                entry = self._latest_entry(domain)
                 if entry is not None:
                     block = render_results(
                         entry.get("display_url", ""),
@@ -333,6 +351,7 @@ class Runtime:
         finally:
             self._hit = False
             self._hit_key = None
+            self._hit_domain = ""
         return (block,) if block else ()
 
     def _render_record(self, record: dict, *, allow_results: bool) -> str:
@@ -369,15 +388,9 @@ class Runtime:
             "turn_key": turn_key,
         }
         self._remember_hosts(urls)
-        reason = _classify(first)
-        if reason is not None:
-            record["reason"] = reason
-            self._counters["rejected"] += 1
-            self._current = record
-            return
-        query = build_query(first)
+        query, reason = _prepare_query(first)
         if query is None:
-            record["reason"] = REASON_TOO_LONG
+            record["reason"] = reason
             self._counters["rejected"] += 1
             self._current = record
             return
@@ -482,11 +495,11 @@ class Runtime:
         self._prune()
         self._persist(entry)
 
-    def _latest_entry(self) -> dict | None:
+    def _latest_entry(self, domain: str = "") -> dict | None:
         self._prune()
         for key in reversed(self._order):
             entry = self._cache.get(key)
-            if entry is not None:
+            if entry is not None and (not domain or _host_of(entry["display_url"]) == domain):
                 return entry
         return None
 
@@ -629,8 +642,8 @@ class Runtime:
             self._warn("exposed state failed", exc)
             return {}
 
-    def rule_terms(self) -> tuple:
-        """最近出现过的域名字面词（供规则总线补充追问窗口关键词）。"""
+    def rule_terms(self) -> tuple[str, ...]:
+        """即时发布最新域名，由适配器独立注册，不重置 URL 顺延。"""
         return tuple(self._hosts)
 
     def status_text(self) -> str:
@@ -659,17 +672,13 @@ class Runtime:
         """``/link test <url>``：手动提交一次探索；结果仍在后续轮次注入，本命令不等待。"""
         try:
             self.poll()
-            reason = _classify(url)
-            if reason is not None:
+            query, reason = _prepare_query(url)
+            if query is None:
                 self._counters["rejected"] += 1
                 return {
                     REASON_TOO_LONG: "链接过长（超出探索 query 上限），未提交读取。",
                     REASON_INVALID: "链接不合法或不受支持，未提交读取。",
                 }.get(reason, "链接不可用，未提交读取。")
-            query = build_query(url)
-            if query is None:
-                self._counters["rejected"] += 1
-                return "链接过长（超出探索 query 上限），未提交读取。"
             future = self._submit(query)
             if future is None:
                 self._counters["not_submitted"] += 1

@@ -1,7 +1,7 @@
 """`link_reader` Stage 2 规则层离线单测（CC-11 规则总线注册口径）。
 
 口径：
-- 纯数据 / 纯函数断言，零 IO、零网络、零 LLM / embedding，不读写真实
+- 纯函数与真实 RuleMatcher 回归，缓存隔离至 tmp_path，零网络、零 LLM / embedding，不读写真实
   ``memory/`` · ``data/`` · ``modsdata/``；
 - 重点覆盖：词表符合宿主硬上限、``is_own_rule`` 判定、追问顺延轮数、
   域名关键词归一化与裁剪、``rule_spec`` 可直接注册且不污染常量。
@@ -9,13 +9,19 @@
 from __future__ import annotations
 
 import ast
+from concurrent.futures import Future
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from app.rule_matcher import RuleMatcher
+from mods import link_reader
+from mods.link_reader.runtime import Runtime
 from mods.link_reader.rules import (
     DEFAULT_CARRY_TURNS,
+    DOMAIN_RULE_ID,
     HOST_MAX_KEYWORD_CHARS,
     HOST_MAX_KEYWORD_LENGTH,
     HOST_MAX_KEYWORDS,
@@ -60,6 +66,8 @@ def test_keyword_table_respects_host_limits():
 
 def test_is_own_rule_only_accepts_own_string_ids():
     assert is_own_rule(URL_RULE_ID) is True
+    assert DOMAIN_RULE_ID != URL_RULE_ID
+    assert is_own_rule(DOMAIN_RULE_ID) is True
     for other in RULE_IDS:
         assert is_own_rule(other) is True
 
@@ -180,6 +188,58 @@ def test_rule_spec_does_not_mutate_module_constant():
     rule_spec(SimpleNamespace(carry_turns=1), ("x.example",))
 
     assert URL_KEYWORDS == before
+
+
+@pytest.mark.parametrize("window", [2, 3])
+def test_domain_refresh_preserves_real_url_window(tmp_path, monkeypatch, window):
+    matcher = RuleMatcher()
+    requests = []
+
+    def explore(query, **kwargs):
+        future = Future()
+        requests.append(future)
+        return future
+
+    runtime = Runtime(tmp_path, SimpleNamespace(carry_turns=window), explore=explore)
+    monkeypatch.setattr(link_reader, "_runtime", runtime)
+    for attr in ("_rule_handle", "_registered_url_carry", "_registered_terms", "_last_turn_key"):
+        monkeypatch.setattr(link_reader, attr, None)
+    link_reader.bind_rules(SimpleNamespace(register=partial(matcher.register, link_reader.MOD_NAME)))
+
+    def turn(number, text):
+        current = SimpleNamespace(text=text, msg_ids=(number,), now=number)
+        # 与宿主一致：先扫描并派发，再由 on_turn_start 发现新域名。
+        hits = matcher.scan_turn(text)
+        if hits:
+            link_reader.on_rule_hits(current, hits)
+        link_reader.on_turn_start(current)
+        return hits, link_reader.dynamic_blocks(current)
+
+    for index, domain in enumerate(("first.example", "second.example"), start=1):
+        start = index * 10
+        url = f"https://{domain}/article"
+        hits, blocks = turn(start, url)
+        assert [(hit.rule_id, hit.carried) for hit in hits] == [(URL_RULE_ID, False)]
+        assert "尚未读取到该链接内容" in blocks[0]
+        assert len(requests) == index
+        title = f"离线摘录{index}"
+        requests[-1].set_result([{"title": title, "summary": "测试摘要", "url": url}])
+        assert [hit.rule_id for hit in matcher.preview(domain)] == [DOMAIN_RULE_ID]
+        for offset in range(1, window + 1):
+            hits, blocks = turn(start + offset, "那篇文章讲了什么？")
+            assert [(hit.rule_id, hit.carried) for hit in hits] == [(URL_RULE_ID, True)]
+            assert title in blocks[0]
+        assert turn(start + window + 1, "换个话题") == ((), ())
+
+    hits, blocks = turn(30, "second.example 的要点呢？")
+    assert [(hit.rule_id, hit.carried) for hit in hits] == [(DOMAIN_RULE_ID, False)]
+    assert "离线摘录2" in blocks[0]
+    hits, blocks = turn(31, "继续")
+    assert [(hit.rule_id, hit.carried) for hit in hits] == [(DOMAIN_RULE_ID, True)]
+    assert blocks == (), "点名查缓存不能续期自动摘录"
+    hits, blocks = turn(32, "first.example 的摘要是什么？")
+    assert "离线摘录1" in blocks[0] and "离线摘录2" not in blocks[0]
+    assert len(requests) == 2
 
 
 # --------------------------------------------------------------------------- 源码纪律
