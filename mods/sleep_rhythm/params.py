@@ -57,6 +57,7 @@ class Params:
     # —— 积压安全上限与补课开关 ——
     max_pending_messages: int = 50
     enable_catchup: bool = True
+    manual_wake_grace_minutes: int = 30
 
 
 DEFAULTS = Params()
@@ -77,6 +78,7 @@ _DESCRIPTIONS: dict[str, str] = {
     "late_compensation_cap_minutes": "熬夜单次补偿上限（分钟，防止滚雪球成阴间作息）",
     "max_pending_messages": "离线积压留言条数安全上限（超出的按时间顺序截断，避免溢出）",
     "enable_catchup": "是否启用醒来到点通读补课（true / false）",
+    "manual_wake_grace_minutes": "手动唤醒（/sleep wake 或 /sleep wake_catchup）后保持清醒的宽限时间（1–180 分钟）",
 }
 
 
@@ -150,6 +152,7 @@ _PARSERS = {
     "late_compensation_cap_minutes": _bounded_int(0, 360),
     "max_pending_messages": _bounded_int(1, 1000),
     "enable_catchup": _parse_bool,
+    "manual_wake_grace_minutes": _bounded_int(1, 180),
 }
 
 
@@ -177,6 +180,7 @@ _EXPECTED: dict[str, str] = {
     "late_compensation_cap_minutes": "int in [0, 360]",
     "max_pending_messages": "int in [1, 1000]",
     "enable_catchup": "bool",
+    "manual_wake_grace_minutes": "int in [1, 180]",
 }
 
 

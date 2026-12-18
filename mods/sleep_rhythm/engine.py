@@ -7,7 +7,8 @@
 
 四态与流转：
 
-- ``AWAKE``：正常在线；到达 ``plan.wind_down_start`` 后进入睡前窗口——
+- ``AWAKE``：正常在线；手动唤醒宽限内暂不自动入睡，不改变自然作息计划。
+  宽限外到达 ``plan.wind_down_start`` 后进入睡前窗口——
   若此刻**早已满足冷却**（空窗）则直接静默切入 ``SLEEPING``（不硬撑等待）。
 - ``WINDING_DOWN``：睡前过渡。产出极简**客观**提示（只有时间与离线时段）；
   热聊粘滞冷却（停顿够久才离线）、显式道别软加速（仅留极短缓冲）、
@@ -119,6 +120,7 @@ _STATE_FIELDS = (
     "last_night_late_minutes",
     "compensation_minutes",
     "pending_count",
+    "manual_wake_until",
 )
 
 _FALLBACK_PACKAGE = "mods.sleep_rhythm"
@@ -228,6 +230,15 @@ def _state_name(state: object) -> str:
 def _state_since(state: object) -> float:
     value = _float_or_none(getattr(state, "state_since", 0.0))
     return value if value is not None and value > 0 else 0.0
+
+
+def _manual_wake_until(state: object) -> float:
+    return _float_or_none(getattr(state, "manual_wake_until", 0.0)) or 0.0
+
+
+def _manual_wake_deadline(params: object, stamp: float) -> float:
+    """仅手动唤醒命令签发宽限；重启、消息和补课回执不续期。"""
+    return stamp + _int_param(params, "manual_wake_grace_minutes", 30) * 60.0
 
 
 def _safe(state: object, plan: object | None = None) -> Decision:
@@ -366,13 +377,17 @@ def status_text(state: object, plan: object = None, now: object = None) -> str:
     """``/sleep status`` 用的客观文本（只陈述时间与水位，不含任何拟人借口）。"""
     name = _state_name(state)
     since = _state_since(state)
+    stamp = _epoch(now)
     lines = [
         f"当前状态：{name}（进入于 {_clock(since) if since else '未知'}）",
-        f"当前时间：{_clock(_epoch(now))}",
+        f"当前时间：{_clock(stamp)}",
         f"离线积压：{int(getattr(state, 'pending_count', 0) or 0)} 条",
         f"昨晚晚睡偏移：{int(getattr(state, 'last_night_late_minutes', 0) or 0)} 分钟"
         f"｜本周期熬夜补偿：{int(getattr(state, 'compensation_minutes', 0) or 0)} 分钟",
     ]
+    wake_until = _manual_wake_until(state)
+    if stamp < wake_until:
+        lines.append(f"手动唤醒宽限至：{_clock(wake_until)}")
     if plan is not None:
         try:
             schedule = _sibling("schedule")
@@ -457,7 +472,7 @@ def _enter_sleep(current: object, plan: object, stamp: float, pending: int, reas
     except Exception:
         late = 0
     updated = _replace_state(current, state=SLEEPING, state_since=stamp, pending_count=pending,
-                             last_night_late_minutes=max(0, late))
+                             last_night_late_minutes=max(0, late), manual_wake_until=0.0)
     return updated, (_sleep_event(plan, max(0, late), reason, bilateral_farewell),), max(0, late)
 
 
@@ -514,7 +529,12 @@ def advance(state: object, params: object, now: object = None, *,
         reason = ""
         force_wake = False
 
-        if resampled and name in (SLEEPING, WAKING_UP):
+        wake_until = _manual_wake_until(current)
+        if 0.0 < wake_until <= stamp:
+            current = _replace_state(current, manual_wake_until=0.0)
+
+        # 手动补课可能早于首次计划采样；重采样不能重复广播醒来或重发在途请求。
+        if resampled and (name == SLEEPING or (name == WAKING_UP and not wake_until)):
             # 跨入新周期却仍处于离线：视为到点上线（否则会永远睡下去）。
             target = WAKING_UP
             reason = REASON_WAKE
@@ -529,7 +549,8 @@ def advance(state: object, params: object, now: object = None, *,
             if since and stamp - since >= CATCHUP_STALE_SECONDS:
                 target = AWAKE  # 补课回报迟迟不到：回落 AWAKE，积压由宿主搭便车处理
         elif name == AWAKE:
-            if stamp >= float(getattr(plan, "wind_down_start", 0.0) or 0.0):
+            # 宽限内仍更新积压水位，截止时立即按原计划裁决硬上限、空窗与道别。
+            if stamp >= wake_until and stamp >= float(getattr(plan, "wind_down_start", 0.0) or 0.0):
                 ready, idle_reason = _idle_ready(params, stamp, last_message_at,
                                                  clinginess=clinginess,
                                                  bilateral_farewell=bilateral_farewell)
@@ -581,7 +602,7 @@ def advance(state: object, params: object, now: object = None, *,
 
 
 def finish_catchup(state: object, now: object = None, *, pending_count: object = 0) -> object:
-    """补课完成后平滑转入 ``AWAKE``（外层在宿主补课回合结束后调用）；失败原样返回。"""
+    """补课完成后转入 ``AWAKE``，保留手动唤醒时的原截止时间；失败原样返回。"""
     if _state_name(state) != WAKING_UP:
         return state
     stamp = _epoch(now)
@@ -602,7 +623,8 @@ def manual_wake(state: object, params: object, now: object = None, *,
     try:
         stamp = _epoch(now)
         pending = coerce_pending_count(pending_count, getattr(state, "pending_count", 0))
-        updated = _replace_state(state, state=AWAKE, state_since=stamp, pending_count=pending)
+        updated = _replace_state(state, state=AWAKE, state_since=stamp, pending_count=pending,
+                                 manual_wake_until=_manual_wake_deadline(params, stamp))
         return Decision(state=updated, changed=_state_name(state) != AWAKE, dirty=True,
                         gate=None, prompt_block="")
     except Exception:
@@ -617,7 +639,8 @@ def manual_wind(state: object, params: object, now: object = None, *,
         stamp = _epoch(now)
         pending = coerce_pending_count(pending_count, getattr(state, "pending_count", 0))
         plan, resampled = schedule.resolve_plan(stamp, params, state, rng=None)
-        updated = _replace_state(state, state=WINDING_DOWN, state_since=stamp, pending_count=pending)
+        updated = _replace_state(state, state=WINDING_DOWN, state_since=stamp, pending_count=pending,
+                                 manual_wake_until=0.0)
         return Decision(state=updated, plan=plan, changed=_state_name(state) != WINDING_DOWN, dirty=True,
                         events=(_wind_event(plan),), gate=None,
                         prompt_block=dynamic_block(WINDING_DOWN, plan, stamp), resampled=resampled)
@@ -649,6 +672,7 @@ def manual_wake_catchup(state: object, params: object, now: object = None, *,
         pending = coerce_pending_count(pending_count, getattr(state, "pending_count", 0))
         plan, resampled = schedule.resolve_plan(stamp, params, state, rng=None)
         updated, events, request_catchup = _enter_wake(state, plan, params, stamp, pending)
+        updated = _replace_state(updated, manual_wake_until=_manual_wake_deadline(params, stamp))
         return Decision(state=updated, plan=plan, changed=True, dirty=True, events=events,
                         request_catchup=request_catchup, gate=gate_state(_state_name(updated)),
                         resampled=resampled)

@@ -1271,6 +1271,122 @@ def test_sleep_command_wake_catchup_requests_host_catchup(active, host):
     assert handle.calls == 1
 
 
+@pytest.fixture
+def night_clock(active, host, monkeypatch):
+    # 单独运行本组时也让闸门能找到宿主 GateSignal，而非因类型未加载而放行。
+    from app.mod_host import GateSignal
+
+    monkeypatch.setattr(host, "_gate_class", GateSignal)
+    clock = SimpleNamespace(now=WORKDAY_PLAN.hard_limit + 60)
+    monkeypatch.setattr(host, "_now", lambda: clock.now)
+    return clock
+
+
+@pytest.mark.parametrize("minutes", [30, 12], ids=["legacy-default", "configured"])
+def test_manual_wake_keeps_original_deadline_across_restart(active, host, night_clock, minutes):
+    params = asdict(PARAMS)
+    if minutes == 30:
+        params.pop("manual_wake_grace_minutes")  # 旧版 params.yaml
+    else:
+        params["manual_wake_grace_minutes"] = minutes
+    host.on_process_stop()
+    (active.data_dir / "params.yaml").write_text(yaml.safe_dump(params), encoding="utf-8")
+    host.on_process_start()
+    peer = _FakePeer()
+    host.bind_peer(peer)
+    _reach_sleeping(host)
+    peer.events.clear()
+
+    deadline = night_clock.now + minutes * 60
+    assert deadline < WORKDAY_PLAN.planned_wake
+    assert "AWAKE" in host._command("wake")
+    path = active.data_dir / "state.json"
+    assert json.loads(path.read_text(encoding="utf-8"))["manual_wake_until"] == deadline
+    for offset in (0, 1, 60):
+        assert host.gate_signal(_turn(night_clock.now + offset)) is None
+        assert host.exposed_state()["state"] == sr_engine.AWAKE
+    assert peer.events == []  # 普通 wake 不广播补课醒来事件
+
+    night_clock.now += 120
+    host.on_process_stop()
+    host.on_process_start()
+    host.bind_peer(peer)
+    host._tick()
+    assert host.exposed_state()["state"] == sr_engine.AWAKE
+    assert sr_state.load_state(path).manual_wake_until == deadline
+    assert host.gate_signal(_turn(deadline - 1)) is None
+    assert host.gate_signal(_turn(deadline)).state == host.GATE_SLEEPING
+    assert peer.events[-1][1]["reason"] == sr_engine.REASON_HARD_LIMIT
+
+
+def test_manual_wake_blocks_idle_sleep_but_not_explicit_sleep(host, night_clock):
+    night_clock.now = WORKDAY_PLAN.hard_limit - 40 * 60
+    host.bind_view(_FakeView(rows=(_row("assistant", "明天再聊", ts=BASE_TS, msg_id=1),)))
+    assert host.gate_signal(_turn(night_clock.now - 60)).state == host.GATE_SLEEPING
+    assert "AWAKE" in host._command("wake")
+    night_clock.now += 5 * 60
+    host._tick()
+    assert host.gate_signal(_turn(night_clock.now)) is None
+    assert host.exposed_state()["state"] == sr_engine.AWAKE
+    assert "SLEEPING" in host._command("sleep")
+    assert host.gate_signal(_turn(night_clock.now + 1)).state == host.GATE_SLEEPING
+
+
+def test_legacy_state_still_obeys_hard_limit_with_high_clinginess(active, host, night_clock):
+    limit = WORKDAY_PLAN.hard_limit
+    host.gate_signal(_turn(BASE_TS))
+    host.on_process_stop()
+    path = active.data_dir / "state.json"
+    legacy = json.loads(path.read_text(encoding="utf-8"))
+    legacy.pop("manual_wake_until", None)
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    host.on_process_start()
+    assert host.exposed_state()["state"] == sr_engine.WINDING_DOWN
+    peer = _FakePeer(states={host.CLIMATE_MOD: {"clinginess_value": 1.0}})
+    host.bind_peer(peer)
+    host.bind_view(_FakeView(rows=(_row("user", "再聊两句？", ts=limit - 5, msg_id=1),)))
+    assert host.gate_signal(_turn(limit - 1)) is None
+    assert host.gate_signal(_turn(limit)).state == host.GATE_SLEEPING
+    assert peer.events[-1][1]["reason"] == sr_engine.REASON_HARD_LIMIT
+
+
+def test_manual_wake_catchup_after_hard_limit_finishes_once(active, host, night_clock):
+    peer = _FakePeer()
+    host.bind_peer(peer)
+    assert host.exposed_state()["state"] == sr_engine.AWAKE
+    assert host.gate_signal(_turn(BASE_TS)) is None
+    assert host.exposed_state()["state"] == sr_engine.WINDING_DOWN
+    assert host.gate_signal(_turn(WORKDAY_PLAN.hard_limit)).state == host.GATE_SLEEPING
+    assert host.exposed_state()["state"] == sr_engine.SLEEPING
+
+    view = _FakeView(rows=(_row("user", "上线结果怎么样？", ts=night_clock.now - 5, msg_id=7),),
+                     watermark=7)
+    handle = _FakeHostTurn(future=_FakeFuture(done=False))
+    host.bind_view(view)
+    host.bind_host_turn(handle)
+    deadline = night_clock.now + 30 * 60
+    assert "WAKING_UP" in host._command("wake_catchup")
+    assert handle.calls == 1
+    assert host.gate_signal(_turn(night_clock.now)) is None
+    host._tick()
+    assert host.exposed_state()["state"] == sr_engine.WAKING_UP
+
+    night_clock.now += 30
+    view.watermark = 0
+    handle.future._done = True
+    host._tick()  # 同一次 tick 先轮询 Future，再推进作息
+    assert host.exposed_state()["state"] == sr_engine.AWAKE
+    assert sr_state.load_state(active.data_dir / "state.json").manual_wake_until == deadline
+    assert host.gate_signal(_turn(deadline - 1)) is None
+    assert host.exposed_state()["state"] == sr_engine.AWAKE
+    assert handle.calls == 1
+    assert [name for name, _ in peer.events] == [
+        "on_entering_winding_down", "on_entering_sleep", "on_woke_up",
+    ]
+    assert peer.events[-1][1]["has_pending"] is True
+    assert peer.events[-1][1]["defer_proactive"] is True
+
+
 # =========================================================================== ⑫ 钩子异常隔离
 
 
