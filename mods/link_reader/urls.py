@@ -4,6 +4,7 @@
 
 - ``extract_urls``：按出现顺序提取 http/https 链接（保序去重、剥尾部标点、总数 ≤ 8）；保留超长候选供调用方明确拒绝。
 - ``validate_url``：只放行 http/https 且无凭据、无内网 / 环回 / 链路本地 / 多播 / 保留 / 未指定地址（含云元数据地址）的链接。
+- ``delegate_urls``：只返回可原样交给宿主代读的完整链接（保序去重、最多 4 条）。
 - ``redact``：只保留 ``scheme://host[:port]``，丢弃 userinfo / query / fragment，用于状态输出与落盘，杜绝 token 外泄。
 - ``build_query``：先按原始 URL 检查长度，再剔除常见凭据参数及 fragment，构造探索 query；**超长返回 None，绝不截断**。
 
@@ -43,6 +44,10 @@ _URL_PATTERN = re.compile(
     r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+",
     re.IGNORECASE,
 )
+
+# 正文通道按宿主的整段 token 和尾标点规则精确匹配，不可提交局部提取结果。
+_DELEGATE_TOKEN = re.compile(r"""(?<![a-z0-9_])https?://[^\s<>"'`，。！？；、“”‘’（）【】]+""", re.I)
+MAX_DELEGATE_URLS = 4
 
 #: 尾部应剥掉的中英文标点与引号。
 _TRAILING_PUNCTUATION = ".,;:!?、。，；：！？”’\"'…·"
@@ -176,6 +181,25 @@ def redact(url: object) -> str:
 def _is_credential_param(param: str) -> bool:
     key = unquote_plus(param.partition("=")[0]).strip().lower().replace("-", "_")
     return key in _CREDENTIAL_KEYS or key.startswith(_SIGNING_PREFIXES)
+
+
+def delegate_urls(text: object) -> tuple[str, ...]:
+    """从当轮文本选取正文链接；含凭据或片段的整条跳过，不改写为脱敏版。"""
+    if not isinstance(text, str):
+        return ()
+    found: list[str] = []
+    for match in _DELEGATE_TOKEN.finditer(text):
+        url = match.group().rstrip(".,!?:;)]}")
+        if url in found or "#" in url or not _URL_PATTERN.fullmatch(url):
+            continue
+        if validate_url(url) is None:
+            continue
+        if any(_is_credential_param(param) for param in urlsplit(url).query.split("&")):
+            continue
+        found.append(url)
+        if len(found) >= MAX_DELEGATE_URLS:
+            break
+    return tuple(found)
 
 
 def build_query(url: object) -> str | None:

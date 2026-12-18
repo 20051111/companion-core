@@ -18,6 +18,7 @@ from __future__ import annotations
 import importlib
 import json
 import logging
+import re
 import sys
 from pathlib import Path
 from shutil import copyfile
@@ -111,6 +112,24 @@ class FakeCommandRegistry:
             if call["name"] == name:
                 return call["handler"]
         raise AssertionError(f"{name} 未注册")
+
+
+class LeakyTurn:
+    """``text`` 读取即抛出**夹带链接与凭据**的异常（验证日志脱敏）。"""
+
+    sentinel = "_".join(("SECRET", "DELEGATE"))
+
+    @property
+    def text(self):
+        raise RuntimeError(f"https://a.example/1?token={self.sentinel}")
+
+    @property
+    def msg_ids(self):
+        return (1,)
+
+    @property
+    def now(self):
+        return NOW
 
 
 class ExplodingTurn:
@@ -682,3 +701,175 @@ def test_link_command_rejects_unreadable_url_without_submission(box):
     assert "过长" in handler("read https://example.com/" + "a" * 300)
     assert explorer.calls == []
     assert box.module.exposed_state()["counters"]["rejected"] == 2
+
+
+# --------------------------------------------------------------------------- 当轮 URL 正文代读挂钩
+
+#: 宿主 ``app/mod_host.py`` 的当轮 URL token 口径（只读参照，用于验证候选可被宿主接受）。
+_HOST_URL_TOKEN = re.compile(
+    r"""(?<![a-z0-9_])https?://[^\s<>"'`，。！？；、“”‘’（）【】]+""", re.I
+)
+
+
+def host_allowed_urls(text: str) -> set[str]:
+    """复刻宿主 ``delegate_url_read_request`` 的白名单：只认本轮 ``turn.text`` 里的 URL token。"""
+    return {match.group().rstrip(".,!?:;)]}") for match in _HOST_URL_TOKEN.finditer(text)}
+
+
+def delegate_hook(mod):
+    """取本 Mod 公开的当轮代读挂钩（缺失即视为契约未实现，直接失败）。"""
+    hook = getattr(mod, "delegate_url_read_request", None)
+    assert callable(hook), "本 Mod 必须导出 delegate_url_read_request 挂钩"
+    return hook
+
+
+def test_delegate_hook_only_reads_urls_from_current_turn_text(box):
+    urls = box.sub("urls")
+    future = FakeFuture([item()], done=False)
+    explorer = FakeExplorer([future])
+    mod = box.activate(explorer=explorer)
+    hook = delegate_hook(mod)
+
+    mod.on_turn_start(turn("上一轮说过 https://old.example/1", number=1))
+    current = SimpleNamespace(
+        text="这轮看 https://a.example/1 还有 https://b.example/2",
+        msg_ids=(2,),
+        now=NOW + 1,
+        media=("https://media.example/9",),
+    )
+
+    result = hook(current)
+
+    assert isinstance(result, tuple)
+    assert all(type(url) is str for url in result)
+    assert list(result) == ["https://a.example/1", "https://b.example/2"]
+    assert set(result) <= host_allowed_urls(current.text), "候选必须逐字出现在本轮文本里"
+    assert all(urls.validate_url(url) is not None for url in result)
+    joined = " ".join(result)
+    assert "old.example" not in joined, "不得从上一轮 / 历史取 URL"
+    assert "media.example" not in joined, "不得从 media 或缓存取 URL"
+    assert len(explorer.calls) == 1, "代读挂钩只返回候选，不自行提交任何探索"
+    assert future.result_calls == 0
+
+
+def test_delegate_hook_skips_invalid_and_overlong_urls(box):
+    urls = box.sub("urls")
+    explorer = FakeExplorer([FakeFuture([item()], done=False)])
+    mod = box.activate(explorer=explorer)
+    hook = delegate_hook(mod)
+    at_limit = "https://long.example/".ljust(urls.MAX_URL_CHARS, "a")
+    assert hook(turn(at_limit)) == (at_limit,)
+    overlong = at_limit + "a"
+    userinfo = ":".join(("user", "pw"))
+    text = (
+        f"http://127.0.0.1/x 看 https://ok.example/1 ftp://a.example/2 "
+        f"{overlong} https://{userinfo}@auth.example/1"
+    )
+
+    result = hook(turn(text))
+
+    assert "https://ok.example/1" in result
+    assert all(urls.validate_url(url) is not None for url in result)
+    assert set(result) <= host_allowed_urls(text)
+    for forbidden in ("127.0.0.1", "long.example", "auth.example", "ftp://"):
+        assert all(forbidden not in url for url in result), f"{forbidden} 不得作为代读候选"
+    assert explorer.calls == []
+
+
+def test_delegate_hook_caps_candidates_and_keeps_text_order(box):
+    urls = box.sub("urls")
+    mod = box.activate(explorer=FakeExplorer([FakeFuture([item()], done=False)]))
+    hook = delegate_hook(mod)
+    text = " ".join(f"https://h{index}.example/{index}" for index in range(9))
+
+    result = hook(turn(text))
+    expected = [url for url in urls.extract_urls(text) if urls.validate_url(url) is not None]
+
+    assert 0 < len(result) < 9, "超限部分不返回（宿主会为被拒 URL 注入客观占位）"
+    assert len(result) <= urls.MAX_URLS_PER_TEXT
+    assert list(result) == expected[: len(result)], "保持本轮出现顺序且不跳位"
+    assert len(set(result)) == len(result), "不得重复返回同一 URL"
+
+
+def test_delegate_hook_is_silent_when_module_is_inactive(box, caplog):
+    mod = box.module
+    explorer = FakeExplorer([FakeFuture([item()])])
+    mod.bind_net_explorer(explorer)
+    hook = getattr(mod, "delegate_url_read_request", None)
+
+    with caplog.at_level(logging.WARNING):
+        result = () if hook is None else hook(turn("看看 https://a.example/1"))
+
+    assert result == (), "未激活态不得导出或返回任何代读候选"
+    assert explorer.calls == []
+    assert mod_warnings(caplog) == []
+    assert not (box.root / "modsdata").exists()
+
+
+def test_delegate_hook_returns_nothing_without_explorer_handle(box):
+    mod = box.activate()  # 已激活但未绑定探索句柄（通道未获批）
+
+    assert mod.exposed_state()["network"] is False
+    assert delegate_hook(mod)(turn("看看 https://a.example/1")) == ()
+
+
+def test_delegate_hook_returns_candidates_without_submitting_or_waiting(box):
+    future = FakeFuture([item()], done=False)
+    explorer = FakeExplorer([future])
+    mod = box.activate(explorer=explorer)
+
+    result = delegate_hook(mod)(turn("看看 https://a.example/1"))
+
+    assert result == ("https://a.example/1",)
+    assert explorer.calls == [], "挂钩不得自己提交"
+    assert future.result_calls == 0, "同步钩子内绝不等待结果"
+    assert mod.exposed_state()["counters"]["submitted"] == 0
+
+
+def test_delegate_hook_isolates_exceptions_without_leaking_urls(box, caplog):
+    explorer = FakeExplorer([FakeFuture([item()], done=False)])
+    mod = box.activate(explorer=explorer)
+    hook = delegate_hook(mod)
+
+    with caplog.at_level(logging.WARNING):
+        assert hook(ExplodingTurn()) == ()
+        assert hook(LeakyTurn()) == ()
+        assert hook(None) == ()
+
+    joined = "\n".join(record.getMessage() for record in caplog.records)
+    assert LeakyTurn.sentinel not in joined and "a.example" not in joined
+
+    current = box.turn_start("看看 https://a.example/1", number=2)
+    assert len(explorer.calls) == 1, "挂钩异常不得影响既有检索摘录链路"
+    assert mod.dynamic_blocks(current)
+
+
+@pytest.mark.parametrize("with_token", [True, False], ids=["redacted-search", "delegated"])
+def test_delegate_hook_does_not_disturb_search_excerpt_and_followup_window(box, with_token):
+    rules = box.sub("rules")
+    future = FakeFuture([item(title="代读期摘录标题", summary="代读期摘要")], done=False)
+    explorer = FakeExplorer([future])
+    mod = box.activate(explorer=explorer)
+    hook = delegate_hook(mod)
+    url = "https://a.example/1"
+    sentinel = "_".join(("SECRET", "MAIN"))
+    first_text = f"看看 {url}" + (f"?token={sentinel}" if with_token else "")
+
+    assert hook(turn(first_text)) == (() if with_token else (url,))
+
+    first = box.turn_start(first_text, number=1)
+    (placeholder,) = mod.dynamic_blocks(first)
+    assert len(explorer.calls) == 1, "旧检索摘录仍只提交首条"
+    call = explorer.calls[0]
+    assert call["query"] == f"{url} {box.sub('urls').QUERY_INSTRUCTION}"
+    assert sentinel not in call["query"] and "token=" not in call["query"]
+    if with_token:
+        assert "尚未读取到该链接内容" in placeholder
+    else:
+        assert "尚未读取到该链接内容" not in placeholder
+
+    future.set_done(True)
+    second = box.turn_start("那篇文章讲了什么", number=2, hits=(hit(rules.URL_RULE_ID, carried=True),))
+    (block,) = mod.dynamic_blocks(second)
+    assert "代读期摘录标题" in block and "代读期摘要" in block
+    assert hook(second) == (), "追问轮文本里没有 URL 时不得请求代读"

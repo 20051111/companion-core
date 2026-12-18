@@ -14,10 +14,9 @@
   ``system_instruction``，也绝不沉淀进后续 History 正文。
 - **默认关闭**：出厂 ``enabled = false``；关闭态宿主根本不加载本模块，主链路输出与静态头逐字节
   不变、零额外 IO、零日志、零网络。
-- **零同步 LLM / 零阻塞**：同步钩子内只做「提交一次只读探索 + 非阻塞 ``done()`` 轮询」，
-  **绝不**等待结果、绝不调用任何模型通道；取回一律走宿主串行队列。
-- **零虚构**：当轮拿不到内容时只注入客观占位「尚未读取到该链接内容」，**绝不声称已读、
-  绝不编造页面内容**；每轮只取首条 URL，其余坦诚标注未读；超长 URL 坦诚拒绝。
+- **零同步 LLM / 零阻塞**：正文代读只返回当轮候选，授权、提交、等待与正文或占位注入均由宿主负责；
+  检索摘录仍只提交首条 URL 并非阻塞轮询，供后续追问使用。
+- **零虚构**：返回候选不代表已读；代读轮不以摘录状态推断正文是否就绪，无代读时保留原占位。
 - **失败隔离**：任何钩子异常 → 记 1 条脱敏 WARNING（阶段标识 + 异常类型名，绝不记链接、query、
   外部正文或对话原文）并返回安全默认值；绝不抛给宿主，绝不吞异常伪装成功。
 - **数据隔离**：运行态与个性化数据只落 ``<repo_root>/modsdata/link_reader/``
@@ -36,6 +35,7 @@ __all__ = (
     "bind_commands",
     "bind_net_explorer",
     "bind_rules",
+    "delegate_url_read_request",
     "dynamic_blocks",
     "exposed_state",
     "find_repo_root",
@@ -278,6 +278,21 @@ def on_rule_hits(turn: object, hits: object) -> None:
         runtime.note_hits(turn, hits)
     except Exception as exc:
         _warn("link_reader: rule hit handling failed (error=%s)", _type_name(exc))
+
+
+def delegate_url_read_request(turn: object) -> tuple[str, ...]:
+    """仅返回当轮正文代读候选；网络授权与代读开关由宿主在注册和调用时检查。"""
+    runtime = _runtime
+    if runtime is None or not callable(_explore):
+        return ()
+    try:
+        candidates = _module("urls").delegate_urls(_field(turn, "text"))
+        if candidates:
+            runtime.note_delegate(turn)
+        return candidates
+    except Exception as exc:
+        _warn("link_reader: URL delegation failed (error=%s)", _type_name(exc))
+        return ()
 
 
 def on_turn_start(turn: object = None) -> None:
