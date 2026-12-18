@@ -61,6 +61,26 @@ _BASE64_BLOB = re.compile(r"[A-Za-z0-9+/]{64,}={0,2}")
 _sensitive_caption = is_sensitive_caption
 
 
+def resolve_delegate_read(core: Any) -> Callable[[Any], tuple[str, ...]] | None:
+    """C3 生产入口接线助手：返回宿主的代读请求提供者，或 ``None``。
+
+    只做属性读取，不产生任何 IO、日志、线程或状态写入：仅当 ``mod_host.enabled`` 与
+    ``media.enabled`` 同时为真、且 ``core.mod_host`` 暴露可调用的 ``delegate_read_request``
+    时返回该可调用对象，其余任何状态（缺配置段、缺宿主、方法不可调用）一律返回 ``None``，
+    调用方因此在关闭态不会转发任何新关键字，构造调用与输出逐字节不变。
+    """
+    config = getattr(core, "config", None)
+    host_cfg = getattr(config, "mod_host", None)
+    media_cfg = getattr(config, "media", None)
+    if not (
+        bool(getattr(host_cfg, "enabled", False))
+        and bool(getattr(media_cfg, "enabled", False))
+    ):
+        return None
+    provider = getattr(getattr(core, "mod_host", None), "delegate_read_request", None)
+    return provider if callable(provider) else None
+
+
 def compute_window(text: str, base_window: float) -> float:
     """按最新一条消息的表面特征选静默窗口（纯无状态字符串规则）。"""
     if base_window <= 0:
@@ -150,9 +170,13 @@ class TurnCoordinator:
         # closed state still has no callback and therefore no dispatch and no extra IO.
         self._on_outbound_media: Callable[[str, tuple[str, ...]], None] | None = on_outbound_media
         self._on_error = on_error
-        # C3 (方案丙)：代读请求提供者与挂起上限。两者都是 keyword-only 且默认 None/常量，
-        # 缺省时协调器不探测、不挂起、不注入，行为与施工前逐字节一致。
-        self._delegate_read: Callable[[Any], tuple[str, ...]] | None = delegate_read
+        # C3 (方案丙)：代读请求提供者与挂起上限。两者都是 keyword-only 且默认 None/常量。
+        # 显式注入永远优先；缺省时用同模块的纯属性助手 resolve_delegate_read(core) 解析宿主
+        # 提供者（只读属性，无 IO、无日志、无线程、无状态写入）。关闭态解析结果恒为 None，
+        # 因此协调器不探测、不挂起、不注入，行为与施工前逐字节一致。
+        self._delegate_read: Callable[[Any], tuple[str, ...]] | None = (
+            delegate_read if delegate_read is not None else resolve_delegate_read(core)
+        )
         self._delegate_seconds = DELEGATE_READ_TIMEOUT_SECONDS
         if delegate_timeout is not None:
             try:
