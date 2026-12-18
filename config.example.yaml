@@ -40,6 +40,7 @@ models:
   embedding: Qwen/Qwen3-Embedding-0.6B # 本地 CPU，非量化 FP32 / 1024 维；兼容 fastembed 0.9.1，中文余弦区分度优于 e5-large
   main_chat_input: [image, audio] # 主模型声明的输入模态（image | audio）；空列表关闭全部直读；media.enabled=false 时无效
   main_chat_thinking_effort: low # 主对话 Thinking 档位：none（关闭思考，四层防泄露护栏整体旁路，走旧回复链路）| low | medium | high；非 none 时护栏由代码强制生效。仅作请求参数，严禁进提示词 / system_instruction；后台 Worker 始终显式关闭思考
+  main_chat_web_search: false # 主对话服务端联网搜索（仅 main_chat_protocol: openai 生效）：true 时请求体附带 tools=[{type: web_search}]，由中转站代理 Gemini Grounding with Search；中转站不支持则直接暴露上游报错（不静默降级）。按次计费，关闭态请求体与旧版逐字节一致；google 协议忽略本项
 
 # ---------- 活跃窗口与换页阈值（生产值） ----------
 # 调试期可整体调低（例：1500 / 600），便于 5~8 轮实测换页与召回。
