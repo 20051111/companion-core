@@ -13,16 +13,21 @@ import ast
 import json
 import logging
 from dataclasses import asdict
-from datetime import date
+from datetime import date, datetime, time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
 
+import mods.life_calendar as lc_host
 from mods.life_calendar import MOD_NAME
 from mods.life_calendar import almanac as lc_almanac
 from mods.life_calendar import events as lc_events
 from mods.life_calendar import params as lc_params
+from mods.life_calendar import rules as lc_rules
+from mods.life_calendar import runtime as lc_runtime
+from mods.life_calendar import vocab as lc_vocab
 
 PACKAGE = Path(__file__).resolve().parents[1] / "mods" / "life_calendar"
 
@@ -588,3 +593,634 @@ def test_sources_do_not_import_host_or_siblings():
                 module = node.module or ""
                 assert not module.startswith(("app", "mods.")), f"{path.name} 不得 import {module}"
                 assert node.level == 0, f"{path.name} 不得使用相对 import 兄弟 mod"
+
+
+# =========================================================================== Stage 2 · 宿主挂钩 / 按需 / 引信
+#
+# 口径：全部用例 ``tmp_path`` + Fake view / peer / rule handle；零真实网络、零真实 LLM、
+# 零真实 embedding；绝不读写仓库内真实的 ``memory/`` / ``data/`` / ``modsdata/``。
+# 仓库根一律被替换成 ``tmp_path``，运行态只落在 ``tmp_path/modsdata/life_calendar/``。
+
+#: 固定「现在」（秒），引信与冷却断言用。
+NOW = 1_800_000_000
+
+
+def _data_dir(tmp_path: Path) -> Path:
+    return tmp_path / "modsdata" / "life_calendar"
+
+
+def _turn(msg_ids=(1,), now=NOW):
+    """最小回合对象（与宿主 ``TurnInfo`` 同字段：``msg_ids`` / ``text`` / ``now``）。"""
+    return SimpleNamespace(msg_ids=tuple(msg_ids), text="今天几号", now=now)
+
+
+def _hit(rule_id=None):
+    """最小规则命中对象（与宿主 ``RuleHit`` 同字段）。"""
+    return SimpleNamespace(
+        owner="life_calendar",
+        rule_id=lc_vocab.RULE_ID if rule_id is None else rule_id,
+        carried=False,
+        fragment=None,
+    )
+
+
+class _RecordingPeer:
+    """只记录投递的假协作口；``error`` 非空时 ``publish`` 抛异常。"""
+
+    def __init__(self, error=None):
+        self.error = error
+        self.events = []
+
+    def publish(self, name, payload):
+        if self.error is not None:
+            raise self.error
+        self.events.append((name, payload))
+
+
+class _RecordingRuleHandle:
+    """与宿主 ``RuleHandle.register`` 同签名的假句柄。"""
+
+    def __init__(self, accepted=True, error=None):
+        self.accepted = accepted
+        self.error = error
+        self.calls = []
+
+    def register(self, rule_id, *, keywords=(), regexes=(), carry_turns=0):
+        self.calls.append((rule_id, tuple(keywords), carry_turns))
+        if self.error is not None:
+            raise self.error
+        return self.accepted
+
+
+class _BrokenRuntime:
+    """任何属性访问都抛异常的假运行态（验证钩子级失败隔离）。"""
+
+    def __getattr__(self, name):
+        raise RuntimeError("broken-runtime-secret")
+
+
+@pytest.fixture
+def host():
+    """宿主入口模块：每个用例前后都把模块级运行态 / 句柄清干净。"""
+    lc_host.on_process_stop()
+    lc_host.bind_view(None)
+    lc_host.bind_peer(None)
+    try:
+        yield lc_host
+    finally:
+        lc_host.on_process_stop()
+        lc_host.bind_view(None)
+        lc_host.bind_peer(None)
+
+
+@pytest.fixture
+def active(host, tmp_path, monkeypatch):
+    """开启态：仓库根指向 ``tmp_path``，经 ``on_process_start`` 真实加载 ``params.yaml`` 模板。"""
+    monkeypatch.setattr(host, "find_repo_root", lambda source: tmp_path)
+    host.on_process_start()
+    return SimpleNamespace(mod=host, root=tmp_path, data_dir=_data_dir(tmp_path))
+
+
+def _install_runtime(host, tmp_path, monkeypatch, today):
+    """直接装一个带固定时钟的运行态（``today`` 由测试指定，避免依赖真实日期）。"""
+    data_dir = _data_dir(tmp_path)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    runtime = lc_runtime.Runtime(data_dir, clock=lambda: today)
+    monkeypatch.setattr(host, "_runtime", runtime, raising=False)
+    monkeypatch.setattr(host, "_data_dir", data_dir, raising=False)
+    monkeypatch.setattr(host, "_hit_key", None, raising=False)
+    monkeypatch.setattr(host, "_discussed_day", None, raising=False)
+    return runtime
+
+
+def _messages(caplog):
+    return "\n".join(record.getMessage() for record in _warnings(caplog))
+
+
+# --------------------------------------------------------------------------- ① 未激活 / 默认关闭态
+
+
+def test_inactive_hooks_return_safe_defaults_without_io(host, tmp_path, logs):
+    """未激活（= 宿主默认关闭不加载）时：全部钩子安全默认值、零日志、零 IO。"""
+    turn = _turn()
+    assert host.dynamic_blocks(turn) == ()
+    assert host.exposed_state() == {}
+    assert host.scheduled_jobs() == ()
+    assert host.on_rule_hits(turn, (_hit(),)) is None
+    assert host._command("status") == "life_calendar 未激活"
+    assert host._command("") == "life_calendar 未激活"
+    assert _warnings(logs) == []
+    assert not (tmp_path / "modsdata").exists()
+
+
+def test_digest_mount_is_a_pure_placeholder(host, tmp_path):
+    """M8-B 挂载点只回常量，不实现、不订阅、不写任何文件。"""
+    mount = host.digest_mount()
+    assert mount == {
+        "extraction_hint": host.DIGEST_EXTRACTION_HINT,
+        "feedback_event": host.DIGEST_FEEDBACK_EVENT,
+        "implemented": False,
+    }
+    assert not (tmp_path / "modsdata").exists()
+
+
+def test_on_process_start_without_repo_root_stays_inactive(host, monkeypatch, logs):
+    """找不到仓库根 → 记 1 条脱敏 WARNING 并保持未激活，不抛异常。"""
+    monkeypatch.setattr(host, "find_repo_root", lambda source: None)
+    host.on_process_start()
+    assert host.exposed_state() == {}
+    assert host.scheduled_jobs() == ()
+    assert host.dynamic_blocks(_turn()) == ()
+    assert "repository root not found" in _messages(logs)
+
+
+def test_on_process_start_generates_params_template(active):
+    """开启态启动即自生成 ``modsdata/life_calendar/params.yaml`` 模板。"""
+    assert active.mod.exposed_state() != {}
+    params_path = active.data_dir / "params.yaml"
+    assert params_path.exists()
+    assert yaml.safe_load(params_path.read_text(encoding="utf-8")) == asdict(lc_params.DEFAULTS)
+
+
+def test_on_process_stop_releases_runtime(host, tmp_path, monkeypatch):
+    """进程结束：运行态释放，钩子回到安全默认值。"""
+    _install_runtime(host, tmp_path, monkeypatch, date(2026, 10, 1))
+    assert host.exposed_state() != {}
+    host.on_process_stop()
+    assert host.exposed_state() == {}
+    assert host.dynamic_blocks(_turn()) == ()
+    assert host.scheduled_jobs() == ()
+
+
+# --------------------------------------------------------------------------- ② 开启态：普通日零注入
+
+
+def test_active_ordinary_workday_injects_nothing(host, tmp_path, monkeypatch, logs):
+    """普通工作日且无临近节点：零注入、零日志。"""
+    _install_runtime(host, tmp_path, monkeypatch, date(2026, 3, 11))
+    assert host.dynamic_blocks(_turn()) == ()
+    state = host.exposed_state()
+    assert state["day_kind"] == lc_almanac.DAY_KIND_WORKDAY
+    assert state["is_rest_day"] is False
+    assert state["upcoming_events"] == []
+    assert _warnings(logs) == []
+
+
+def test_active_ordinary_weekend_injects_nothing(host, tmp_path, monkeypatch):
+    """普通周末同样保持沉默（不做打卡式注入）。"""
+    _install_runtime(host, tmp_path, monkeypatch, date(2026, 3, 14))
+    assert host.dynamic_blocks(_turn()) == ()
+    assert host.exposed_state()["day_kind"] == lc_almanac.DAY_KIND_WEEKEND
+
+
+# --------------------------------------------------------------------------- ② 开启态：节点 / 节日 / 事件
+
+
+def test_active_holiday_passive_block_states_objective_facts(host, tmp_path, monkeypatch):
+    _install_runtime(host, tmp_path, monkeypatch, date(2026, 10, 1))
+    blocks = host.dynamic_blocks(_turn())
+    assert len(blocks) == 1
+    text = blocks[0]
+    assert "2026-10-01" in text
+    assert "法定节假日：国庆节" in text
+    assert "假期首日" in text
+    assert lc_rules.PASSIVE_GUARD in text
+    assert all(isinstance(block, str) for block in blocks)
+
+
+def test_active_makeup_workday_passive_block(host, tmp_path, monkeypatch):
+    _install_runtime(host, tmp_path, monkeypatch, date(2026, 2, 28))
+    blocks = host.dynamic_blocks(_turn())
+    assert len(blocks) == 1
+    assert "调休补班日" in blocks[0]
+    assert host.exposed_state()["is_rest_day"] is False
+
+
+def test_active_traditional_festival_passive_block(host, tmp_path, monkeypatch):
+    _install_runtime(host, tmp_path, monkeypatch, date(2025, 12, 21))
+    blocks = host.dynamic_blocks(_turn())
+    assert len(blocks) == 1
+    assert "今日为冬至" in blocks[0]
+
+
+def test_active_event_today_and_upcoming_passive_block(host, tmp_path, monkeypatch):
+    """当天 / 临近的个人事件：被动块只陈述清单里的客观事实。"""
+    _install_runtime(host, tmp_path, monkeypatch, date(2026, 3, 11))
+    path = _data_dir(tmp_path) / "events.yaml"
+    assert lc_events.add_event(path, name="考试", kind="single", date="2026-03-11", major=True).ok
+    assert lc_events.add_event(path, name="出差", kind="single", date="2026-03-13", major=False).ok
+
+    text = "\n".join(host.dynamic_blocks(_turn()))
+    assert "今日：考试" in text
+    assert "距「出差」还有 2 天（2026-03-13）" in text
+
+
+# --------------------------------------------------------------------------- ② 按需命中
+
+
+def test_rule_hit_produces_on_demand_block_for_the_current_turn(host, tmp_path, monkeypatch):
+    _install_runtime(host, tmp_path, monkeypatch, date(2026, 3, 11))
+    turn = _turn()
+    host.on_rule_hits(turn, (_hit(),))
+    blocks = host.dynamic_blocks(turn)
+    assert len(blocks) == 1
+    text = blocks[0]
+    assert "客观日历信息" in text
+    assert "2026-03-11" in text
+    assert "周三" in text
+    assert "农历" in text
+    assert "未来 14 天内清单中暂无个人重大事件" in text
+    assert lc_rules.ON_DEMAND_GUARD in text
+    # 标记只在本轮有效
+    assert host.dynamic_blocks(turn) == ()
+
+
+def test_on_demand_block_covers_countdown_and_upcoming(host, tmp_path, monkeypatch):
+    _install_runtime(host, tmp_path, monkeypatch, date(2026, 3, 11))
+    path = _data_dir(tmp_path) / "events.yaml"
+    assert lc_events.add_event(path, name="考试", kind="single", date="2026-03-16", major=True).ok
+    turn = _turn()
+    host.on_rule_hits(turn, ({"rule_id": lc_vocab.RULE_ID},))
+    text = "\n".join(host.dynamic_blocks(turn))
+    assert "近期安排" in text
+    assert "距「考试」还有 5 天（2026-03-16）" in text
+
+
+def test_stale_rule_hit_marker_is_dropped(host, tmp_path, monkeypatch):
+    """跨轮残留的命中标记必须被丢弃，且丢弃后不再重复产出。"""
+    _install_runtime(host, tmp_path, monkeypatch, date(2026, 3, 11))
+    first = _turn(msg_ids=(1,), now=1)
+    host.on_rule_hits(first, (_hit(),))
+    second = _turn(msg_ids=(2,), now=2)
+    assert host.dynamic_blocks(second) == ()
+    assert host.dynamic_blocks(first) == ()
+
+
+def test_other_rule_ids_do_not_arm_the_calendar(host, tmp_path, monkeypatch):
+    _install_runtime(host, tmp_path, monkeypatch, date(2026, 10, 1))
+    turn = _turn()
+    host.on_rule_hits(turn, (_hit("other_rule"),))
+    blocks = host.dynamic_blocks(turn)
+    assert len(blocks) == 1  # 只剩被动块
+    assert "客观日历信息" not in blocks[0]
+
+
+# --------------------------------------------------------------------------- ③ 只进动态区
+
+
+def _docstring_constant_ids(tree: ast.AST) -> set:
+    ids: set = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        body = getattr(node, "body", None)
+        if not body:
+            continue
+        first = body[0]
+        if (isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)):
+            ids.add(id(first.value))
+    return ids
+
+
+def test_hooks_never_touch_the_static_system_instruction():
+    """除文档字符串外，源码里不得出现任何写静态头部的字面量。"""
+    for path in sorted(PACKAGE.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        docstrings = _docstring_constant_ids(tree)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+                continue
+            if id(node) in docstrings:
+                continue
+            assert "system_instruction" not in node.value, f"{path.name} 不得写入静态头部"
+
+
+def test_dynamic_blocks_only_returns_plain_strings(host, tmp_path, monkeypatch):
+    _install_runtime(host, tmp_path, monkeypatch, date(2026, 10, 1))
+    blocks = host.dynamic_blocks(_turn())
+    assert isinstance(blocks, tuple)
+    assert all(isinstance(block, str) and block.strip() for block in blocks)
+
+
+# --------------------------------------------------------------------------- ④ 钩子异常隔离
+
+
+def test_broken_runtime_is_isolated_in_every_hook(host, monkeypatch, logs):
+    monkeypatch.setattr(host, "_runtime", _BrokenRuntime(), raising=False)
+    monkeypatch.setattr(host, "_data_dir", None, raising=False)
+
+    assert host.dynamic_blocks(_turn()) == ()
+    assert host.exposed_state() == {}
+    assert host.on_rule_hits(_turn(), (_hit(),)) is None
+    jobs = host.scheduled_jobs()
+    assert len(jobs) == 1 and callable(jobs[0][1])
+    jobs[0][1]()  # tick 内部异常已隔离
+    assert host._command("status") == "life_calendar 命令执行失败（详见日志）"
+
+    messages = _messages(logs)
+    assert _warnings(logs)
+    assert "RuntimeError" in messages
+    assert "broken-runtime-secret" not in messages
+
+
+def test_view_failure_is_isolated(host, tmp_path, monkeypatch, logs):
+    _install_runtime(host, tmp_path, monkeypatch, date(2026, 10, 1))
+
+    def boom():
+        raise RuntimeError("view-secret")
+
+    host.bind_view(SimpleNamespace(active_window=boom))
+    blocks = host.dynamic_blocks(_turn())
+    assert len(blocks) == 1  # 被动块照常产出
+    messages = _messages(logs)
+    assert "active window unavailable" in messages
+    assert "view-secret" not in messages
+
+
+def test_peer_publish_failure_is_isolated(host, tmp_path, monkeypatch, logs):
+    _install_runtime(host, tmp_path, monkeypatch, date(2026, 10, 1))
+    host.bind_peer(_RecordingPeer(error=RuntimeError("peer-secret")))
+    text = host._command("sim 2026-10-01")
+    assert isinstance(text, str)
+    assert "引信：未投递" in text
+    messages = _messages(logs)
+    assert "spark publish failed" in messages
+    assert "peer-secret" not in messages
+
+
+# --------------------------------------------------------------------------- ⑤ /cal 子命令
+
+
+def test_cal_command_status_list_add_del(active):
+    mod = active.mod
+    assert mod._command("") == mod.USAGE
+    assert mod._command("nonsense") == mod.USAGE
+
+    status = mod._command("status")
+    assert isinstance(status, str)
+    assert "life_calendar 状态" in status
+    assert "按休息日作息：" in status
+    assert mod._command("list") == "清单为空（可用 /cal add 新增）"
+
+    added = mod._command("add 用户生日|annual|1998-05-20|蛋糕|true")
+    assert added.startswith("已新增：")
+    assert "annual" in added and "1998-05-20" in added
+
+    listed = mod._command("list")
+    assert "共 1 条" in listed
+    assert "用户生日" in listed and "重大" in listed and "蛋糕" in listed
+
+    # 同名再增：自动避让 id，不覆盖既有条目
+    again = mod._command("add 用户生日|annual|1999-06-21||false")
+    assert again.startswith("已新增：")
+    assert "共 2 条" in mod._command("list")
+
+    assert mod._command("del 用户生日") == "已删除：用户生日"
+    assert "共 1 条" in mod._command("list")
+    assert mod._command("del 不存在").startswith("删除失败：")
+
+
+def test_cal_add_rejects_illegal_input(active):
+    mod = active.mod
+    assert mod._command("add") == mod.USAGE
+    assert "参数不足" in mod._command("add 名称|single")
+    assert "重大标记" in mod._command("add 名称|single|2026-01-01|备注|也许")
+    bad_date = mod._command("add 名称|single|2026-13-45|备注|true")
+    assert bad_date.startswith("新增失败：")
+    assert "日期" in bad_date
+    assert mod._command("list") == "清单为空（可用 /cal add 新增）"
+
+
+def test_cal_sim_switches_day_attributes_and_resets(active):
+    mod = active.mod
+    assert mod._command("sim") == mod.USAGE
+    assert mod._command("sim 乱写") == "模拟失败：日期需为 YYYY-MM-DD"
+
+    holiday = mod._command("sim 2026-10-01")
+    assert "已模拟日期：2026-10-01" in holiday
+    assert "法定节假日" in holiday
+    assert "还原：/cal sim reset" in holiday
+    state = mod.exposed_state()
+    assert state["date"] == "2026-10-01"
+    assert state["day_kind"] == lc_almanac.DAY_KIND_HOLIDAY
+    assert state["is_rest_day"] is True
+    assert state["simulated"] is True
+
+    workday = mod._command("sim 2026-03-11")
+    assert "已模拟日期：2026-03-11" in workday
+    assert "被动注入预览：（无注入）" in workday
+    state = mod.exposed_state()
+    assert state["day_kind"] == lc_almanac.DAY_KIND_WORKDAY
+    assert state["is_rest_day"] is False
+
+    mod._command("sim 2026-02-28")
+    state = mod.exposed_state()
+    assert state["day_kind"] == lc_almanac.DAY_KIND_MAKEUP_WORKDAY
+    assert state["is_rest_day"] is False
+
+    reset = mod._command("sim reset")
+    assert reset.startswith("已还原真实日期：")
+    assert mod.exposed_state()["simulated"] is False
+
+
+# --------------------------------------------------------------------------- ⑥ spark_signal
+
+
+def test_major_festival_delivers_spark_signal_once_within_cooldown(host, tmp_path, monkeypatch):
+    runtime = _install_runtime(host, tmp_path, monkeypatch, date(2026, 10, 1))
+    monkeypatch.setattr(host, "_now", lambda: float(NOW))
+    peer = _RecordingPeer()
+    host.bind_peer(peer)
+
+    assert host._publish_sparks(runtime) == 1
+    assert len(peer.events) == 1
+    name, payload = peer.events[0]
+    assert name == host.SPARK_EVENT == lc_rules.SIGNAL_NAME
+    assert payload["signal"] == "spark_signal"
+    assert payload["source"] == lc_rules.SOURCE_NAME
+    assert payload["kind"] == lc_rules.KIND_FESTIVAL
+    assert payload["cooldown_label"] == lc_rules.cooldown_label_for(lc_rules.KIND_FESTIVAL)
+    assert payload["fact"] == "今天是国庆节"
+    assert json.loads(json.dumps(payload)) == payload  # 纯 JSON 载荷
+
+    # 同类长冷却内不重复投递
+    assert host._publish_sparks(runtime) == 0
+    assert len(peer.events) == 1
+    cooldown = json.loads((_data_dir(tmp_path) / "cooldown.json").read_text(encoding="utf-8"))
+    assert lc_rules.cooldown_label_for(lc_rules.KIND_FESTIVAL) in cooldown["spark"]
+
+
+def test_major_event_delivers_spark_and_minor_event_does_not(host, tmp_path, monkeypatch):
+    runtime = _install_runtime(host, tmp_path, monkeypatch, date(2026, 3, 11))
+    monkeypatch.setattr(host, "_now", lambda: float(NOW))
+    path = _data_dir(tmp_path) / "events.yaml"
+    assert lc_events.add_event(path, name="用户生日", kind="annual", date="03-11", major=True).ok
+    assert lc_events.add_event(path, name="普通考试", kind="single", date="2026-03-11", major=False).ok
+
+    peer = _RecordingPeer()
+    host.bind_peer(peer)
+    assert host._publish_sparks(runtime) == 1
+    assert [payload["kind"] for _, payload in peer.events] == [lc_rules.KIND_BIRTHDAY]
+    assert "用户生日" in peer.events[0][1]["fact"]
+
+
+def test_spark_delivery_degrades_silently_without_peer(host, tmp_path, monkeypatch, logs):
+    """无协作通道 / 无 ``publish``：静默降级、不消费冷却、不记日志。"""
+    runtime = _install_runtime(host, tmp_path, monkeypatch, date(2026, 10, 1))
+    monkeypatch.setattr(host, "_now", lambda: float(NOW))
+    cooldown_path = _data_dir(tmp_path) / "cooldown.json"
+
+    host.bind_peer(None)
+    assert host._publish_sparks(runtime) == 0
+    host.bind_peer(object())
+    assert host._publish_sparks(runtime) == 0
+    assert not cooldown_path.exists()
+    assert _warnings(logs) == []
+
+    # 之前的降级没有消耗冷却：挂上订阅者后仍可正常投递
+    peer = _RecordingPeer()
+    host.bind_peer(peer)
+    assert host._publish_sparks(runtime) == 1
+    assert len(peer.events) == 1
+
+
+def test_scheduled_tick_refreshes_and_publishes(host, tmp_path, monkeypatch):
+    runtime = _install_runtime(host, tmp_path, monkeypatch, date(2026, 10, 1))
+    monkeypatch.setattr(host, "_now", lambda: float(NOW))
+    peer = _RecordingPeer()
+    host.bind_peer(peer)
+
+    jobs = host.scheduled_jobs()
+    assert len(jobs) == 1
+    interval, job = jobs[0]
+    assert interval == host._TICK_SECONDS
+    assert callable(job)
+    job()
+    assert len(peer.events) == 1
+    assert runtime.describe()["date"] == "2026-10-01"
+
+
+# --------------------------------------------------------------------------- ⑦ exposed_state
+
+
+def test_exposed_state_is_json_friendly_for_downstream_mods(host, tmp_path, monkeypatch):
+    _install_runtime(host, tmp_path, monkeypatch, date(2026, 10, 1))
+    path = _data_dir(tmp_path) / "events.yaml"
+    assert lc_events.add_event(path, name="考试", kind="single", date="2026-10-02", major=True).ok
+
+    state = host.exposed_state()
+    assert state["date"] == "2026-10-01"
+    assert state["weekday_name"] == "周四"
+    assert state["day_kind"] == lc_almanac.DAY_KIND_HOLIDAY
+    assert state["is_rest_day"] is True
+    assert state["holiday_name"] == "国庆节"
+    assert state["holiday_nodes"] == [lc_almanac.NODE_HOLIDAY_FIRST_DAY]
+    assert state["simulated"] is False
+    assert state["rule_hit_pending"] is False
+    assert state["upcoming_events"]
+    first = state["upcoming_events"][0]
+    assert first["name"] == "考试"
+    assert first["days_until"] == 1
+    assert first["major"] is True
+    assert json.loads(json.dumps(state)) == state
+
+
+# --------------------------------------------------------------------------- 双边视角防复读
+
+
+def test_bilateral_discussion_suppresses_passive_injection(host, tmp_path, monkeypatch):
+    _install_runtime(host, tmp_path, monkeypatch, date(2026, 10, 1))
+    stamp = datetime.combine(date(2026, 10, 1), time(12, 0)).timestamp()
+    host.bind_view(SimpleNamespace(active_window=lambda: (
+        SimpleNamespace(role="user", text="今天几号呀", ts=stamp),
+    )))
+    assert host.dynamic_blocks(_turn()) == ()
+    cooldown = json.loads((_data_dir(tmp_path) / "cooldown.json").read_text(encoding="utf-8"))
+    assert "2026-10-01" in cooldown["mentions"]
+
+
+def test_bilateral_check_only_counts_today(host, tmp_path, monkeypatch):
+    _install_runtime(host, tmp_path, monkeypatch, date(2026, 10, 1))
+    stamp = datetime.combine(date(2026, 9, 30), time(12, 0)).timestamp()
+    host.bind_view(SimpleNamespace(active_window=lambda: (
+        SimpleNamespace(role="user", text="今天几号呀", ts=stamp),
+    )))
+    assert len(host.dynamic_blocks(_turn())) == 1
+
+
+def test_bilateral_check_ignores_untrustworthy_timestamps(host, tmp_path, monkeypatch):
+    _install_runtime(host, tmp_path, monkeypatch, date(2026, 10, 1))
+    host.bind_view(SimpleNamespace(active_window=lambda: (
+        SimpleNamespace(role="user", text="今天几号呀", ts="2026-10-01"),
+    )))
+    assert len(host.dynamic_blocks(_turn())) == 1
+
+
+# --------------------------------------------------------------------------- 规则 / 命令注册
+
+
+def test_bind_rules_registers_the_calendar_vocabulary(host, tmp_path, monkeypatch):
+    _install_runtime(host, tmp_path, monkeypatch, date(2026, 3, 11))
+    path = _data_dir(tmp_path) / "events.yaml"
+    assert lc_events.add_event(path, name="考试", kind="single", date="2026-03-20", major=True).ok
+
+    handle = _RecordingRuleHandle()
+    host.bind_rules(handle)
+    assert len(handle.calls) == 1
+    rule_id, keywords, carry = handle.calls[0]
+    assert rule_id == lc_vocab.RULE_ID
+    assert set(lc_vocab.RULE_KEYWORDS) <= set(keywords)
+    assert "考试" in keywords
+    assert carry == lc_vocab.CARRY_TURNS == lc_params.DEFAULTS.carry_turns
+
+
+def test_bind_rules_and_commands_rejections_are_isolated(host, logs):
+    host.bind_rules(None)
+    host.bind_rules(_RecordingRuleHandle(error=RuntimeError("reg-secret")))
+    host.bind_rules(_RecordingRuleHandle(accepted=False))
+
+    registered = []
+
+    def register(name, handler, **kwargs):
+        registered.append((name, handler, kwargs))
+        return True
+
+    host.bind_commands(register)
+    assert len(registered) == 1
+    assert registered[0][0] == host.COMMAND_NAME == "/cal"
+    assert callable(registered[0][1])
+    assert registered[0][2]["usage"] == host.USAGE
+
+    host.bind_commands(None)
+
+    def failing(*args, **kwargs):
+        raise RuntimeError("cmd-secret")
+
+    host.bind_commands(failing)
+    host.bind_commands(lambda *args, **kwargs: False)
+
+    messages = _messages(logs)
+    assert "rule" in messages and "command" in messages
+    assert "reg-secret" not in messages
+    assert "cmd-secret" not in messages
+
+
+# --------------------------------------------------------------------------- 数据隔离
+
+
+def test_runtime_data_stays_inside_the_mod_data_directory(host, tmp_path, monkeypatch):
+    runtime = _install_runtime(host, tmp_path, monkeypatch, date(2026, 10, 1))
+    monkeypatch.setattr(host, "_now", lambda: float(NOW))
+    host.bind_peer(_RecordingPeer())
+    host._publish_sparks(runtime)
+    assert host._command("add 考试|single|2026-10-01||true").startswith("已新增：")
+
+    data_dir = _data_dir(tmp_path)
+    assert {item.name for item in data_dir.iterdir()} <= {
+        "params.yaml", "events.yaml", "cooldown.json", "holidays_override.yaml",
+    }
+    names = {item.name for item in tmp_path.iterdir()}
+    assert "modsdata" in names
+    assert "memory" not in names
+    assert "data" not in names
