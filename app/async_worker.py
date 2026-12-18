@@ -142,7 +142,8 @@ class AsyncWorker:
         return True
 
     def start(self) -> None:
-        if not self._cfg.enabled:
+        # Mod jobs may be driven on their own switch; everything else stays behind `enabled`.
+        if not self._cfg.enabled and not getattr(self._cfg, "mod_jobs_enabled", False):
             if self._mod_jobs:
                 with AsyncWorker._ignored_jobs_warning_lock:
                     if not AsyncWorker._ignored_jobs_warned:
@@ -152,7 +153,9 @@ class AsyncWorker:
         with self._start_lock:
             if self._thread is not None or self._stop_event.is_set():
                 return
-            self._core.pager.set_redline(scan_redline)
+            if self._cfg.enabled:
+                # Redline guard only protects the memory pipeline, which a Mod-only worker never runs.
+                self._core.pager.set_redline(scan_redline)
             self._thread = threading.Thread(target=self._run, name="companion-async-worker", daemon=True)
             self._thread.start()
 
@@ -219,13 +222,16 @@ class AsyncWorker:
 
     def _run(self) -> None:
         now = time.monotonic_ns()
+        # `mod_jobs_enabled` alone drives Mod jobs only: no memory drain, idle digest or git commit.
+        memory_work = bool(self._cfg.enabled)
         drain_ns = self._cfg.drain_interval_seconds * _NS_PER_SECOND
         digest_ns = session_digest.DIGEST_IDLE_POLL_SECONDS * _NS_PER_SECOND
         # 0 disables automatic git commits entirely: no commit on any cycle and no deadline entry,
         # so the loop keeps its normal drain/digest cadence instead of spinning on a zero interval.
         git_ns = self._cfg.git_commit_interval_seconds * _NS_PER_SECOND
-        next_git = now + git_ns if self._cfg.git_commit_interval_seconds > 0 else None
-        next_drain, next_digest = now, now + digest_ns
+        next_git = now + git_ns if memory_work and self._cfg.git_commit_interval_seconds > 0 else None
+        next_drain = now
+        next_digest = now + digest_ns if memory_work else None
         has_direct_jobs = bool(self._mod_jobs)
         host = getattr(self._core, "mod_host", None)
         # Track registrations, not callbacks: the same callable may also be registered directly.
@@ -259,7 +265,7 @@ class AsyncWorker:
         # Only actual legacy host registrations require inline polls, even in a mixed schedule.
         isolate_light_jobs = callable(collect_fast) if host_job_indices else has_direct_jobs
         polls = ()
-        if fast_schedule or isolate_light_jobs:
+        if memory_work and (fast_schedule or isolate_light_jobs):
             polls = (
                 CorePoll(lambda: self._core.pager.periodic_drain(), next_drain, drain_ns,
                          time.monotonic_ns, "periodic memory drain failed"),
@@ -269,7 +275,7 @@ class AsyncWorker:
         while not self._stop_event.is_set():
             if polls:
                 poll_deadlines = [poll.tick(self._submit) for poll in polls]
-            elif time.monotonic_ns() >= next_drain:
+            elif memory_work and time.monotonic_ns() >= next_drain:
                 try:
                     self._core.pager.periodic_drain()
                 except Exception:
@@ -294,10 +300,13 @@ class AsyncWorker:
                 if next_git is not None:
                     candidates.append(next_git)
                 deadline = min(candidates) if candidates else time.monotonic_ns() + drain_ns
-            else:
+            elif memory_work:
                 deadline = next_drain if next_git is None else min(next_drain, next_git)
                 if next_digest is not None:
                     deadline = min(deadline, next_digest)
+            else:
+                # Mod-only loop: never wait on a drain deadline that is not being advanced.
+                deadline = time.monotonic_ns() + drain_ns
             for index, (next_job, interval, callback) in enumerate(schedule):
                 if self._stop_event.is_set():
                     return

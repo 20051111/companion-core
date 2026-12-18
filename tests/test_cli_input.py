@@ -1372,3 +1372,34 @@ def test_cli_c4_run_repl_forwards_outbound_media_only_when_enabled():
         and any(isinstance(target, ast.Name) and target.id == "outbound_media" for target in stmt.targets)
     ]
     assert defaults and isinstance(defaults[0].value, ast.Constant) and defaults[0].value.value is None
+
+
+# ------------------------------------------------- inbound / outbound media direction switches
+
+
+def test_build_core_media_default_direction_switches_match_current_behaviour(_media_config_path):
+    path = _media_config_path(
+        media={"enabled": True, "input": ["image"]}, models={"main_chat_input": ["image"]},
+    )
+    core = cli_chat.build_core(path, embedder=FakeEmbedder(8))
+    with core.store:
+        assert (core.config.media.inbound_enabled, core.config.media.outbound_enabled) == (True, True)
+        assert core.client.capabilities == frozenset({"media.in.image"})
+        assert core.context_builder._media_placeholder is True
+        assert core.media_library is not None
+
+
+def test_build_core_media_inbound_disabled_closes_direct_read_only(_media_config_path):
+    path = _media_config_path(
+        media={"enabled": True, "input": ["image"], "inbound_enabled": False},
+        models={"main_chat_input": ["image"]},
+    )
+    core = cli_chat.build_core(path, embedder=FakeEmbedder(8))
+    with core.store:
+        assert core.config.media.enabled and core.config.media.inbound_enabled is False
+        # Inbound closed: no declared input capability and no history placeholder.
+        assert core.client.capabilities == core.capabilities() == frozenset()
+        assert core.context_builder._media_placeholder is False
+        # The library still exists, so the outbound/service side is untouched.
+        assert core.media_library is not None
+

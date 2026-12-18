@@ -270,6 +270,20 @@ def test_magic_must_match_authorized_declaration_before_metadata(library, monkey
     assert result.accepted == () and _reasons(result) == [(0, Reason.KIND_MISMATCH)]
 
 
+@pytest.mark.parametrize(('inbound_enabled', 'outbound_enabled'), [
+    (True, True), (False, True), (True, False), (False, False),
+])
+def test_direction_switches_never_change_the_inbound_gate(library, inbound_enabled, outbound_enabled):
+    """The C1 gate only reads ``media.enabled``: turning the outbound side off must never close
+    the inbound gate, and the coordinator (not the gate) owns the inbound switch."""
+    ref = _put(library, 'image', _png())
+    cfg = _config(inbound_enabled=inbound_enabled, outbound_enabled=outbound_enabled)
+    result = gate_media([MediaCandidate('image', ref)], config=cfg,
+                        main_input_capabilities=lambda: {MEDIA_IN_IMAGE}, library=library)
+    assert result.rejected == ()
+    assert [(item.index, item.record.mime) for item in result.accepted] == [(0, 'image/png')]
+
+
 def test_mixed_batch_isolates_errors_and_never_uses_index_as_file_proof(library, tmp_path, monkeypatch, caplog):
     stored = library.import_bytes(_png(), source='cli')
     gone = library.import_bytes(_png(b'second'))

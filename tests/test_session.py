@@ -1935,3 +1935,99 @@ def test_outbound_media_unsafe_refs_never_reach_log_or_warning(session, caplog):
     assert "正文内容" not in caplog.text
     records = [r for r in caplog.records if r.name == "app.session"]
     assert len(records) == 1 and records[0].levelname == "WARNING"
+
+
+# ------------------------------------------------- inbound / outbound media direction switches
+#
+# ``media.enabled`` stays the master switch; ``media.inbound_enabled`` (default true) gates the
+# coordinator's inbound direct read, while the outbound/service port follows
+# ``media.outbound_enabled`` (default true) inside ``app.media_service``.
+
+
+@contextmanager
+def _directional_core(root, replies=("ok",), **media_fields):
+    with _build_core(root, replies, media_enabled=True) as core:
+        core.config = replace(core.config, media=replace(core.config.media, **media_fields))
+        yield core
+
+
+def test_default_direction_switches_keep_both_sides_on(tmp_path):
+    root = tmp_path / "default"
+    root.mkdir()
+    with _directional_core(root) as core:
+        assert core.config.media.inbound_enabled and core.config.media.outbound_enabled
+        library = MediaLibrary(root / "profiles", clock=_clock)
+        record = library.import_bytes(_png())
+        host = _OutboundHost()
+        coordinator = TurnCoordinator(core, media_library=library, host=host, base_window=0.0)
+        try:
+            coordinator.submit("看图", [record.path])
+            _wait_for(coordinator.barrier)
+            rich, = core.client.rich_calls
+            assert rich[2] == ({"kind": "image", "data": _png(), "mime": "image/png"},)
+
+            host.queue(core, coordinator, "成品回复", (record.path,))
+            assert host.media_service.validate_outbound((record.path,)) == (record,)
+            coordinator._poll_outbound(threading.Event())
+            _wait_for(coordinator.barrier)
+            host.sent.assert_called_once_with("成品回复", (record.path,))
+        finally:
+            _wait_for(coordinator.close)
+
+
+def test_inbound_disabled_skips_direct_read_but_outbound_still_flows(tmp_path, monkeypatch):
+    root = tmp_path / "inbound-off"
+    root.mkdir()
+    with _directional_core(root, inbound_enabled=False) as core:
+        library = MediaLibrary(root / "profiles", clock=_clock)
+        record = library.import_bytes(_png())
+        host = _OutboundHost()
+        monkeypatch.setattr("app.session.gate_media", _forbidden)
+        coordinator = TurnCoordinator(core, media_library=library, host=host, base_window=0.0)
+        try:
+            coordinator.submit("看图", [record.path])
+            _wait_for(coordinator.barrier)
+
+            # Inbound direct read is closed: no gate, no rich request, the turn still answers.
+            assert core.client.calls == 1 and not core.client.rich_calls
+            assert core._rich_request == ()
+            assert _transcript(core) == [("user", "看图"), ("assistant", "ok")]
+
+            # The outbound/service port is untouched.
+            host.queue(core, coordinator, "成品回复", (record.path,))
+            assert host.media_service.validate_outbound((record.path,)) == (record,)
+            coordinator._poll_outbound(threading.Event())
+            _wait_for(coordinator.barrier)
+            host.sent.assert_called_once_with("成品回复", (record.path,))
+            assert core.raw_log.read_all()[-1].media_refs == (record.path,)
+        finally:
+            _wait_for(coordinator.close)
+
+
+def test_outbound_disabled_keeps_inbound_direct_read(tmp_path, caplog):
+    root = tmp_path / "outbound-off"
+    root.mkdir()
+    with _directional_core(root, outbound_enabled=False) as core:
+        library = MediaLibrary(root / "profiles", clock=_clock)
+        record = library.import_bytes(_png())
+        host = _OutboundHost()
+        coordinator = TurnCoordinator(core, media_library=library, host=host, base_window=0.0)
+        try:
+            coordinator.submit("看图", [record.path])
+            _wait_for(coordinator.barrier)
+
+            # Inbound still reads the image directly.
+            rich, = core.client.rich_calls
+            assert rich[2] == ({"kind": "image", "data": _png(), "mime": "image/png"},)
+
+            # The service port is closed, so a validated envelope can no longer be committed.
+            host.queue(core, coordinator, "成品回复", (record.path,))
+            assert host.media_service.validate_outbound((record.path,)) is None
+            coordinator._poll_outbound(threading.Event())
+            _wait_for(coordinator.barrier)
+            host.sent.assert_not_called()
+            assert _transcript(core) == [("user", "看图"), ("assistant", "ok")]
+            assert all(not message.media_refs for message in core.raw_log.read_all() if message.role == "assistant")
+            assert _session_warnings(caplog) == [("WARNING", "Outbound message rejected")]
+        finally:
+            _wait_for(coordinator.close)

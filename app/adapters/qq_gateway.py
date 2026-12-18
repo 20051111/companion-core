@@ -65,6 +65,16 @@ class QQGateway:
         # enabled. A disabled config keeps the legacy URL-extension path, its ref shape and
         # the raw_logs byte sequence; nothing here touches the filesystem at construction.
         self._media_library = self._resolve_media_library(core, cfg, media_library)
+        # Inbound (download/import into the library) and outbound (attachment segments) are
+        # independent switches on top of the master ``media.enabled``. Both default to true, so
+        # the default gateway is byte-identical to the previous single-switch behaviour.
+        media_cfg = getattr(cfg, "media", None)
+        self._inbound_media = bool(
+            getattr(media_cfg, "enabled", False) and getattr(media_cfg, "inbound_enabled", True)
+        )
+        self._outbound_media = bool(
+            getattr(media_cfg, "enabled", False) and getattr(media_cfg, "outbound_enabled", True)
+        )
         self._stopped = False
         self._stop_event = threading.Event()
         self._stop_schedule_lock = threading.Lock()
@@ -97,7 +107,9 @@ class QQGateway:
         # exists. In the closed state the coordinator is constructed exactly as before: no
         # callback, no dispatch, no extra IO and no log line.
         outbound_kwargs = (
-            {"on_outbound_media": self._on_outbound_media} if self._media_library is not None else {}
+            {"on_outbound_media": self._on_outbound_media}
+            if self._media_library is not None and self._outbound_media
+            else {}
         )
         self._coordinator = TurnCoordinator(
             core,
@@ -179,7 +191,7 @@ class QQGateway:
             data = self._downloader(url)
             if not isinstance(data, bytes):
                 raise TypeError("downloader must return bytes")
-            library = self._media_library
+            library = self._media_library if self._inbound_media else None
             if library is not None:
                 # MediaLibrary also accepts audio; reject it before importing a QQ image segment.
                 if sniff_media(data).kind != "image":
@@ -209,7 +221,7 @@ class QQGateway:
         file, no description, no index row, and no URL, rkey or payload ever reaches the refs,
         the index or the logs.
         """
-        library = self._media_library
+        library = self._media_library if self._inbound_media else None
         if library is None:
             return None
         try:
@@ -268,13 +280,16 @@ class QQGateway:
             kind = segment.get("type")
             data = segment.get("data")
             if kind == "face":
-                if self._media_library is not None and isinstance(data, dict) and "id" in data:
+                if (
+                    self._inbound_media and self._media_library is not None
+                    and isinstance(data, dict) and "id" in data
+                ):
                     faces.append(QQ_FACE_PLACEHOLDER)
                 continue
             if kind == "record":
-                # C2b: a QQ voice segment is handled only while media is enabled. The closed
-                # state ignores it entirely: no download, no file, no ref and no log line.
-                if self._media_library is None:
+                # C2b: a QQ voice segment is handled only while inbound media is enabled. The
+                # closed state ignores it entirely: no download, no file, no ref and no log line.
+                if not self._inbound_media or self._media_library is None:
                     continue
                 url = data.get("url") if isinstance(data, dict) else None
                 if not isinstance(url, str) or not url:
@@ -589,7 +604,7 @@ class QQGateway:
         record, an unsupported kind or a non-local reference — degrades to exactly one
         desensitized WARNING that carries no path, no caption and no payload.
         """
-        library = self._media_library
+        library = self._media_library if self._outbound_media else None
         if library is None:
             return []
         if type(refs) is not tuple:
@@ -633,7 +648,7 @@ class QQGateway:
         is its own action: a failed send never drops the segments behind it and never breaks
         the main reply chain.
         """
-        if self._media_library is None:
+        if self._media_library is None or not self._outbound_media:
             return
         if target is None:
             with self._pending_lock:
