@@ -17,9 +17,11 @@ from app.rawlog import RawLog
 from app.store import Store
 
 # C6d① 在「通道补充规则」段内（glossary 格式示例行之前）追加了两条规则：
-# 事实/玩笑界限 + 系统占位标记声明，PURIFY_INSTRUCTION 全文指纹随之刷新为实测值；
-# v6 头部指纹 b460e427cc9b 保持不变（下方 `EXPECTED_SHA != "b460e427cc9b"` 仍成立）。
-EXPECTED_SHA = "4517d9636ce9"
+# 事实/玩笑界限 + 系统占位标记声明，PURIFY_INSTRUCTION 全文指纹随之刷新为实测值。
+# v0.3 A1：删除头部与规则段互斥的旧 channel 冲突句（"channel 只允许取值 \"event\"（事件类记忆），
+# 每条记忆都必须输出该字段。"），头部与全文指纹同时刷新为实测值；
+# 下方 `EXPECTED_SHA != "b460e427cc9b"` 仍成立（全文指纹已不是 v6 头部指纹）。
+EXPECTED_SHA = "c36ab20c85cb"
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 
 
@@ -69,7 +71,7 @@ def test_purify_instruction_invariants():
 
 def test_v7_appends_glossary_rules_and_example():
     v6, rules = prompts.PURIFY_INSTRUCTION.split("\n通道补充规则（channel 取值以本段为准）：\n", 1)
-    assert _sha(v6) == "b460e427cc9b"
+    assert _sha(v6) == "a22f30613a99"
     assert 'channel 只允许取值 "event"（一次性情景事实）或 "glossary"' in rules
     assert "glossary 只收录反复出现或需要解释才能听懂的专有说法" in rules
     assert "一次性事件仍走 event" in rules
@@ -77,6 +79,43 @@ def test_v7_appends_glossary_rules_and_example():
     assert "aliases（由非空字符串组成的别名数组，无别名输出 []）" in rules
     assert "definition（定义，非空字符串）" in rules
     assert 'fact 和 ts 字段都留空串 ""；正文由系统拼接生成' in rules
+    _, example = rules.split("glossary 格式示例：", 1)
+    assert json.loads(example) == [{
+        "channel": "glossary",
+        "fact": "",
+        "category": "fact",
+        "importance": 3,
+        "ts": "",
+        "term": "晨间盘点",
+        "aliases": ["盘点"],
+        "definition": "用户为每天早晨回顾待办事项的流程起的名字",
+    }]
+
+
+def test_v8_a1_head_no_longer_contradicts_the_channel_rules():
+    """v0.3 A1：头部不再出现与「通道补充规则」互斥的旧 channel 句。
+
+    契约：全文只剩规则段那一条 channel 取值规则；收录门槛文案逐字不变；
+    glossary 示例仍是规则段末段纯 JSON 且解析结果不变。
+    """
+    text = prompts.PURIFY_INSTRUCTION
+    head, rules = text.split("\n通道补充规则（channel 取值以本段为准）：\n", 1)
+
+    # 冲突句已彻底消失（含其「每条记忆都必须输出该字段」尾巴）。
+    assert 'channel 只允许取值 "event"（事件类记忆）' not in text
+    assert "每条记忆都必须输出该字段" not in text
+
+    # 全文只允许出现一处 channel 取值规则，且必须落在规则段内。
+    assert text.count("channel 只允许取值") == 1
+    assert "channel 只允许取值" not in head
+    assert 'channel 只允许取值 "event"（一次性情景事实）或 "glossary"' in rules
+
+    # 收录门槛文案逐字不变（不得放宽成鼓励多产出词条）。
+    assert "glossary 只收录反复出现或需要解释才能听懂的专有说法" in text
+    assert "值得保留的一次性事件仍走 event" in text
+
+    # glossary 示例仍是规则段末段纯 JSON，解析结果不变。
+    assert rules.endswith("}]")
     _, example = rules.split("glossary 格式示例：", 1)
     assert json.loads(example) == [{
         "channel": "glossary",

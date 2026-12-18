@@ -37,7 +37,9 @@ from app.rawlog import RawLog
 from app.retrieval import Retriever
 from app.store import Store
 
-V6_HEAD_SHA = "b460e427cc9b"
+# v0.3 A1：头部删除与规则段互斥的旧 channel 冲突句后，头部指纹由 b460e427cc9b 刷新为实测值
+# a22f30613a99（契约更新，仍为硬编码等值断言）。
+V6_HEAD_SHA = "a22f30613a99"
 CHANNEL_SPLIT = "\n通道补充规则（channel 取值以本段为准）：\n"
 GLOSSARY_EXAMPLE_MARK = "glossary 格式示例："
 
@@ -129,6 +131,18 @@ def test_new_rules_precede_the_glossary_example():
 # --------------------------------------------------------------------------- #
 # 3) 回归不变量
 # --------------------------------------------------------------------------- #
+
+
+def test_head_has_no_conflicting_channel_rule():
+    """v0.3 A1：头部不得再出现与规则段互斥的旧 channel 句。"""
+    text = prompts.PURIFY_INSTRUCTION
+    head, rules = text.split(CHANNEL_SPLIT, 1)
+    assert 'channel 只允许取值 "event"（事件类记忆）' not in text
+    assert "每条记忆都必须输出该字段" not in text
+    assert "channel 只允许取值" not in head
+    assert rules.count("channel 只允许取值") == 1
+    assert "glossary 只收录反复出现或需要解释才能听懂的专有说法" in text
+    assert "值得保留的一次性事件仍走 event" in text
 
 
 def test_v6_head_stays_byte_identical():

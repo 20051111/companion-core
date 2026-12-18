@@ -70,7 +70,8 @@ def test_v8_prompt_states_incremental_contract_and_leaves_legacy_untouched():
         assert phrase in text
     assert "禁止调用任何工具" in prompts.PURIFY_V8_AGY_TAIL
     assert prompts.PURIFY_V8_ENABLED is False
-    assert hashlib.sha256(prompts.PURIFY_INSTRUCTION.encode()).hexdigest()[:12] == "4517d9636ce9"
+    # v0.3 A1：删除头部冲突 channel 句后全文指纹由 4517d9636ce9 刷新为实测值（契约更新）。
+    assert hashlib.sha256(prompts.PURIFY_INSTRUCTION.encode()).hexdigest()[:12] == "c36ab20c85cb"
     assert prompts.PURIFY_AGY_TAIL == (
         "补充要求：禁止调用任何工具，只做文本提炼。输出 JSON 对象，"
         '键为 facts，值为上述提炼规则要求的数组；没有值得保留的内容时输出 {"facts":[]}。'
