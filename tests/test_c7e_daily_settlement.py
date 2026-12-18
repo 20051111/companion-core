@@ -443,3 +443,66 @@ def test_module_carries_no_caller_semantics():
 def test_module_defaults_to_disabled():
     assert deterministic_state.C7E_ENABLED is False
     assert deterministic_state.c7e_enabled(SimpleNamespace()) is False
+
+
+# ---------------------------------------------------------------- 清理失败与重试
+
+
+def test_cleanup_failure_aborts_settlement_and_allows_same_day_retry(
+    config, monkeypatch, commit_calls
+):
+    """清理返回 None：本次日结终止，不结算画像、不关闭当日窗口，可再次请求。"""
+    order = []
+    results = [None, 0]
+    commits, commit = commit_calls
+
+    class ScriptedState:
+        def __init__(self, cfg, *, clock=time.time):
+            self._clock = clock
+
+        def cleanup(self):
+            order.append("cleanup")
+            return results.pop(0) if results else 0
+
+    def fake_settle(cfg, *, commit_memory, clock):
+        order.append("settle")
+        assert cfg is config
+        return SimpleNamespace(status="updated")
+
+    monkeypatch.setattr(daily_settlement, "DeterministicState", ScriptedState)
+    monkeypatch.setattr(
+        profile_settlement, "settle_requested_profiles", fake_settle, raising=False
+    )
+    service = _service(config, Clock(), commit)
+
+    # 第一次：清理失败 → 终止，不调用画像结算。
+    assert service.request_settlement() is True
+    assert service.wait(10) is True
+    assert order == ["cleanup"]
+    assert commits == []
+
+    # 窗口未关闭：同一自然日可重新请求；第二次清理返回 0 → 正常结算。
+    assert service.request_settlement() is True
+    assert service.wait(10) is True
+    assert order == ["cleanup", "cleanup", "settle"]
+
+    # 成功结算后同窗口去重，不再重复执行。
+    assert service.request_settlement() is False
+    assert service.wait(10) is True
+    assert order == ["cleanup", "cleanup", "settle"]
+
+
+def test_cleanup_returning_zero_still_settles(config, install, commit_calls):
+    """清理返回零条（无过期状态）不算失败：照常执行画像结算并关闭窗口。"""
+    recorder = install(Recorder(SimpleNamespace(status="updated")))
+    _, commit = commit_calls
+    clock = Clock()
+    state = DeterministicState(config, clock=clock)
+    assert state.cleanup() == 0
+
+    service = _service(config, clock, commit)
+    assert service.request_settlement() is True
+    assert service.wait(10) is True
+
+    assert len(recorder.calls) == 1
+    assert service.request_settlement() is False
