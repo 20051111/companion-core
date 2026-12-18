@@ -13,6 +13,7 @@ from pathlib import Path
 from . import analysis, engine, gates, vocab
 from .intake import SIGNAL_NAME, SignalInbox
 from .params import DEFAULTS, load_params
+from .reminders import FACTS_KEY, ReminderCandidate, ReminderLedger
 from .state import SparkStore
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,8 @@ class SparkRuntime:
         self.submit = submit
         self.factory = factory if factory is not None else client_factory
         self.rules = self.state = self.store = None
+        self.ledger = None
+        self._next_fact_scan = 0
         self._registered = set()
         self._jobs = {}
         self._judging = None
@@ -77,6 +80,10 @@ class SparkRuntime:
                 self._unregister()
                 logger.exception('mind_spark: 启动失败')
                 return None
+            try:
+                self.ledger = ReminderLedger(data_dir)
+            except Exception:
+                logger.exception('mind_spark: 提醒账本启动失败，暂停提醒')
             return self
 
     def _save(self):
@@ -94,6 +101,8 @@ class SparkRuntime:
                     self._save()
             finally:
                 self.state = self.store = None
+                self.ledger = None
+                self._next_fact_scan = 0
                 self.inbox = SignalInbox()
                 self._phase = ''
                 self._cursor = self._reply_id = 0
@@ -294,12 +303,65 @@ class SparkRuntime:
         with self.lock:
             return self._extract(self._moment(), force=True) if self.active else _INACTIVE
 
+    def _reminders(self, now):
+        try:
+            read = getattr(self.view, 'system_state', None)
+            if not callable(read) or self.ledger is None or not self.ledger.available:
+                return ()
+            return self.ledger.candidates(
+                read(FACTS_KEY), now=now, window_hours=self.params.fact_window_hours,
+                followup_enabled=self.params.fact_followup_enabled,
+                followup_cooldown_hours=self.params.fact_followup_cooldown_hours)
+        except Exception:
+            logger.exception('mind_spark: 近期事实扫描失败')
+            return ()
+
+    def pending_reminders(self):
+        with self.lock:
+            return self._reminders(self.now()) if self.active else ()
+
+    def list_reminders(self):
+        with self.lock:
+            if not self.active:
+                return _INACTIVE
+            return '\n'.join(f'{"跟进" if item.followup else "提醒"}：{item.text}'
+                             for item in self.pending_reminders()) or '暂无待提醒事项'
+
+    def scan_reminders(self):
+        with self.lock:
+            if not self.active:
+                return _INACTIVE
+            moment = self._moment()
+            reminders = self._reminders(moment.now)
+            if not reminders:
+                return '暂无待提醒事项'
+            return self._evaluate(moment, reminders=reminders, reminders_only=True)
+
+    def reset_reminders(self):
+        with self.lock:
+            if not self.active:
+                return _INACTIVE
+            try:
+                if self.ledger is not None and self.ledger.reset():
+                    self._next_fact_scan = 0
+                    return '已清空提醒账本，保留未回复熔断与主动冷却'
+            except Exception:
+                logger.exception('mind_spark: 清空提醒账本失败')
+            return '清空提醒账本失败'
+
     def _deliver(self, ready):
         def settled(receipt):
             # 生成期间到达的用户行并非对这次发言的回复。
             latest = max((r.msg_id for r in self._rows() if r.role == 'user'), default=0)
-            if engine.settle(self.state, self.inbox, ready, receipt, self.now(), self.params,
+            now = self.now()
+            if engine.settle(self.state, self.inbox, ready, receipt, now, self.params,
                              latest_user_msg_id=latest):
+                if isinstance(ready.origin, ReminderCandidate):
+                    try:
+                        if not self.ledger.record_success(ready.origin, now):
+                            logger.warning('mind_spark: 提醒已送达但账本未保存')
+                    except Exception:
+                        logger.exception('mind_spark: 提醒送达记账失败')
                 self._save()
             else:
                 logger.warning('mind_spark: 主动回合未送达')
@@ -307,20 +369,28 @@ class SparkRuntime:
         self._watch('delivery', lambda _: self.host_turn.request_proactive(
             ready.brief, scene=ready.scene), settled)
 
-    def _evaluate(self, moment, event='', payload=None, *, force=False):
+    def _evaluate(self, moment, event='', payload=None, *, force=False, reminders=(),
+                  reminders_only=False):
         if 'verdict' in self._jobs or 'delivery' in self._jobs:
             return '评估或送达中'
         pending = engine.prepare(self.state, self.inbox, moment, self.params,
-                                 event=event, payload=payload, force=force)
+                                 event=event, payload=payload, force=force, reminders=reminders)
         self._save()
         if not pending.prompt:
             return f'保持沉默：{pending.reason}'
+        is_reminder = isinstance(pending.origin, ReminderCandidate)
+        if reminders_only and not is_reminder:
+            return '暂无可送达的提醒'
         if self.host_turn is None:
             return '主动回合不可用'
 
         def judged(result):
-            ready = engine.finish(self.state, self.inbox, self._moment(), pending, result,
-                                  self.params, payload=payload)
+            latest = self._moment()
+            current = self._reminders(latest.now) if is_reminder else ()
+            if is_reminder and pending.origin not in current:
+                return
+            ready = engine.finish(self.state, self.inbox, latest, pending, result,
+                                  self.params, payload=payload, reminders=current)
             self._save()
             if ready.reason == 'ready' and ready.brief:
                 self._deliver(ready)
@@ -379,7 +449,12 @@ class SparkRuntime:
                 self._save()
                 if not self.state.awaiting_reply:
                     self._extract(moment)
-                    self._evaluate(moment)
+                    reminders = ()
+                    if (moment.now >= self._next_fact_scan and 'verdict' not in self._jobs
+                            and 'delivery' not in self._jobs):
+                        self._next_fact_scan = moment.now + self.params.fact_scan_seconds
+                        reminders = self._reminders(moment.now)
+                    self._evaluate(moment, reminders=reminders)
             except Exception:
                 logger.exception('mind_spark: 定时检查失败')
 

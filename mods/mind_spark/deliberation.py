@@ -20,12 +20,13 @@ from .analysis import Line
 # 同包内复用已校验的双边行归一化，避免两处口径漂移。
 from .analysis import _lines as read_lines
 from .params import DEFAULTS, Params
+from .reminders import ReminderCandidate
 from .state import Note, OpenLoop, SparkState
 
 _log = logging.getLogger(__name__)
 
 __all__ = [
-    'SCENE_AUTO', 'SCENE_ECHO', 'SCENE_SIGNAL', 'SCENE_SILENCE', 'SCENE_GOODNIGHT',
+    'SCENE_AUTO', 'SCENE_ECHO', 'SCENE_SIGNAL', 'SCENE_REMINDER', 'SCENE_SILENCE', 'SCENE_GOODNIGHT',
     'SCENE_GOODMORNING', 'OUTCOME_EVENT', 'OUTCOME_REPLIED', 'OUTCOME_UNANSWERED',
     'JUDGE_TASK_CARD', 'Candidate', 'Decision', 'Moment', 'Outcome', 'Verdict',
     'absolute_gate', 'build_brief', 'build_candidates', 'build_judge_prompt', 'deliberate',
@@ -38,6 +39,7 @@ __all__ = [
 SCENE_AUTO = 'auto'
 SCENE_ECHO = 'echo'                # 短期挂念回响
 SCENE_SIGNAL = 'signal'            # 统一外部引信
+SCENE_REMINDER = 'reminder'        # C7 只读事实，非新到引信
 SCENE_SILENCE = 'silence'          # 长静默克制发酵
 SCENE_GOODNIGHT = 'goodnight'      # 入睡轻收尾
 SCENE_GOODMORNING = 'goodmorning'  # 醒来轻问候
@@ -82,6 +84,7 @@ _MAX_SUMMARY = 160
 _INTENT = {
     SCENE_ECHO: '顺着这句原话自然问一句结果，不追问细节，不替对方下结论',
     SCENE_SIGNAL: '把这条客观事实轻描淡写地带给对方，不播报、不催促、不夸大',
+    SCENE_REMINDER: '仅逐字复述原始事实，可在前面加“我记得你说过”，不得添加其他内容。',
     SCENE_SILENCE: '隔了很久，顺着上次真实聊过的话头极轻地起一句，不制造话题压力',
     SCENE_GOODNIGHT: '在真正下线前轻道一句晚安，不铺垫、不解释、不开启新话题',
     SCENE_GOODMORNING: '醒来后极轻地道一句早安或顺着锚点打个招呼，不打卡、不追问',
@@ -266,7 +269,7 @@ def absolute_gate(state: SparkState, params: Params, moment: Moment, *,
             return REASON_WINDING
     if name == 'WAKING_UP':
         return REASON_CATCHUP
-    if not name and scene in (SCENE_AUTO, SCENE_ECHO, SCENE_SIGNAL, SCENE_SILENCE) \
+    if not name and scene in (SCENE_AUTO, SCENE_ECHO, SCENE_SIGNAL, SCENE_REMINDER, SCENE_SILENCE) \
             and not _online(params, now):
         return REASON_OFFLINE
     rows = _rows(moment)
@@ -283,14 +286,22 @@ def absolute_gate(state: SparkState, params: Params, moment: Moment, *,
 
 # ------------------------------------------------------------------ 候选念头
 
+def reminder_key(item: ReminderCandidate) -> str:
+    return f'c7:{"followup" if item.followup else "reminder"}:{item.fact_id}'
+
+
 def build_candidates(loops, signals, rows: tuple[Line, ...], now: float,
-                     params: Params = DEFAULTS) -> tuple[Candidate, ...]:
-    """按真实度排序：挂念回响 > 外部引信 > 长静默发酵。无锚点不产生候选。"""
+                     params: Params = DEFAULTS, *,
+                     reminders: tuple[ReminderCandidate, ...] = ()) -> tuple[Candidate, ...]:
+    """挂念回响 > 临界事实 > 外部引信 > 长静默发酵。无锚点不产生候选。"""
     items: list[Candidate] = []
     for loop in loops or ():
         if isinstance(loop, OpenLoop) and loop.due(now):
             items.append(Candidate(SCENE_ECHO, loop.key, loop.evidence.strip(),
                                    _INTENT[SCENE_ECHO], 'open_loop'))
+    for item in reminders:
+        items.append(Candidate(SCENE_REMINDER, reminder_key(item), item.text,
+                               _INTENT[SCENE_REMINDER], '历史事实·事后跟进' if item.followup else '历史事实·事前提醒'))
     for signal in signals or ():
         if signal.valid_at(now) and signal.fact.strip():
             items.append(Candidate(SCENE_SIGNAL, signal.cooldown_label, signal.fact.strip(),
@@ -312,7 +323,8 @@ def screen_bilateral(state: SparkState, rows: tuple[Line, ...],
     for candidate in candidates:
         if not candidate.anchor.strip():
             reason = REASON_NO_ANCHOR
-        elif candidate.scene == SCENE_SIGNAL and any(candidate.anchor in r.text for r in rows):
+        elif candidate.scene in (SCENE_SIGNAL, SCENE_REMINDER) and any(
+                candidate.anchor.strip() in r.text for r in rows):
             reason = REASON_MENTIONED
         elif any(note.key == candidate.key for note in state.notes) and not candidate.fresh:
             reason = REASON_REPEAT
@@ -397,6 +409,10 @@ def judge(candidate: Candidate, rows: tuple[Line, ...], moment: Moment, params: 
 def build_brief(candidate: Candidate, verdict: Verdict, moment: Moment,
                 params: Params = DEFAULTS) -> str:
     """生成交给宿主主动回合的内部念头简报；不是用户可直接收到的成品。"""
+    if candidate.scene == SCENE_REMINDER:
+        return (f'【内部念头简报｜场景：{candidate.source}】\n'
+                '这是历史事实，不是用户新陈述。不得补写细节、推断结果或追问。\n'
+                f'{candidate.intent}\n原始事实：{candidate.anchor}')
     lines = [
         f'【内部念头简报｜场景：{candidate.scene}】',
         f'真实锚点（逐字来自真实数据，不得改写）：{candidate.anchor}',
