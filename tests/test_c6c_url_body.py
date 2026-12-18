@@ -168,6 +168,25 @@ def test_url_body_client_skips_binary_content_type():
     assert client.chat(
         system_instruction=prompt.system_instruction, history=[], user_text=prompt.user_text
     ) == '{"results": []}'
+
+
+def test_build_ssl_context_falls_back_to_certifi(monkeypatch):
+    import certifi
+
+    calls = []
+    sentinel = object()
+    monkeypatch.setattr(
+        net.ssl,
+        "get_default_verify_paths",
+        lambda: SimpleNamespace(cafile=None, capath=None),
+    )
+    monkeypatch.setattr(
+        net.ssl,
+        "create_default_context",
+        lambda **kwargs: calls.append(kwargs) or sentinel,
+    )
+    assert net._build_ssl_context() is sentinel
+    assert calls == [{"cafile": certifi.where()}]
     with pytest.raises(net.NetExploreError):
         net.build_net_explore_prompt(URL, mode="unknown")
     with pytest.raises(net.NetExploreError):
