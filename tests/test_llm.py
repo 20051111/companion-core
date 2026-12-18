@@ -827,7 +827,8 @@ def test_rich_capabilities_are_explicit_and_read_only(fake_config, cls, containe
 @pytest.mark.parametrize(("media", "error"), [
     pytest.param(None, "media must be a sequence", id="not-a-sequence"),
     pytest.param(("image",), "media items must be dictionaries", id="not-a-dict"),
-    pytest.param((_rich_image() | {"kind": "audio"},), "^unsupported media kind: audio$", id="audio"),
+    pytest.param((_rich_image() | {"kind": "audio"},), "^unsupported audio MIME type$", id="audio"),
+    pytest.param((_rich_image() | {"kind": "unknown"},), "^unsupported media kind: unknown$", id="unknown-kind"),
     pytest.param(({"data": b"image", "mime": "image/png"},), "media kind", id="no-kind"),
     pytest.param((_rich_image() | {"kind": 1},), "media kind", id="non-string-kind"),
     pytest.param(({"kind": "image", "mime": "image/png"},), "must contain", id="no-data"),

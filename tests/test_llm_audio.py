@@ -8,6 +8,7 @@ import base64
 import inspect
 import logging
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -192,8 +193,8 @@ def test_gemini_audio_failure_wraps_llmerror_and_empty_response_still_raises():
     ("audio/ogg", "ogg"),
     ("audio/flac", "flac"),
     ("audio/aiff", "aiff"),
-    ("audio/amr", "wav"),
-    ("audio/x-unknown", "wav"),
+    ("audio/x-wav", "wav"),
+    ("audio/mp3", "mp3"),
 ])
 def test_openai_audio_element_shape_and_format(mime, expected_format):
     data = AAC_BYTES if mime == "audio/aac" else WAV_BYTES
@@ -250,6 +251,28 @@ def test_openai_audio_failure_wraps_llmerror_and_empty_response_still_raises():
 
 
 # ---------------------------------------------------------------- shared contracts
+
+
+@pytest.mark.parametrize("mime", ["audio/amr", "audio/x-unknown"])
+@pytest.mark.parametrize("cls", [GeminiClient, OpenAICompatClient, FakeClient])
+def test_unmapped_audio_mime_rejected_before_call(cls, mime):
+    if cls is FakeClient:
+        client = FakeClient(("ok",))
+    else:
+        sdk = _GeminiSDK() if cls is GeminiClient else _OpenAISDK()
+        factory = Mock(return_value=sdk)
+        client = cls(api_key="test-" + cls.__name__, model="test-model-main", client_factory=factory)
+
+    with pytest.raises(LLMError, match="^unsupported audio MIME type$"):
+        client.chat_rich(**_call_args(), media=(_audio(mime=mime),))
+
+    if cls is FakeClient:
+        assert client.calls == 0
+        assert client.call_log == []
+        assert client.rich_calls == []
+    else:
+        factory.assert_not_called()
+        assert sdk.requests == []
 
 
 @pytest.mark.parametrize("cls", [GeminiClient, OpenAICompatClient])

@@ -33,7 +33,9 @@ _SUPPORTED_MEDIA_KINDS = frozenset({"image", "audio"})
 # OpenAI-compatible ``input_audio.format`` values, derived from the declared mime only.
 _AUDIO_MIME_FORMATS = {
     "audio/wav": "wav",
+    "audio/x-wav": "wav",
     "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
     "audio/aac": "aac",
     "audio/ogg": "ogg",
     "audio/flac": "flac",
@@ -63,9 +65,8 @@ def _validate_media(media: Sequence[dict]) -> tuple[dict, ...]:
         if kind == "image":
             if not isinstance(mime, str) or not mime or not mime.startswith("image/"):
                 raise LLMError("media mime must be a non-empty image MIME type")
-        elif not isinstance(mime, str) or not mime.startswith("audio/"):
-            # An "audio" item without an audio/* mime is not a supported media kind at all.
-            raise LLMError(f"unsupported media kind: {kind}")
+        else:
+            _audio_format(mime)
         if not isinstance(data, bytes):
             if normalized is None:
                 normalized = list(items)
@@ -79,10 +80,12 @@ def _data_uri(item: dict) -> str:
     return "data:" + item["mime"] + ";base64," + base64.b64encode(item["data"]).decode("ascii")
 
 
-def _audio_format(mime: str) -> str:
-    """Map an ``audio/*`` mime to the OpenAI-compatible ``input_audio.format`` (default ``wav``)."""
-    base = mime.split(";", 1)[0].strip().lower()
-    return _AUDIO_MIME_FORMATS.get(base, "wav")
+def _audio_format(mime: object) -> str:
+    """Validate the audio MIME type and return its OpenAI-compatible format."""
+    base = mime.split(";", 1)[0].strip().lower() if isinstance(mime, str) else ""
+    if base not in _AUDIO_MIME_FORMATS:
+        raise LLMError("unsupported audio MIME type")
+    return _AUDIO_MIME_FORMATS[base]
 
 
 def _openai_media_element(item: dict) -> dict[str, Any]:
