@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import re
+from _thread import RLock
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -270,7 +271,8 @@ class Intake:
                  client_factory: object = None, refresh_rules: object = None,
                  timezone_name: str = "", clarification_minutes: int = 15,
                  priority: str = "high", submit_timeout: object = None,
-                 parse_timeout_seconds: float = 180.0) -> None:
+                 parse_timeout_seconds: float = 180.0, lock=None) -> None:
+        self._lock = lock if lock is not None else RLock()
         self._store = store
         self._clock = clock
         self._submit = submit
@@ -290,8 +292,15 @@ class Intake:
         """是否有在途解析（同一时刻只允许一条，避免重复建卡）。"""
         return self._inflight is not None
 
+    def bind_worker(self, submit, factory) -> None:
+        """热更新宿主句柄，保留已经提交的解析回执。"""
+        self._submit, self._client_factory = submit, factory
+
+    def pending(self, now=None) -> PendingClarification | None:
+        return self._live_pending(self._now(now))
+
     def _now(self, now: object = None) -> datetime:
-        if isinstance(now, datetime):
+        if isinstance(now, datetime) or type(now) in (int, float):
             return schedule.coerce_now(now)
         clock = self._clock
         if callable(clock):
@@ -299,7 +308,7 @@ class Intake:
                 value = clock()
             except Exception:
                 value = None
-            if isinstance(value, datetime):
+            if isinstance(value, datetime) or type(value) in (int, float):
                 return schedule.coerce_now(value)
         return schedule.coerce_now(None)
 
@@ -325,7 +334,7 @@ class Intake:
                 "id": getattr(item, "id", ""),
                 "subject": getattr(item, "text", ""),
                 "recurrence": recurrence,
-                "time_rule": getattr(item, "time", ""),
+                "time_rule": (f"{item.date}T{item.time}:00" if repeat == "once" else item.time),
                 "paused": getattr(item, "paused", False),
             })
         return rows
@@ -339,6 +348,7 @@ class Intake:
         except Exception as exc:
             logger.warning("routine_keeper: pending clarification unreadable (%s)", type(exc).__name__)
             return None
+        created = schedule.coerce_now(created)
         if created > moment or moment - created > timedelta(minutes=self._clarification_minutes):
             self._clear_pending()
             return None
@@ -408,7 +418,7 @@ class Intake:
             return IntakeOutcome(STATUS_QUEUED, reason="busy")
 
         if followup:
-            anchor = datetime.fromisoformat(pending.created_at)
+            anchor = schedule.coerce_now(datetime.fromisoformat(pending.created_at))
             request = ParseRequest(
                 text=f"{pending.text}\n{text}", original=pending.text, anchor=anchor,
                 rule_ids=hits, followup=True, reminder_id=pending.reminder_id,
@@ -436,7 +446,9 @@ class Intake:
             return IntakeOutcome(STATUS_UNAVAILABLE, reason="submit_failed")
         if future is None:
             return IntakeOutcome(STATUS_UNAVAILABLE, reason="submit_rejected")
-        self._inflight = (future, request, moment)
+        # 缓冲输入仍用收到时刻解读相对日期，回执超时则从真正提交时开始算。
+        submitted_at = self._now() if callable(self._clock) else moment
+        self._inflight = (future, request, submitted_at)
         return IntakeOutcome(STATUS_QUEUED, reason="submitted")
 
     def _run_parse(self, request: ParseRequest) -> object:
@@ -447,7 +459,7 @@ class Intake:
             tail=analysis.PARSE_TASK_TAIL,
         )
         if client is None or not callable(getattr(client, "chat", None)):
-            return None
+            raise RuntimeError("routine_keeper: parse client unavailable")
         system, user = analysis.build_parse_prompt(
             request.text, now=request.anchor, timezone_name=self._timezone,
             known_reminders=self._known(), rule_ids=request.rule_ids,
@@ -460,9 +472,8 @@ class Intake:
         if item is None:
             return None
         future, request, submitted_at = item
-        done = getattr(future, "done", None)
         try:
-            finished = bool(done()) if callable(done) else True
+            finished = future.done()
         except Exception as exc:
             self._inflight = None
             logger.warning("routine_keeper: parse receipt unreadable (%s)", type(exc).__name__)
@@ -669,11 +680,13 @@ class Intake:
         touched = bool(parsed.associated_words) or "text" in changes or "repeat" in changes
         if touched:
             if recurring:
-                changes["keywords"] = vocab.habit_keywords(changes.get("text", item.text),
-                                                           parsed.associated_words)
+                previous = () if "text" in changes else item.keywords
+                changes["keywords"] = vocab.habit_keywords(
+                    changes.get("text", item.text), (*previous, *parsed.associated_words))
             else:
                 changes["keywords"] = ()
         if not changes:
+            self._clear_pending()
             return IntakeOutcome(STATUS_UPDATED, reminder=item,
                                  feedback=f"提醒无需改动：{item.text}（{describe_reminder(item)}）")
         try:
@@ -688,7 +701,11 @@ class Intake:
 
     def manage(self, action: object, target: object, *, request: object = None,
                now: object = None) -> IntakeOutcome:
-        """确定性的暂停 / 恢复 / 删除 / 完成入口（解析结果与管理员命令共用）。"""
+        """命令可直接调用 Intake，与 tick 的异步回执共用运行态锁。"""
+        with self._lock:
+            return self._manage(action, target, request, now)
+
+    def _manage(self, action, target, request, now) -> IntakeOutcome:
         if action not in ("pause", "resume", "cancel", "complete"):
             return IntakeOutcome(STATUS_REJECTED, reason="unknown_action")
         item, reason = self._resolve_target(target, request)
@@ -723,6 +740,10 @@ class Intake:
     def manual_add(self, subject: object, *, time_rule: object, recurrence: object = "once",
                    keywords: object = (), now: object = None) -> IntakeOutcome:
         """确定性手动建卡入口（零模型）：管理员命令与单测直接复用。"""
+        with self._lock:
+            return self._manual_add(subject, time_rule, recurrence, keywords, now)
+
+    def _manual_add(self, subject, time_rule, recurrence, keywords, now) -> IntakeOutcome:
         if not isinstance(subject, str) or not subject.strip():
             return IntakeOutcome(STATUS_REJECTED, reason="missing_subject",
                                  feedback=QUESTION_UNPARSABLE, question=QUESTION_UNPARSABLE)

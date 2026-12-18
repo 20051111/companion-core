@@ -1,9 +1,8 @@
-# 复制为 routine_keeper.yaml 后按需开启；宿主总开关 mod_host.enabled 也须打开。
-# 动态提示需 mod_host.inject_enabled，后台核查需 async_worker.enabled。
-# 业务参数首次启动生成于 modsdata/routine_keeper/params.yaml。
-# params.yaml 与 reminders.yaml 均为 L0 个性化数据，无需排除缓存。
+# 复制为同目录的 routine_keeper.yaml，改为 enabled: true 后重启。
+# config.yaml 同时开启 mod_host.enabled、mod_host.inject_enabled 和 async_worker.enabled。
+# 口语解析及周期二级核查使用宿主后台模型；主动出站需要已连接的聊天端。
+# 启用后首次启动自动创建 modsdata/routine_keeper/params.yaml，业务参数在该文件调整。
 enabled: false
 module: mods.routine_keeper
-optional: [life_calendar, sleep_rhythm]
 network: false
 snapshot_exclude: []
