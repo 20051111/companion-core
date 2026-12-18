@@ -1,0 +1,6 @@
+# 复制为同目录的 mind_spark.yaml，改为 enabled: true 后重启。
+# 首次启用自动创建 modsdata/mind_spark/params.yaml，在该文件调整业务参数。
+enabled: false
+module: mods.mind_spark
+network: false
+snapshot_exclude: []
