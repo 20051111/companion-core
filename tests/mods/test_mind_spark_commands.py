@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -300,6 +301,26 @@ def test_reset_lock_rejects_arguments_without_calling_runtime():
     text = run(runtime, "reset_lock all")
     assert "用法：/spark reset_lock" in text
     assert runtime.calls == []
+
+
+@pytest.mark.parametrize("command,method", [
+    ("reminders", "list_reminders"),
+    ("scan_reminders", "scan_reminders"),
+    ("reset_reminders", "reset_reminders"),
+])
+def test_reminder_commands(command, method):
+    callback = Mock(return_value="运行层结果")
+    runtime = SimpleNamespace(**{method: callback})
+    assert f"{command}（" in run(runtime, "help")
+    assert f"用法：/spark {command}" in run(runtime, f"{command} now")
+    callback.assert_not_called()
+    assert run(runtime, f"/spark {command}") == "运行层结果"
+    callback.assert_called_once_with()
+    callback.return_value = None
+    assert "未确认" in run(runtime, command)
+    callback.side_effect = RuntimeError("boom")
+    assert "命令执行失败" in run(runtime, command)
+    assert "未激活" in run(SimpleNamespace(), command)
 
 
 # ───────────────────────────── 入口契约 ─────────────────────────────

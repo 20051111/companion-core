@@ -104,10 +104,85 @@
 ## 六、快照接入与 QQ 侧调试 `/指令`
 
 - **快照数据定级（接入 `/snapshot`）**：
-  - **L0 必推 GitHub**（`modsdata/mind_spark/`）：`params.yaml`（门控冷却与配置）、`state.json`（未回复熔断态 `awaiting_reply` 与上次主动时间）、`open_loops.json`（短期挂念池）、`notes.json`（滚动内心笔记）；
-  - **L1 排除缓存**：无。
+  - **L0 必推 GitHub**（`modsdata/mind_spark/`）：`params.yaml`（门控冷却与配置，含 C7d 扫描/窗口/跟进参数）、`state.json`（未回复熔断态 `awaiting_reply` 与上次主动时间）、`open_loops.json`（短期挂念池）、`notes.json`（滚动内心笔记）、`reminders.json`（C7d 已提醒账本，见 §七）；
+  - **L1 排除缓存**：无（本 Mod 不联网、不落第三方正文缓存，`config/mods/mind_spark.example.yaml` 的 `snapshot_exclude: []` 保持不变）。
+  - 全部落盘文件均为 `.yaml` / `.json` 白名单扩展名、单文件远小于 20 MB，写入一律「同目录临时文件 + `replace`」原子替换；账本与状态**不含任何密钥 / 凭据 / 登录态**。
 - **QQ 侧调试 `/指令`（经 CC-03 统一分发，仅管理员生效）**：
   - `/spark status`：查看当前熔断态、冷却剩余、活跃短期挂念池与滚动内心笔记；
   - `/spark extract`：跳过回合冷却，立刻对近期对话测试一次短期挂念快筛与提取；
   - `/spark trigger [场景]`：跳过静默冷却，立刻跑一次四道活人滤网与主动开口演练（可指定普通 / 早安 / 晚安场景）；
-  - `/spark reset_lock`：调试专用，清除未回复熔断锁。
+  - `/spark reset_lock`：调试专用，清除未回复熔断锁；
+  - C7d 提醒管理（详见 §七.7）：`/spark reminders`（查看待提醒清单）、`/spark scan_reminders`（立即扫描一次，仍须过全部滤网）、`/spark reset_reminders`（清空本地已提醒账本，**不带参数**，保留未回复熔断与主动冷却）。
+
+---
+
+## 七、C7d 近期硬事实提醒（Mod 侧载体，2026-12-17）
+
+> 权威规格见 `PLAN.md` §11.16.6：**提醒载体是 Mod，内核不实现提醒逻辑**。内核只做只读暴露（提交 `050e286`，`app/cli_chat.py` + `tests/test_c7_upcoming_facts.py`），本 Mod 只读消费并自行去重，**不写内核任何表**。
+
+### 7.1 生效前提（三者缺一即零行为）
+1. 宿主 `c7_enabled=true`：否则 `view.system_state("c7.upcoming_facts")` 返回**空元组且零 IO**；
+2. 本 Mod 已启用（`config/mods/mind_spark.yaml` 的 `enabled: true`，模板默认 `false` → 关闭态主链路逐字节零变更）；
+3. 宿主只读视图可用：`bind_view` 注入对象只有三个方法 `active_window()` / `last_recalled()` / `system_state(key)`。
+
+任一不满足（无 view、无 `system_state`、读取抛异常、返回空元组）→ 零候选、零模型调用、零写入，异常只记日志，主链路不受影响。
+
+### 7.2 只读事实表与筛选口径
+- 稳定保留键 `c7.upcoming_facts` → **只读元组**，每项为不可变 dict，字段仅 `fact_id` / `text` / `target_time` / `reminded` / `status`（`active` / `invalidated`）。
+- 入选条件（全部满足）：`status == "active"`、`reminded` 为整数 `0`（布尔 `False` 不算）、`text` 非空、`target_time` 为有限非负数值、且落在**临界窗口** `now ≤ target_time ≤ now + fact_window_hours × 3600`（**两端含**）。
+- 参数（`modsdata/mind_spark/params.yaml`，非法值逐键回退默认）：
+  - `fact_scan_seconds`：事实扫描间隔，默认 **300 秒**（范围 300–3600）；
+  - `fact_window_hours`：事前提醒窗口，默认 **24 小时**（范围 1–48）；
+  - `fact_followup_enabled`：事后跟进开关，默认 **`false`**；
+  - `fact_followup_cooldown_hours`：事后跟进独立冷却，默认 **24 小时**（范围 1–168）。
+- 扫描时机：仍由 `scheduled_jobs` 的同一个 `tick`（`tick_seconds`）驱动，事实读取自身按 `fact_scan_seconds` 节流，且**仅在未回复熔断未生效、评估与送达均不在途时**读一次视图；手动扫描（`scan_reminders`）不受该节流限制，但**不跳过任何闸门**。
+- 同一 `fact_id` 出现多行时取最早 `target_time`；同行出现 `reminded≠0` 或 `status≠active` 的冲突行则整条阻断。筛选过程**不修改视图**（原样返回、逐字保留 `text`）。
+
+### 7.3 滤网与熔断优先级高于本功能（一条都不绕过）
+- 提醒只作为**第五类候选**进入既有裁决链：`engine.prepare` 先跑 `gates.check_gate`（未回复熔断 / 睡眠 / 睡前过渡 / 醒来补课 / 离线时段 / 情绪收着或偏闷 / 主动间隔 / 对话冷却），再经双边核销（`screen_bilateral`：事实文本已在双边记录里出现过即 `already_mentioned`），`SCENE_REMINDER` 还额外再过一遍 `deliberation.absolute_gate`，**不享受任何新引信叠合或作息豁免**。
+- 候选优先级：挂念回响 > **临界事实提醒** > 外部引信 > 长静默发酵。
+- 作息节点与调试强制场景**不借用提醒**：`event`（早安/晚安）或 `force` 时提醒候选直接清空，提醒文本不进这些场景的提示词。
+- 异步复核：后台评估返回后重读事实表并复核最新现场，候选已失效 / 已改期 / 双边上下文已变 → 放弃本次开口，不发旧简报。
+- 开口仍走既有主动回合：只递交**内部念头简报**给 `host_turn.request_proactive(brief, scene="reminder")`，由宿主总闸门执行；本 Mod **不自行发消息**。
+
+### 7.4 去重与幂等（本地账本，重启不重复）
+- 账本路径：**`modsdata/mind_spark/reminders.json`**（每个 `fact_id` 存首次送达快照 `text` / `target_time` / `reminded_at` 与可选 `followed_up_at`）。
+- **仅在宿主回执确认为成功终态后**才登记（`engine.settle` 成功 → `ledger.record_success`）；回执失败、评估被否决、候选中途失效都**不记账**，下一轮可重新评估。
+- 同一 `fact_id` 默认**只提醒一次**；重复确认不覆盖原始送达时间；账本写失败仍保留进程内去重并记日志。
+- 重启后重新加载账本 → 已提醒事实不再产生候选（去重跨重启有效）。
+- 账本不可读 / 格式损坏时**绝不静默清空**：暂停生成候选并记日志，只有点管理员显式重置才恢复。
+- **不写内核表**：本 Mod 对 `reminded` 字段只读，从不尝试置位，也不写任何内核硬事实表（`select_candidates` 不修改视图，宿主级测试断言 `reminded` 仍为 `0`）。
+
+### 7.5 事后跟进（可选，默认关闭）
+- `fact_followup_enabled` 默认 `false` → 关闭态不产生任何跟进候选。
+- 开启后仍走**同一套滤网 + 未回复熔断**，并额外要求：账本中该条已成功送达、`target_time` 已过、且距 `max(target_time, reminded_at)` 已满 `fact_followup_cooldown_hours`（独立长冷却）。
+- **每条最多跟进一次**（`followed_up_at` 一旦写入即不再生成候选）。
+- 跟进文本取**账本里的送达快照原文**；事实表视图为空、或当前视图没有任何有效事实时，**不从历史快照凭空跟进**（空视图恒静默）；同一 `fact_id` 若在视图中已改期（`target_time` 变化），旧快照跟进被阻断。
+
+### 7.6 零虚构与事实原文约束
+- 简报固定写明「这是历史事实，不是用户新陈述。不得补写细节、推断结果或追问」，并以 `原始事实：<text>` 结尾；表达意图仅限「仅逐字复述原始事实，可在前面加『我记得你说过』，不得添加其他内容」。
+- 后台模型的任何草稿/附加字段都不进入简报；简报不含双边对话原文、不含裸数值。
+- 提醒不引入新的线下经历、生理感受或情绪借口；无事实即无候选（No-Anchor, No-Speak）。
+
+### 7.7 调试入口与重置边界
+- 运行层入口（均已实现并被离线单测覆盖）：`pending_reminders()` / `list_reminders()` / `scan_reminders()` / `reset_reminders()`。
+- 管理员 `/spark` 子命令口径：
+  - `/spark reminders`：列出当前待提醒 / 待跟进清单（只读，不触发模型、不发消息）；
+  - `/spark scan_reminders`：立即扫描一次并进入既有裁决（**仍受睡眠静音、未回复熔断、对话冷却、主动间隔约束**，不会绕过总闸门）;
+  - `/spark reset_reminders`：**不带参数**；清空本地已提醒账本并立即允许重新扫描，**保留未回复熔断与主动冷却**；账本写失败时如实返回失败文案。
+- **接线状态（如实记录）**：运行层三入口与宿主级测试已就位；`mods/mind_spark/commands.py` 当前仍只注册 `status | extract | trigger | reset_lock | help`，**尚未**接入 `reminders` / `scan_reminders` / `reset_reminders` 三个子命令（`tests/test_mod_mind_spark.py::test_c7_admin_reminders_scan_and_reset_preserve_fuse` 已按目标口径编写）。在命令层接线合入前，QQ 侧无法用 `/spark` 直接联调提醒清单，只能经运行层入口或定时扫描验证。
+
+### 7.8 与 `routine_keeper` 的职责区别
+| 维度 | `mind_spark` C7d 提醒 | `routine_keeper` |
+| :--- | :--- | :--- |
+| 事实来源 | 宿主只读硬事实表 `c7.upcoming_facts`（内核已记录的近期事实） | 用户明确托付的提醒 / 周期习惯（自有账本） |
+| 触发方式 | 低频扫描 + 临界窗口筛选，经四道滤网与未回复熔断裁决 | 到点准点触发，按契约可穿透睡眠静音 |
+| 通道 | 统一主动回合（`request_proactive`，`scene="reminder"`） | 独立提醒通道，不经 `mind_spark` |
+| 门禁 | **不穿透任何门禁**，熔断/睡眠/冷落态一律静默 | 单次强托付允许按规则穿透睡眠静音，只送达该条 |
+| 去重 | 本地 `reminders.json`（送达成功后记账） | 自有提醒账本 |
+
+### 7.9 验收证据（离线单测，均 `tmp_path` + Fake，零真实网络 / LLM / embedding / 生产数据）
+- `tests/mods/test_mind_spark_reminders.py`：空视图与非法字段零候选、窗口两端含且按时间排序、`reminded=1` 与 `status≠active` 跳过、同 ID 取最早与冲突行阻断、视图不被修改、**仅成功回执后记账**、**重启不重复**、重置恢复资格、跟进默认关闭 / 需过期与独立冷却 / 每条一次 / 空视图不跟进 / 改期阻断、账本损坏不静默重置、写失败保留进程内去重。
+- `tests/mods/test_mind_spark_reminder_engine.py`：睡眠 / 睡前 / 补课 / 收着 / 低粘人 / 热聊 / **未回复熔断** 全部先于提醒拦截；早晚安与 `force` 不借用提醒；已聊过即跳过；三连否决只压制同一阶段；异步期间现场变化即放弃；简报只逐字复述事实、后台草稿不入简报；**仅成功终态记账且 `reminded` 保持 `0`**。
+- `tests/mods/test_mind_spark_reminder_runtime.py`：扫描节流与空视图不空转、手动扫描可即时复查、送达互斥与失败重试、**重启后不重复提醒**、重置边界、手动扫描仍受睡眠 / 对话 / 熔断约束、异步情绪复核、视图异常 / 缺视图 / 账本损坏不破坏普通引信、跟进默认关闭与跨重启最多一次。
+- `tests/test_mod_mind_spark.py`（宿主级）：`c7_enabled=false` / 空视图零行为与扫描节奏、成功送达后熔断与重启去重、peer 闸门在评估前后均生效、双边核销与否决、视图异常 / 事实失效 / 回执失败重试、管理员提醒命令口径。

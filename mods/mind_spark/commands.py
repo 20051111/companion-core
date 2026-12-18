@@ -25,6 +25,9 @@
 ``trigger(scene)``    跳过静默冷却，立刻跑一次四道滤网与主动开口演练；
                       ``scene`` ∈ ``normal`` / ``morning`` / ``night``
 ``reset_lock()``      调试专用，清除未回复熔断锁；返回 ``bool`` / 文本 / ``None``
+``list_reminders()``  只读列出待提醒事项，返回文本
+``scan_reminders()``  立即扫描，仍经滤网、熔断与主动冷却，返回文本
+``reset_reminders()`` 清空提醒账本，保留熔断与主动冷却，返回文本
 ``now``（可选）       Unix 秒（数值或可调用对象），仅用于状态里的剩余时间换算
 ====================  ==========================================================
 """
@@ -38,7 +41,14 @@ logger = logging.getLogger(__name__)
 
 COMMAND_NAME = "/spark"
 
-USAGE = "/spark status | extract | trigger [普通|早安|晚安] | reset_lock"
+USAGE = ("/spark status | extract | trigger [普通|早安|晚安] | reset_lock\n"
+         "reminders（待提醒清单） | scan_reminders（立即扫描） | reset_reminders（仅清空提醒账本）")
+
+_REMINDER_METHODS = {
+    "reminders": "list_reminders",
+    "scan_reminders": "scan_reminders",
+    "reset_reminders": "reset_reminders",
+}
 
 TRIGGER_USAGE = "用法：/spark trigger [普通|早安|晚安]（也可用 normal / morning / night，缺省普通）"
 
@@ -272,10 +282,18 @@ def _dispatch(runtime: object, args: object) -> str:
         tokens = tokens[1:]
     if not tokens:
         return USAGE
-    action = _ACTIONS.get(tokens[0].lower())
+    command = tokens[0].lower()
+    rest = tokens[1:]
+    if command in _REMINDER_METHODS:
+        if rest:
+            return f"用法：/spark {command}（不带参数）\n{USAGE}"
+        method, error = _require(runtime, _REMINDER_METHODS[command])
+        if error:
+            return error
+        return _result_text(method(), "提醒操作结果未回（未确认）")
+    action = _ACTIONS.get(command)
     if action is None:
         return f"未知子命令：{tokens[0]}\n{USAGE}"
-    rest = tokens[1:]
     if action == "help":
         return USAGE
     if action == "status":

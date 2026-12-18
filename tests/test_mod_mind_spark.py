@@ -187,6 +187,8 @@ def test_default_off_keeps_context_and_host_inert(box, builder):
     box.facts = (box.fact(),)
     host = box.mount(enabled=False)
     blocks = box.turn(PLAN, "慢慢说")
+    for command in ('reminders', 'scan_reminders', 'reset_reminders'):
+        assert box.command(command) is None
     box.read_state.assert_not_called()
     assert blocks == host.scheduled_jobs() == host.mod_command_names() == host.collect_outbound() == ()
     assert box.command("status") is None and host.peer_state(NAME) == {}
@@ -360,6 +362,37 @@ def test_c7_view_error_invalidation_and_failed_delivery_retry(box):
     assert fact['text'] in box.run() and len(box.requests) == 2
     box.requests[-1][-1].set_result(HostTurnOutcome('ok'))
     assert set(box.ledger()) == {'ticket'}
+
+
+def test_c7_admin_reminders_scan_and_reset_preserve_fuse(box, monkeypatch):
+    host = box.mount()
+    for command in ('reminders', 'scan_reminders', 'reset_reminders'):
+        assert host.dispatch_mod_command('/spark', command, is_admin=False) is None
+    (_, tick), = host.scheduled_jobs()
+    tick()  # 空扫描后仍在定时等待期，管理员可以立即重新扫描。
+    fact = box.fact()
+    box.facts = (fact,)
+    assert fact['text'] in box.command('reminders')
+    assert not box.jobs and not box.requests
+    with monkeypatch.context() as patch:
+        patch.setattr(host, 'peer_state', lambda name: {'state': 'SLEEPING'} if name == 'sleep_rhythm' else {})
+        assert 'sleeping' in box.command('scan_reminders')
+        assert not box.jobs and not box.requests
+    assert '已入队' in box.command('scan_reminders')
+    assert not box.prompts and not box.requests
+    assert fact['text'] in box.run()
+    (kind, brief, scene, receipt), = box.requests
+    assert (kind, scene) == ('proactive', 'reminder') and fact['text'] in brief
+    receipt.set_result(HostTurnOutcome('ok'))
+    assert '暂无待提醒' in box.command('reminders')
+    assert '用法' in box.command('reset_reminders all')
+    assert set(box.ledger()) == {'ticket'}
+    assert '已清空提醒账本' in box.command('reset_reminders')
+    assert not box.ledger() and fact['reminded'] == 0
+    box.now += 4 * 3600
+    assert fact['text'] in box.command('reminders')
+    assert 'awaiting_reply' in box.command('scan_reminders')
+    assert not box.jobs and len(box.requests) == 1
 
 
 def test_admin_controls_and_hook_isolation(box, monkeypatch, caplog):
