@@ -303,11 +303,13 @@ def _list(runtime: object) -> str:
     items = _store_items(store)
     if items is None:
         return "提醒清单读取失败（详见日志）"
-    if not items:
-        return "当前没有提醒或习惯"
-    lines = [f"共 {len(items)} 条："]
-    lines.extend(_line(item) for item in items)
     pending = _pending(store)
+    if not items:
+        # 空清单也要如实交代未决澄清：否则已发出的追问会被清单早退吞掉。
+        lines = ["当前没有提醒或习惯"]
+    else:
+        lines = [f"共 {len(items)} 条："]
+        lines.extend(_line(item) for item in items)
     if pending is not None:
         lines.append(f"待澄清托付：{getattr(pending, 'question', '')}")
     return "\n".join(lines)

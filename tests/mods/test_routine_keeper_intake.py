@@ -13,9 +13,10 @@ from concurrent.futures import Future
 from datetime import datetime, timedelta
 
 import pytest
+import yaml
 
 from mods.routine_keeper import analysis, intake, schedule, vocab
-from mods.routine_keeper.state import ReminderStore
+from mods.routine_keeper.state import PendingClarification, ReminderStore
 
 NOW = datetime(2026, 3, 11, 9, 0)
 
@@ -195,6 +196,74 @@ def test_clear_entrustment_is_queued_then_created(tmp_path):
     assert factory.client.calls and "明早六点半叫我起床" in factory.client.calls[0][1]
 
 
+@pytest.mark.parametrize("second_subject", ["提交项目周报", "提交项目周报表"])
+def test_same_anchor_reuses_active_card_after_restart(tmp_path, second_subject):
+    hits = [vocab.CREATE_RULE_ID]
+    engine, _, queue, _, _ = _build(tmp_path, _parse(subject="提交项目周报"))
+    first = _turn(engine, queue, "明早六点半提醒我提交项目周报", rule_ids=hits)
+    assert first.status == intake.STATUS_CREATED
+
+    engine, store, queue, _, _ = _build(tmp_path, _parse(subject=second_subject))
+    second = _turn(engine, queue, f"明早六点半提醒我{second_subject}", rule_ids=hits)
+    assert second.status in (intake.STATUS_UPDATED, intake.STATUS_IGNORED)
+    item, = store.list(include_archived=True)
+    assert item.active and item.id == first.reminder.id
+    assert (item.date, item.time) == ("2026-03-12", "06:30")
+    raw = yaml.safe_load((tmp_path / "reminders.yaml").read_text(encoding="utf-8"))
+    assert set(raw) == {"next_id", "reminders", "pending"}
+    assert raw["next_id"] == 2 and raw["pending"] is None
+    row, = raw["reminders"]
+    assert set(row) == {
+        "id", "text", "date", "time", "repeat", "weekdays", "keywords", "paused",
+        "archived", "last_handled", "last_result", "ignored_count",
+    }
+    assert row["id"] == item.id and row["repeat"] == "once"
+
+
+def test_repeated_daily_request_keeps_id_across_days(tmp_path):
+    clock = Clock()
+    engine, store, queue, _, _ = _build(
+        tmp_path, _parse(subject="背单词", time_rule="20:00", recurrence="daily"), clock=clock)
+    text = "每天晚上八点提醒我背单词"
+    first = _turn(engine, queue, text, rule_ids=[vocab.CREATE_RULE_ID])
+    assert first.status == intake.STATUS_CREATED
+    clock.moment += timedelta(days=1)
+    second = _turn(engine, queue, text, rule_ids=[vocab.CREATE_RULE_ID])
+    assert second.status in (intake.STATUS_UPDATED, intake.STATUS_IGNORED)
+    item, = store.list(include_archived=True)
+    assert (item.id, item.repeat, item.time) == (first.reminder.id, "daily", "20:00")
+    assert item.active and "背单词" in item.keywords
+
+
+@pytest.mark.parametrize("manual_first", [True, False])
+def test_manual_and_parsed_requests_share_one_card(tmp_path, manual_first):
+    engine, _, queue, _, _ = _build(tmp_path, _parse())
+
+    def manual():
+        return engine.manual_add("起床", time_rule="2026-03-12T06:30:00")
+
+    def parsed():
+        return _turn(engine, queue, "明早六点半叫我起床", rule_ids=[vocab.CREATE_RULE_ID])
+
+    create, repeat = (manual, parsed) if manual_first else (parsed, manual)
+    first = create()
+    assert first.status == intake.STATUS_CREATED
+    assert repeat().status in (intake.STATUS_UPDATED, intake.STATUS_IGNORED)
+    item, = ReminderStore(tmp_path).list(include_archived=True)
+    assert item.active and item.id == first.reminder.id
+
+
+def test_different_subject_or_anchor_creates_distinct_cards(tmp_path):
+    engine, store, queue, _, _ = _build(tmp_path, _parse())
+    first = _turn(engine, queue, "明早六点半叫我起床", rule_ids=[vocab.CREATE_RULE_ID])
+    assert first.status == intake.STATUS_CREATED
+    for subject, anchor in [("喝水", "2026-03-12T06:30:00"), ("起床", "2026-03-12T07:30:00"),
+                            ("起床", "2026-03-13T06:30:00")]:
+        assert engine.manual_add(subject, time_rule=anchor).status == intake.STATUS_CREATED
+    assert len({item.id for item in store.list()}) == 4
+    assert store.get(first.reminder.id) == first.reminder
+
+
 def test_casual_wish_never_reaches_the_queue(tmp_path):
     engine, store, queue, _, refreshed = _build(tmp_path, _parse())
     outcome = engine.receive("以后真得早起背单词了")
@@ -276,6 +345,45 @@ def test_missing_time_asks_with_the_model_question(tmp_path):
     assert store.list() == () and store.pending is not None
 
 
+def test_pending_survives_interruption_and_restart_until_valid_answer(tmp_path):
+    clock = Clock()
+    engine, store, queue, factory, _ = _build(
+        tmp_path, _parse(subject="喝水", time_rule="", recurrence="none", clarification="几点喝水？"),
+        clock=clock, clarification_minutes=1440)
+    hits = [vocab.CREATE_RULE_ID]
+    first = _turn(engine, queue, "提醒我明天喝水", rule_ids=hits)
+    assert first.status == intake.STATUS_ASK
+    pending = store.pending
+    assert pending is not None and pending.question == "几点喝水？"
+    raw = yaml.safe_load(store.path.read_text(encoding="utf-8"))
+    assert set(raw["pending"]) == {"text", "question", "created_at", "reminder_id"}
+
+    clock.moment += timedelta(minutes=5)
+    factory.payload = _parse(subject="喝水", time_rule="", recurrence="none", clarification="哪一天？")
+    unclear = _turn(engine, queue, "还没想好")
+    assert unclear.question in ("", pending.question)
+    assert store.pending == pending and store.list() == ()
+
+    factory.payload = _parse()
+    unrelated = _turn(engine, queue, "明早六点半叫我起床", rule_ids=hits)
+    assert unrelated.status != intake.STATUS_CREATED
+    assert store.pending == pending and store.list() == ()
+    manual = engine.manual_add("关火", time_rule="2026-03-11T18:03:00")
+    assert manual.status != intake.STATUS_CREATED
+    assert store.pending == pending and store.list() == ()
+
+    clock.moment = datetime(2026, 3, 12, 1, 0)
+    engine, store, queue, _, _ = _build(
+        tmp_path, _parse(subject="喝水"), clock=clock, clarification_minutes=1440)
+    assert engine.pending() == pending and store.list() == ()
+    answer = _turn(engine, queue, "早上六点半")
+    assert answer.status == intake.STATUS_CREATED
+    saved = ReminderStore(tmp_path)
+    assert saved.pending is None
+    item, = saved.list(include_archived=True)
+    assert (item.text, item.date, item.time) == ("喝水", "2026-03-12", "06:30")
+
+
 def test_followup_answer_reuses_the_original_time_anchor(tmp_path):
     clock = Clock()
     engine, store, queue, factory, _ = _build(
@@ -329,6 +437,20 @@ def test_expired_pending_is_dropped_and_no_longer_merges(tmp_path):
     outcome = engine.receive("早上六点半")
     assert outcome.status == intake.STATUS_IGNORED
     assert store.pending is None and len(queue.submitted) == 1
+
+
+def test_new_request_can_create_immediately_after_pending_expires(tmp_path):
+    clock = Clock()
+    engine, store, queue, factory, _ = _build(
+        tmp_path, _parse(subject="喝水", time_rule="", recurrence="none", clarification="几点？"),
+        clock=clock, clarification_minutes=15)
+    hits = [vocab.CREATE_RULE_ID]
+    assert _turn(engine, queue, "提醒我喝水", rule_ids=hits).status == intake.STATUS_ASK
+    clock.moment += timedelta(minutes=16)
+    factory.payload = _parse()
+    created = _turn(engine, queue, "明早六点半叫我起床", rule_ids=hits)
+    assert created.status == intake.STATUS_CREATED and created.reminder.text == "起床"
+    assert store.pending is None and store.list() == (created.reminder,)
 
 
 def test_unparsable_payload_asks_without_creating(tmp_path):
@@ -545,3 +667,24 @@ def test_manual_add_is_deterministic_and_reuses_the_same_path(tmp_path):
     assert rejected.status == intake.STATUS_REJECTED and rejected.reason == schedule.ASK_EXPIRED
     assert engine.manual_add("  ", time_rule="20:00").status == intake.STATUS_REJECTED
     assert len(store.list()) == 2
+
+
+def test_stale_followup_receipt_keeps_the_newer_question(tmp_path):
+    """迟到的补答回执不得结清已被更新的追问（仅有效补答或同一目标才结清）。"""
+    engine, store, queue, _, _ = _build(
+        tmp_path, _parse(subject="喝水", time_rule="", recurrence="none", clarification="几点喝水？"))
+    assert _turn(engine, queue, "提醒我喝水",
+                 rule_ids=[vocab.CREATE_RULE_ID]).status == intake.STATUS_ASK
+    item = store.add(text="运动", date="2026-03-11", time="20:00", repeat="daily")
+    newer = PendingClarification(text="提醒我喝水", question="哪一天喝水？",
+                                 created_at="2026-03-11T08:55:00")
+    store.set_pending(newer)
+
+    stale = intake.ParseRequest(text="提醒我喝水\n早上六点半", original="提醒我喝水",
+                                anchor=NOW, followup=True)
+    paused = engine.apply(_parse(operation="pause", target="运动", subject="", time_rule="",
+                                 recurrence=""), stale)
+    assert paused.status == intake.STATUS_PAUSED
+    assert store.get(item.id).paused is True
+    assert store.pending == newer
+    assert len(store.list()) == 1 and store.list()[0].id == item.id

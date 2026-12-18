@@ -237,12 +237,23 @@ class Runtime:
             logger.warning('routine_keeper: intake failed (%s)', type(exc).__name__)
             outcome = intake.IntakeOutcome(intake.STATUS_FAILED, reason='intake_failed')
         if _message(outcome):
-            self._notes.append(outcome)
+            self._append_note(outcome)
         return outcome
 
+    def _append_note(self, outcome):
+        """同一回执只排队一次；未发送的问题不会被重复解析复制。"""
+        key = (outcome.status, _message(outcome), outcome.reason)
+        if any((note.status, _message(note), note.reason) == key
+               for note in (*self._fallback, *self._notes)):
+            return
+        self._notes.append(outcome)
+
     def _discard_questions(self):
+        pending = self.store.pending
         for notes in (self._notes, self._fallback):
-            notes[:] = [note for note in notes if note.status != intake.STATUS_ASK]
+            notes[:] = [note for note in notes if note.status != intake.STATUS_ASK or (
+                note.pending and pending is not None and pending.question == note.question
+            )]
 
     def poll(self, now=None):
         """只收已完成的解析回执，不等待队列，也不在前台请求主动回合。"""
@@ -256,7 +267,7 @@ class Runtime:
                 outcome = intake.IntakeOutcome(intake.STATUS_FAILED, reason='receipt_failed')
             if outcome and _message(outcome):
                 self._discard_questions()
-                self._notes.append(outcome)
+                self._append_note(outcome)
             while self._waiting and not self.intake.busy:
                 self._receive(*self._waiting.popleft())
             return outcome
@@ -266,7 +277,8 @@ class Runtime:
         ready, held = [], []
         for note in notes:
             if note.status == intake.STATUS_ASK:
-                if note.pending and self.store.pending is None:
+                pending = self.store.pending
+                if note.pending and (pending is None or pending.question != note.question):
                     continue
                 if self.intake.busy:
                     held.append(note)

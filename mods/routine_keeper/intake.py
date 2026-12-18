@@ -90,6 +90,49 @@ _REPEAT_TO_KIND = {
 }
 _KIND_TO_REPEAT = {kind: repeat for repeat, kind in _REPEAT_TO_KIND.items()}
 _WEEKDAY_LABELS = "一二三四五六日"
+_SUBJECT_FILLER = re.compile(
+    r"(?:请|麻烦|帮忙|帮我|给我|记得|按时|准时|到点|到时候|到时|一下|"
+    r"提醒|通知|叫|喊|督促|监督|我|要|的|呀|啊|哦|了)")
+
+
+def _normalize_subject(subject: object) -> str:
+    """只折叠空白和标点；保留事项中的数字、否定词及所有有效文字。"""
+    if not isinstance(subject, str):
+        return ""
+    return "".join(subject.casefold().split()).strip("，。！？、,.!?;；:：~～ ")
+
+
+def _same_subject(left: object, right: object) -> bool:
+    """同一事项采用规范化精确匹配或高度包含匹配，避免误并不同任务。"""
+    a, b = _normalize_subject(left), _normalize_subject(right)
+    if not a or not b:
+        return False
+    a = _SUBJECT_FILLER.sub("", a)
+    b = _SUBJECT_FILLER.sub("", b)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    shorter, longer = sorted((a, b), key=len)
+    return len(shorter) >= 3 and len(shorter) * 5 >= len(longer) * 3 and shorter in longer
+
+
+def _subject_in_original(subject: object, original: object) -> bool:
+    """补答解析出的事项必须确实来自原托付，而非另一项新请求。"""
+    name = _SUBJECT_FILLER.sub("", _normalize_subject(subject))
+    source = _SUBJECT_FILLER.sub("", _normalize_subject(original))
+    return bool(name and (name in source or _same_subject(name, source)))
+
+
+def _same_schedule(item: object, spec: object) -> bool:
+    repeat = _KIND_TO_REPEAT.get(getattr(spec, "kind", ""))
+    if repeat is None or getattr(item, "repeat", "") != repeat or getattr(item, "time", "") != spec.clock_text:
+        return False
+    if repeat == "once":
+        return spec.date is not None and getattr(item, "date", "") == spec.date.isoformat()
+    if repeat == "weekly":
+        return tuple(getattr(item, "weekdays", ())) == tuple(day - 1 for day in spec.weekdays)
+    return True
 
 
 # ───────────────────────────── 结果对象 ─────────────────────────────
@@ -372,9 +415,55 @@ class Intake:
         except Exception as exc:
             logger.warning("routine_keeper: rule refresh failed (%s)", type(exc).__name__)
 
+    def _clear_pending_for(self, request: object, reminder_id: object = None) -> None:
+        """有效补答或针对同一目标的澄清才可结清；无关管理请求保留原问题。"""
+        try:
+            pending = self._store.pending
+        except Exception as exc:
+            logger.warning("routine_keeper: pending clarification unreadable (%s)", type(exc).__name__)
+            return
+        if pending is None:
+            return
+        if pending.reminder_id is not None and pending.reminder_id == reminder_id:
+            self._clear_pending()
+            return
+        # 迟到或已易主的回执不算补答：只结清仍属于同一追问的那一条。
+        if self._matching_pending(request) is not None:
+            self._clear_pending()
+
+    def _matching_pending(self, request: object) -> PendingClarification | None:
+        """只接受仍与当前追问属于同一请求的回执，防止迟到结果改换问题。"""
+        if not getattr(request, "followup", False):
+            return None
+        try:
+            current = self._store.pending
+        except Exception as exc:
+            logger.warning("routine_keeper: pending clarification unreadable (%s)", type(exc).__name__)
+            return None
+        if current is None:
+            return None
+        original = getattr(request, "original", "")
+        reminder_id = getattr(request, "reminder_id", None)
+        try:
+            anchor = getattr(request, "anchor", None)
+            created_at = anchor.isoformat(timespec="seconds") if isinstance(anchor, datetime) else ""
+        except Exception:
+            return None
+        if (current.text != original or current.created_at != created_at
+                or current.reminder_id != reminder_id):
+            return None
+        return current
+
     def _ask(self, request: object, question: str, reason: str,
              reminder_id: object = None) -> IntakeOutcome:
-        """持久化待澄清信息并返回真实追问；写盘失败也照样追问（绝不静默建卡）。"""
+        """持久化待澄清信息；有效追问不被无关或仍未解决的后续解析覆盖。"""
+        if request is not None:
+            current = self._matching_pending(request)
+            if current is None:
+                current = self._live_pending(self._now())
+            if current is not None:
+                return IntakeOutcome(STATUS_ASK, feedback=current.question,
+                                     question=current.question, reason=reason, pending=True)
         persisted = False
         if request is not None:
             original = getattr(request, "original", "") or getattr(request, "text", "")
@@ -495,12 +584,24 @@ class Intake:
 
     # ---------------------------------------------------------------- 结果落地
 
+    def _pending_hold(self, *, manual: bool = False) -> IntakeOutcome:
+        question = self._store.pending.question
+        prefix = "上一项托付尚未澄清，本次未新增提醒；请先回答：" if manual else "尚未设置或更改提醒，请继续回答："
+        return IntakeOutcome(STATUS_ASK, feedback=prefix + question, question=question,
+                             reason="pending_clarification", pending=True)
+
     def apply(self, payload: object, request: ParseRequest) -> IntakeOutcome:
         """把一次解析回执确定性地落地：规范化 → 锚点核对 → 建卡 / 变更 / 追问。"""
+        with self._lock:
+            return self._apply(payload, request)
+
+    def _apply(self, payload: object, request: ParseRequest) -> IntakeOutcome:
         parsed = analysis.normalize_parse_result(payload)
         if parsed is None:
             return self._ask(request, QUESTION_UNPARSABLE, "unparsable")
         if parsed.operation == "none":
+            if self._matching_pending(request) is not None:
+                return self._pending_hold()
             return IntakeOutcome(STATUS_IGNORED, reason="no_intent")
         if parsed.needs_clarification:
             return self._ask(request, parsed.clarification, "model_clarification")
@@ -527,7 +628,33 @@ class Intake:
                 first_reason = result.reason
         return resolved, first_reason
 
+    def _find_duplicate(self, subject: object, spec: object) -> object | None:
+        """同时间锚点且事项一致的启用条目即原卡；归档或暂停项不阻止新建。"""
+        try:
+            items = self._store.list()
+        except Exception as exc:
+            logger.warning("routine_keeper: reminder list unavailable (%s)", type(exc).__name__)
+            return None
+        for item in items:
+            if (getattr(item, "active", False) and _same_schedule(item, spec)
+                    and _same_subject(item.text, subject)):
+                return item
+        return None
+
+    def _existing_outcome(self, item: object) -> IntakeOutcome:
+        return IntakeOutcome(STATUS_UPDATED, reminder=item,
+                             feedback=f"提醒已存在，无需新增：{item.text}（{describe_reminder(item)}）")
+
     def _create(self, parsed: object, request: ParseRequest) -> IntakeOutcome:
+        current = self._live_pending(self._now())
+        if current is not None:
+            # 只有属于原托付、沿用原锚点且不带新管理意图的补答才能落卡。
+            if (self._matching_pending(request) is None or request.rule_ids
+                    or not _subject_in_original(parsed.subject, request.original)):
+                return self._pending_hold()
+        return self._create_validated(parsed, request)
+
+    def _create_validated(self, parsed: object, request: ParseRequest) -> IntakeOutcome:
         moment = self._now()
         fields = spec_from_fields(parsed.time_rule, parsed.recurrence, now=moment)
         if not fields.ok:
@@ -547,11 +674,19 @@ class Intake:
             if not recheck.ok:
                 return self._ask(request, reason_question(recheck.reason), recheck.reason)
             spec = recheck.spec
+        duplicate = self._find_duplicate(parsed.subject, spec)
+        if duplicate is not None:
+            if request.followup:
+                self._clear_pending()
+            return self._existing_outcome(duplicate)
         keywords = (vocab.habit_keywords(parsed.subject, parsed.associated_words)
                     if spec.kind != schedule.KIND_ONCE else ())
+        return self._store_new(parsed.subject, spec, keywords, moment)
+
+    def _store_new(self, subject: str, spec: object, keywords: object, moment: datetime) -> IntakeOutcome:
         try:
             item = self._store.add(**reminder_fields(
-                spec, subject=parsed.subject, keywords=keywords,
+                spec, subject=subject.strip(), keywords=keywords,
                 start_date=moment.date().isoformat(),
             ))
         except Exception as exc:
@@ -686,7 +821,7 @@ class Intake:
             else:
                 changes["keywords"] = ()
         if not changes:
-            self._clear_pending()
+            self._clear_pending_for(request, item.id)
             return IntakeOutcome(STATUS_UPDATED, reminder=item,
                                  feedback=f"提醒无需改动：{item.text}（{describe_reminder(item)}）")
         try:
@@ -694,7 +829,7 @@ class Intake:
         except Exception as exc:
             logger.warning("routine_keeper: reminder not updated (%s)", type(exc).__name__)
             return IntakeOutcome(STATUS_FAILED, reason="store_failed")
-        self._clear_pending()
+        self._clear_pending_for(request, item.id)
         self._notify(updated.id)
         return IntakeOutcome(STATUS_UPDATED, reminder=updated,
                              feedback=f"已更新提醒：{updated.text}（{describe_reminder(updated)}）")
@@ -727,7 +862,7 @@ class Intake:
         except Exception as exc:
             logger.warning("routine_keeper: reminder not managed (%s)", type(exc).__name__)
             return IntakeOutcome(STATUS_FAILED, reason="store_failed")
-        self._clear_pending()
+        self._clear_pending_for(request, item.id)
         self._notify(item.id)
         status, verb = {
             "pause": (STATUS_PAUSED, "已暂停"),
@@ -748,27 +883,20 @@ class Intake:
             return IntakeOutcome(STATUS_REJECTED, reason="missing_subject",
                                  feedback=QUESTION_UNPARSABLE, question=QUESTION_UNPARSABLE)
         moment = self._now(now)
+        if self.pending(moment) is not None:
+            return self._pending_hold(manual=True)
         fields = spec_from_fields(time_rule, recurrence, now=moment)
         if not fields.ok:
             question = reason_question(fields.reason)
             return IntakeOutcome(STATUS_REJECTED, reason=fields.reason, feedback=question,
                                  question=question)
         spec = fields.spec
+        duplicate = self._find_duplicate(subject, spec)
+        if duplicate is not None:
+            return self._existing_outcome(duplicate)
         words = (vocab.habit_keywords(subject, keywords)
                  if spec.kind != schedule.KIND_ONCE else ())
-        try:
-            item = self._store.add(**reminder_fields(
-                spec, subject=subject.strip(), keywords=words,
-                start_date=moment.date().isoformat(),
-            ))
-        except Exception as exc:
-            logger.warning("routine_keeper: manual reminder not created (%s)", type(exc).__name__)
-            return IntakeOutcome(STATUS_FAILED, reason="store_failed")
-        self._clear_pending()
-        self._notify(item.id)
-        kind = "周期习惯" if item.recurring else "提醒"
-        return IntakeOutcome(STATUS_CREATED, reminder=item,
-                             feedback=f"已记下{kind}：{item.text}（{describe_reminder(item)}）")
+        return self._store_new(subject, spec, words, moment)
 
 
 __all__ = (

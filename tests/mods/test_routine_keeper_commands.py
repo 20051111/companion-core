@@ -14,6 +14,7 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from mods.routine_keeper import commands, intake
 from mods.routine_keeper.state import PendingClarification, ReminderStore
@@ -171,6 +172,26 @@ def test_list_read_failure_is_reported(store):
 
     assert "读取失败" in run(Runtime(store=Broken()), "list")
     assert "读取失败" in run(Runtime(store=Broken()), "status")
+
+
+def test_list_without_items_still_reports_pending_clarification(store, real_intake):
+    """空清单时 list 仍要交代未决澄清，不得被「当前没有提醒或习惯」早退吞掉。"""
+    runtime = Runtime(store=store, intake_obj=real_intake)
+    store.set_pending(PendingClarification(
+        text="提醒我", question="想让我哪天提醒？",
+        created_at=NOW.isoformat(timespec="seconds")))
+
+    text = run(runtime, "list")
+    assert "当前没有提醒或习惯" in text
+    assert "待澄清托付：想让我哪天提醒？" in text
+    assert "待澄清托付：有" in run(runtime, "status")
+
+
+def test_list_without_items_and_without_pending_keeps_today_text(store, real_intake):
+    """无条目且无 pending 时文案与今天完全一致（零行为变更）。"""
+    runtime = Runtime(store=store, intake_obj=real_intake)
+    assert store.pending is None
+    assert run(runtime, "list") == "当前没有提醒或习惯"
 
 
 # ───────────────────────────── add ─────────────────────────────
@@ -418,6 +439,98 @@ def test_simulate_argument_and_target_errors(store, real_intake):
 
 def test_simulate_without_store_reports_inactive():
     assert "未激活" in run(Runtime(), "simulate 1")
+
+
+# ───────────────────────────── 幂等去重与澄清互斥 ─────────────────────────────
+
+
+def test_add_same_entrustment_twice_creates_one_card(store, real_intake):
+    """同一托付（相同事项 + 相同时间锚点）重复提交只留一张卡，且不再写盘。"""
+    runtime = Runtime(store=store, intake_obj=real_intake)
+    first = run(runtime, "add 背单词 2026-03-12 09:00 once")
+    assert "已记下提醒：背单词（单次 2026-03-12 09:00）" in first
+    before = store.path.read_text(encoding="utf-8")
+
+    second = run(runtime, "add 背单词 2026-03-12 09:00 once")
+    assert "提醒已存在" in second and "已记下" not in second
+    assert store.path.read_text(encoding="utf-8") == before  # 未新建、next_id 不递增
+
+    item, = store.list(include_archived=True)
+    assert (item.id, item.text, item.date, item.time, item.repeat) == (
+        "1", "背单词", "2026-03-12", "09:00", "once")
+    raw = yaml.safe_load(before)
+    assert set(raw) == {"next_id", "reminders", "pending"}
+    assert raw["next_id"] == 2 and raw["pending"] is None
+    row, = raw["reminders"]
+    assert set(row) == {
+        "id", "text", "date", "time", "repeat", "weekdays", "keywords", "paused",
+        "archived", "last_handled", "last_result", "ignored_count",
+    }
+
+
+def test_add_highly_overlapping_subject_reuses_the_original_card(store, real_intake):
+    """高度重合的事项复用原卡；时间锚点或事项不同才允许新建。"""
+    runtime = Runtime(store=store, intake_obj=real_intake)
+    assert "已记下提醒：提交项目周报（单次 2026-03-12 09:00）" in run(
+        runtime, "add 提交项目周报 2026-03-12 09:00 once")
+    before = store.path.read_text(encoding="utf-8")
+
+    text = run(runtime, "add 提醒我提交项目周报表 2026-03-12 09:00 once")
+    assert "提醒已存在" in text and "已记下" not in text
+    assert store.path.read_text(encoding="utf-8") == before
+    item, = store.list(include_archived=True)
+    assert (item.id, item.text, item.date, item.time) == ("1", "提交项目周报", "2026-03-12", "09:00")
+
+    # 去重不得误并：换一天或换一件事仍是新卡。
+    assert "已记下提醒" in run(runtime, "add 提交项目周报 2026-03-13 09:00 once")
+    assert "已记下提醒" in run(runtime, "add 喝水 2026-03-12 09:00 once")
+    assert len(store.list(include_archived=True)) == 3
+
+
+def test_add_is_blocked_while_a_clarification_is_pending(store, real_intake):
+    """存在未决澄清时 /remind add 不建卡，也不覆盖已发出的问题。"""
+    runtime = Runtime(store=store, intake_obj=real_intake)
+    pending = PendingClarification(text="提醒我喝水", question="想让我几点提醒？",
+                                   created_at=NOW.isoformat(timespec="seconds"))
+    store.set_pending(pending)
+
+    text = run(runtime, "add 关火 2026-03-12 08:00 once")
+    assert "上一项托付尚未澄清" in text and pending.question in text
+    assert "已记下" not in text
+    assert store.list(include_archived=True) == ()
+    assert store.pending == pending  # 原问题原样保留
+    assert "待澄清托付：有" in run(runtime, "status")
+    raw = yaml.safe_load(store.path.read_text(encoding="utf-8"))
+    assert raw["reminders"] == [] and raw["next_id"] == 1
+    assert raw["pending"] == {"text": "提醒我喝水", "question": "想让我几点提醒？",
+                              "created_at": "2026-03-11T09:00:00", "reminder_id": None}
+
+    # 澄清结清后同一命令照常建卡，互斥不会变成永久拦截。
+    store.set_pending(None)
+    assert "已记下提醒：关火（单次 2026-03-12 08:00）" in run(runtime, "add 关火 2026-03-12 08:00 once")
+    assert store.pending is None
+
+
+def test_subcommands_keep_working_with_dedup_and_pending_guards(store, real_intake):
+    """既有 status/list/pause/resume/done/del/fire/simulate 行为不回归。"""
+    runtime = Runtime(store=store, intake_obj=real_intake)
+    assert "已记下周期习惯" in run(runtime, "add 运动 08:00 daily")
+    assert "已记下提醒" in run(runtime, "add 关火 2026-03-12 08:00 once")
+    assert "未归档 2 条（单次 1 / 周期 1）" in run(runtime, "status")
+    listed = run(runtime, "list")
+    assert "#1 [启用] 每日 08:00 运动" in listed and "#2 [启用] 单次 2026-03-12 08:00 关火" in listed
+
+    assert run(runtime, "pause 1") == "已暂停：运动"
+    assert run(runtime, "resume 1") == "已恢复：运动"
+    engine = FakeEngine("submitted")
+    with_engine = Runtime(store=store, intake_obj=real_intake, engine=engine)
+    assert "未确认送达" in run(with_engine, "fire 1")
+    assert engine.calls == ["1"]
+    assert "模拟（只读预览，不发送、不改状态）" in run(with_engine, "simulate 2")
+
+    assert run(runtime, "done 2") == "已标记完成：关火"
+    assert run(runtime, "del 1") == "已删除：运动"
+    assert store.list() == ()
 
 
 # ───────────────────────────── 入口契约 ─────────────────────────────
