@@ -1,0 +1,779 @@
+"""``routine_keeper`` 托付受理引擎（Stage 3 · 确定性建卡 / 追问顺延 / 变更管理）。
+
+职责（DESIGN.md §2.1）：
+
+- **只在明确托付意图时提交一次高优先级解析**：无宿主规则命中且无在途追问 → 直接忽略，
+  零模型调用、零写盘；命中才把解析任务交给**注入的宿主异步提交口**，本模块**绝不**在
+  同步钩子里调模型、**绝不**阻塞等待 ``Future``。
+- **时间必须确定且可复核**：模型给出的结构化时间先经 :mod:`schedule` 的确定性校验，再与
+  **原文时间锚点**的确定性解析逐字段核对；模糊、冲突、过期或解析失败一律**不建卡**，
+  持久化待澄清信息并给出可进动态区的真实反馈。
+- **追问顺延**：待澄清记录保留原始托付与本地时间锚点；补充回答沿用该锚点解析相对日期。
+- **变更管理**：修改 / 暂停 / 恢复 / 删除 / 完成全部走同一套确定性落地，周期习惯的关联词表
+  合并后持久化，任何变更都通知规则刷新回调（供下一阶段热更新 CC-11 规则）。
+
+边界：只依赖同包的 :mod:`analysis` / :mod:`schedule` / :mod:`state` / :mod:`vocab`；
+不 import ``app``、不 import 兄弟 Mod、不起线程、不发起网络；外部世界（清单、时钟、异步提交、
+后台 client 工厂、规则刷新）全部由调用方注入。
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from . import analysis, schedule, vocab
+from .state import PendingClarification, Reminder
+
+logger = logging.getLogger(__name__)
+
+# ───────────────────────────── 结果状态码 ─────────────────────────────
+
+STATUS_IGNORED = "ignored"          # 无明确托付意图 / 模型判定非托付：不提交、不写盘
+STATUS_QUEUED = "queued"            # 已提交高优先级解析（不阻塞，等 poll 回收）
+STATUS_UNAVAILABLE = "unavailable"  # 队列或后台 client 不可用：未提交、未建卡
+STATUS_CREATED = "created"
+STATUS_UPDATED = "updated"
+STATUS_PAUSED = "paused"
+STATUS_RESUMED = "resumed"
+STATUS_CANCELLED = "cancelled"
+STATUS_COMPLETED = "completed"
+STATUS_ASK = "ask"                  # 需追问：已持久化待澄清信息
+STATUS_REJECTED = "rejected"        # 确定性入口拒绝（不写盘）
+STATUS_FAILED = "failed"            # 常规故障已隔离（清单损坏 / 写入失败 / 解析回执异常）
+
+#: 会直接视为“全新管理请求”的规则（不与在途追问合并）。
+MANAGEMENT_RULE_IDS = frozenset({
+    vocab.MODIFY_RULE_ID, vocab.PAUSE_RULE_ID, vocab.CANCEL_RULE_ID, vocab.COMPLETE_RULE_ID,
+})
+
+#: 追问文案（只陈述客观缺口，不编造经历、不写第二人称心理）。
+QUESTION_UNPARSABLE = "没太看懂这个托付，能再说清楚一点吗？"
+QUESTION_TIME_CONFLICT = "你说的时间和我记下的对不上，能确认一个具体时间吗？"
+QUESTION_TARGET_MISSING = "要管理的是哪一条提醒？"
+QUESTION_TARGET_AMBIGUOUS = "有不止一条提醒叫这个名，说一下要改哪一条？"
+
+_REASON_QUESTIONS = {
+    schedule.ASK_MISSING_TIME: "想让我几点提醒？给个具体钟点。",
+    schedule.ASK_MISSING_ANCHOR: "想让我哪一天提醒？给个具体日期或星期。",
+    schedule.ASK_AMBIGUOUS_TIME: "这个钟点有点模糊，是上午还是下午？",
+    schedule.ASK_INVALID_TIME: "钟点没看明白，能给个 24 小时制的具体时间吗？",
+    schedule.ASK_INVALID_DATE: "这个日期不存在，能再确认一下吗？",
+    schedule.ASK_EXPIRED: "这个时间已经过去了，要改到什么时候？",
+    schedule.ASK_WEEKDAY_PASSED: "这一天的这个钟点已经过了，要改到哪一天？",
+    schedule.ASK_CONFLICT: "时间说法有点冲突，能只说一个具体时间吗？",
+    schedule.ASK_UNKNOWN: "时间没看明白，能换个说法吗？",
+    schedule.ASK_OUT_OF_RANGE: "这个间隔太远了，能给个 30 天内的具体时间吗？",
+    schedule.ASK_INVALID_INPUT: QUESTION_UNPARSABLE,
+}
+
+#: 修改已有条目时，这些确定性原因必须追问（原文存在硬歧义 / 非法时间）；
+#: 原文只是缺日期锚点（“改到晚上九点”）时沿用目标条目的既有锚点。
+_STRICT_REASONS = frozenset({
+    schedule.ASK_AMBIGUOUS_TIME, schedule.ASK_CONFLICT, schedule.ASK_INVALID_TIME,
+    schedule.ASK_INVALID_DATE, schedule.ASK_EXPIRED, schedule.ASK_WEEKDAY_PASSED,
+    schedule.ASK_OUT_OF_RANGE, schedule.ASK_UNKNOWN,
+})
+
+_ABSOLUTE_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\Z")
+_CLOCK_RE = re.compile(r"\d{2}:\d{2}\Z")
+
+_REPEAT_TO_KIND = {
+    "once": schedule.KIND_ONCE,
+    "daily": schedule.KIND_DAILY,
+    "workday": schedule.KIND_WORKDAYS,
+    "weekend": schedule.KIND_WEEKENDS,
+    "weekly": schedule.KIND_WEEKLY,
+}
+_KIND_TO_REPEAT = {kind: repeat for repeat, kind in _REPEAT_TO_KIND.items()}
+_WEEKDAY_LABELS = "一二三四五六日"
+
+
+# ───────────────────────────── 结果对象 ─────────────────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class IntakeOutcome:
+    """一次受理结果；``feedback`` 为空表示无需向动态区注入任何内容。"""
+
+    status: str
+    reminder: Reminder | None = None
+    feedback: str = ""
+    question: str = ""
+    reason: str = ""
+    pending: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ParseRequest:
+    """一次解析请求的上下文；``anchor`` 是解析相对日期所用的本地时间锚点。"""
+
+    text: str
+    original: str
+    anchor: datetime
+    rule_ids: tuple[str, ...] = ()
+    followup: bool = False
+    reminder_id: str | None = None
+
+
+# ───────────────────────────── 纯函数工具 ─────────────────────────────
+
+
+def reason_question(reason: str) -> str:
+    """确定性原因码 → 追问文案（未知原因码回落到通用追问）。"""
+    return _REASON_QUESTIONS.get(reason, QUESTION_UNPARSABLE)
+
+
+def _recurrence_kind(recurrence: object) -> str | None:
+    if not isinstance(recurrence, str):
+        return None
+    if recurrence == "once":
+        return schedule.KIND_ONCE
+    if recurrence == "daily":
+        return schedule.KIND_DAILY
+    if recurrence == "weekdays":
+        return schedule.KIND_WORKDAYS
+    if recurrence == "weekends":
+        return schedule.KIND_WEEKENDS
+    if recurrence.startswith("weekly:"):
+        return schedule.KIND_WEEKLY if _weekly_index(recurrence) is not None else None
+    return None
+
+
+def _weekly_index(recurrence: object) -> int | None:
+    """``weekly:N`` → N（0 为周一）；非法返回 ``None``。"""
+    if not isinstance(recurrence, str) or not recurrence.startswith("weekly:"):
+        return None
+    try:
+        index = int(recurrence.split(":", 1)[1])
+    except ValueError:
+        return None
+    return index if 0 <= index <= 6 else None
+
+
+def _need_ask(reason: str, detail: str = "") -> schedule.ParseResult:
+    return schedule.ParseResult(ok=False, spec=None, reason=reason, detail=detail)
+
+
+def _absolute_moment(value: object) -> tuple[datetime | None, str]:
+    if not isinstance(value, str) or _ABSOLUTE_RE.fullmatch(value) is None:
+        return None, schedule.ASK_INVALID_TIME
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S"), ""
+    except ValueError:
+        return None, schedule.ASK_INVALID_DATE
+
+
+def _clock_moment(value: object) -> tuple[datetime | None, str]:
+    if not isinstance(value, str) or _CLOCK_RE.fullmatch(value) is None:
+        return None, schedule.ASK_INVALID_TIME
+    try:
+        return datetime.strptime(value, "%H:%M"), ""
+    except ValueError:
+        return None, schedule.ASK_INVALID_TIME
+
+
+def spec_from_fields(time_rule: object, recurrence: object, *, now: object = None) -> schedule.ParseResult:
+    """结构化字段 → :class:`schedule.TimeSpec`（确定性校验，非法一律需追问）。
+
+    ``once`` 必须是本地绝对时间 ``YYYY-MM-DDTHH:MM:SS`` 且未过期；周期必须是 ``HH:MM``，
+    ``weekly:N``（0 为周一）转成 ISO 星期集合。
+    """
+    kind = _recurrence_kind(recurrence)
+    if kind is None:
+        return _need_ask(schedule.ASK_MISSING_TIME, "unknown recurrence")
+    if not isinstance(time_rule, str) or not time_rule:
+        return _need_ask(schedule.ASK_MISSING_TIME, "missing time rule")
+    if kind == schedule.KIND_ONCE:
+        moment, reason = _absolute_moment(time_rule)
+        if moment is None:
+            return _need_ask(reason, "once needs a local absolute time")
+        return schedule.build_spec(kind, now=now, hour=moment.hour, minute=moment.minute,
+                                   date=moment.date())
+    moment, reason = _clock_moment(time_rule)
+    if moment is None:
+        return _need_ask(reason, "recurrence needs HH:MM")
+    if kind == schedule.KIND_WEEKLY:
+        index = _weekly_index(recurrence)
+        if index is None:
+            return _need_ask(schedule.ASK_MISSING_ANCHOR, "weekly needs a weekday")
+        return schedule.build_spec(kind, now=now, hour=moment.hour, minute=moment.minute,
+                                   weekdays=(index + 1,))
+    return schedule.build_spec(kind, now=now, hour=moment.hour, minute=moment.minute)
+
+
+def specs_match(left: object, right: object) -> bool:
+    """两个 :class:`schedule.TimeSpec` 是否逐字段一致（周期类型 / 钟点 / 日期 / 星期）。"""
+    if left is None or right is None:
+        return False
+    return (left.kind == right.kind and left.hour == right.hour and left.minute == right.minute
+            and left.date == right.date and tuple(left.weekdays) == tuple(right.weekdays))
+
+
+def reminder_fields(spec: object, *, subject: str, keywords: object = (),
+                    start_date: str = "") -> dict[str, object]:
+    """:class:`schedule.TimeSpec` → ``ReminderStore.add`` 的关键字参数。"""
+    repeat = _KIND_TO_REPEAT.get(getattr(spec, "kind", ""), "once")
+    weekdays: tuple[int, ...] = ()
+    if repeat == "weekly":
+        weekdays = tuple(day - 1 for day in tuple(spec.weekdays))
+    date = spec.date.isoformat() if repeat == "once" and spec.date is not None else start_date
+    return {
+        "text": subject,
+        "date": date,
+        "time": spec.clock_text,
+        "repeat": repeat,
+        "weekdays": weekdays,
+        "keywords": tuple(keywords),
+    }
+
+
+def describe_reminder(item: object) -> str:
+    """单行客观描述（只陈述时间规则，不含任何拟人借口）。"""
+    repeat = getattr(item, "repeat", "")
+    clock = getattr(item, "time", "")
+    if repeat == "once":
+        return f"单次 {getattr(item, 'date', '')} {clock}"
+    if repeat == "daily":
+        return f"每日 {clock}"
+    if repeat == "workday":
+        return f"工作日 {clock}"
+    if repeat == "weekend":
+        return f"周末 {clock}"
+    if repeat == "weekly":
+        labels = "、".join(_WEEKDAY_LABELS[day] for day in tuple(getattr(item, "weekdays", ()))
+                           if 0 <= day <= 6)
+        return f"每周{labels} {clock}"
+    return f"未知周期 {clock}"
+
+
+def _target_question(reason: str) -> str:
+    return QUESTION_TARGET_AMBIGUOUS if reason == "target_ambiguous" else QUESTION_TARGET_MISSING
+
+
+# ───────────────────────────── 受理引擎 ─────────────────────────────
+
+
+class Intake:
+    """托付受理引擎：所有外部依赖由构造参数注入，单测可完全离线。
+
+    - ``store``：``ReminderStore`` 同形对象（唯一持久化口）；
+    - ``clock``：返回本地 ``datetime`` 的可调用对象（缺省取系统时钟）；
+    - ``submit``：宿主串行队列提交口 ``submit(callback, *, priority=..., timeout=...) -> Future | None``；
+    - ``client_factory``：CC-06 动态任务卡工厂 ``factory(*, json_schema, result_key, tail) -> client | None``；
+    - ``refresh_rules``：清单变更后的规则刷新回调，签名 ``refresh_rules(reminder_id)``。
+    """
+
+    def __init__(self, store: object, *, clock: object = None, submit: object = None,
+                 client_factory: object = None, refresh_rules: object = None,
+                 timezone_name: str = "", clarification_minutes: int = 15,
+                 priority: str = "high", submit_timeout: object = None,
+                 parse_timeout_seconds: float = 180.0) -> None:
+        self._store = store
+        self._clock = clock
+        self._submit = submit
+        self._client_factory = client_factory
+        self._refresh_rules = refresh_rules
+        self._timezone = timezone_name if isinstance(timezone_name, str) else ""
+        self._clarification_minutes = clarification_minutes if type(clarification_minutes) is int else 15
+        self._priority = priority if priority in ("high", "normal", "low") else "high"
+        self._submit_timeout = submit_timeout
+        self._parse_timeout = parse_timeout_seconds if type(parse_timeout_seconds) in (int, float) else 180.0
+        self._inflight: tuple[object, ParseRequest, datetime] | None = None
+
+    # ---------------------------------------------------------------- 只读状态
+
+    @property
+    def busy(self) -> bool:
+        """是否有在途解析（同一时刻只允许一条，避免重复建卡）。"""
+        return self._inflight is not None
+
+    def _now(self, now: object = None) -> datetime:
+        if isinstance(now, datetime):
+            return schedule.coerce_now(now)
+        clock = self._clock
+        if callable(clock):
+            try:
+                value = clock()
+            except Exception:
+                value = None
+            if isinstance(value, datetime):
+                return schedule.coerce_now(value)
+        return schedule.coerce_now(None)
+
+    def _known(self) -> list[dict[str, object]]:
+        try:
+            items = self._store.list()
+        except Exception as exc:
+            logger.warning("routine_keeper: reminder list unavailable (%s)", type(exc).__name__)
+            return []
+        rows: list[dict[str, object]] = []
+        for item in items:
+            repeat = getattr(item, "repeat", "")
+            if repeat == "weekly":
+                weekdays = tuple(getattr(item, "weekdays", ()))
+                recurrence = f"weekly:{weekdays[0]}" if len(weekdays) == 1 else "weekly:多日"
+            elif repeat == "workday":
+                recurrence = "weekdays"
+            elif repeat == "weekend":
+                recurrence = "weekends"
+            else:
+                recurrence = repeat
+            rows.append({
+                "id": getattr(item, "id", ""),
+                "subject": getattr(item, "text", ""),
+                "recurrence": recurrence,
+                "time_rule": getattr(item, "time", ""),
+                "paused": getattr(item, "paused", False),
+            })
+        return rows
+
+    def _live_pending(self, moment: datetime) -> object | None:
+        try:
+            pending = self._store.pending
+            if pending is None:
+                return None
+            created = datetime.fromisoformat(pending.created_at)
+        except Exception as exc:
+            logger.warning("routine_keeper: pending clarification unreadable (%s)", type(exc).__name__)
+            return None
+        if created > moment or moment - created > timedelta(minutes=self._clarification_minutes):
+            self._clear_pending()
+            return None
+        return pending
+
+    # ---------------------------------------------------------------- 副作用（全部隔离）
+
+    def _clear_pending(self) -> None:
+        try:
+            if self._store.pending is not None:
+                self._store.set_pending(None)
+        except Exception as exc:
+            logger.warning("routine_keeper: pending clarification not cleared (%s)", type(exc).__name__)
+
+    def _notify(self, reminder_id: object) -> None:
+        callback = self._refresh_rules
+        if not callable(callback):
+            return
+        try:
+            callback(reminder_id)
+        except Exception as exc:
+            logger.warning("routine_keeper: rule refresh failed (%s)", type(exc).__name__)
+
+    def _ask(self, request: object, question: str, reason: str,
+             reminder_id: object = None) -> IntakeOutcome:
+        """持久化待澄清信息并返回真实追问；写盘失败也照样追问（绝不静默建卡）。"""
+        persisted = False
+        if request is not None:
+            original = getattr(request, "original", "") or getattr(request, "text", "")
+            anchor = getattr(request, "anchor", None) or self._now()
+            try:
+                self._store.set_pending(PendingClarification(
+                    text=original,
+                    question=question,
+                    created_at=anchor.isoformat(timespec="seconds"),
+                    reminder_id=reminder_id if isinstance(reminder_id, str) else None,
+                ))
+                persisted = True
+            except Exception as exc:
+                logger.warning("routine_keeper: clarification not persisted (%s)", type(exc).__name__)
+        return IntakeOutcome(STATUS_ASK, feedback=question, question=question, reason=reason,
+                             pending=persisted)
+
+    # ---------------------------------------------------------------- 受理入口
+
+    def receive(self, text: object, *, rule_ids: object = (), now: object = None) -> IntakeOutcome:
+        """接收一轮用户原话与宿主规则命中；**只投递解析任务，绝不阻塞、绝不同步调模型**。"""
+        if not isinstance(text, str) or not text.strip():
+            return IntakeOutcome(STATUS_IGNORED, reason="empty_text")
+        moment = self._now(now)
+        hits = tuple(sorted({
+            rule for rule in (rule_ids if isinstance(rule_ids, (list, tuple, set, frozenset)) else ())
+            if isinstance(rule, str) and rule in vocab.INTENT_RULE_IDS
+        }))
+        pending = self._live_pending(moment)
+        management = any(rule in MANAGEMENT_RULE_IDS for rule in hits)
+        if management:
+            followup = False
+        elif pending is not None:
+            followup = True
+        elif hits:
+            followup = False
+        else:
+            return IntakeOutcome(STATUS_IGNORED, reason="no_intent")
+
+        if self._inflight is not None:
+            return IntakeOutcome(STATUS_QUEUED, reason="busy")
+
+        if followup:
+            anchor = datetime.fromisoformat(pending.created_at)
+            request = ParseRequest(
+                text=f"{pending.text}\n{text}", original=pending.text, anchor=anchor,
+                rule_ids=hits, followup=True, reminder_id=pending.reminder_id,
+            )
+        else:
+            request = ParseRequest(text=text, original=text, anchor=moment, rule_ids=hits)
+        return self._submit_parse(request, moment)
+
+    def _submit_parse(self, request: ParseRequest, moment: datetime) -> IntakeOutcome:
+        submit = self._submit
+        if not callable(submit) or not callable(self._client_factory):
+            logger.warning("routine_keeper: parse queue unavailable; entrustment not parsed")
+            return IntakeOutcome(STATUS_UNAVAILABLE, reason="queue_unavailable")
+
+        def job() -> object:
+            return self._run_parse(request)
+
+        try:
+            if self._submit_timeout is None:
+                future = submit(job, priority=self._priority)
+            else:
+                future = submit(job, priority=self._priority, timeout=self._submit_timeout)
+        except Exception as exc:
+            logger.warning("routine_keeper: parse submission failed (%s)", type(exc).__name__)
+            return IntakeOutcome(STATUS_UNAVAILABLE, reason="submit_failed")
+        if future is None:
+            return IntakeOutcome(STATUS_UNAVAILABLE, reason="submit_rejected")
+        self._inflight = (future, request, moment)
+        return IntakeOutcome(STATUS_QUEUED, reason="submitted")
+
+    def _run_parse(self, request: ParseRequest) -> object:
+        """在宿主串行队列线程内执行的一次解析（唯一允许触碰后台 client 的地方）。"""
+        client = self._client_factory(
+            json_schema=analysis.build_parse_task_card(),
+            result_key=analysis.PARSE_RESULT_KEY,
+            tail=analysis.PARSE_TASK_TAIL,
+        )
+        if client is None or not callable(getattr(client, "chat", None)):
+            return None
+        system, user = analysis.build_parse_prompt(
+            request.text, now=request.anchor, timezone_name=self._timezone,
+            known_reminders=self._known(), rule_ids=request.rule_ids,
+        )
+        return client.chat(system_instruction=system, history=[], user_text=user)
+
+    def poll(self, now: object = None) -> IntakeOutcome | None:
+        """非阻塞回收在途解析；未完成返回 ``None``，完成则落地并返回结果。"""
+        item = self._inflight
+        if item is None:
+            return None
+        future, request, submitted_at = item
+        done = getattr(future, "done", None)
+        try:
+            finished = bool(done()) if callable(done) else True
+        except Exception as exc:
+            self._inflight = None
+            logger.warning("routine_keeper: parse receipt unreadable (%s)", type(exc).__name__)
+            return IntakeOutcome(STATUS_FAILED, reason="receipt_unreadable")
+        if not finished:
+            moment = self._now(now)
+            if (moment - submitted_at).total_seconds() > float(self._parse_timeout):
+                self._inflight = None
+                logger.warning("routine_keeper: parse receipt timed out; entrustment dropped")
+                return IntakeOutcome(STATUS_FAILED, reason="parse_timeout")
+            return None
+        self._inflight = None
+        try:
+            payload = future.result()
+        except Exception as exc:
+            logger.warning("routine_keeper: parse failed (%s)", type(exc).__name__)
+            return IntakeOutcome(STATUS_FAILED, reason="parse_failed")
+        return self.apply(payload, request)
+
+    # ---------------------------------------------------------------- 结果落地
+
+    def apply(self, payload: object, request: ParseRequest) -> IntakeOutcome:
+        """把一次解析回执确定性地落地：规范化 → 锚点核对 → 建卡 / 变更 / 追问。"""
+        parsed = analysis.normalize_parse_result(payload)
+        if parsed is None:
+            return self._ask(request, QUESTION_UNPARSABLE, "unparsable")
+        if parsed.operation == "none":
+            return IntakeOutcome(STATUS_IGNORED, reason="no_intent")
+        if parsed.needs_clarification:
+            return self._ask(request, parsed.clarification, "model_clarification")
+        if parsed.operation == "create":
+            return self._create(parsed, request)
+        if parsed.operation == "modify":
+            return self._modify(parsed, request)
+        return self.manage(parsed.operation, parsed.target, request=request)
+
+    def _anchor_specs(self, request: ParseRequest) -> tuple[list[object], str]:
+        """原文时间锚点的确定性解析；追问时按“补充回答 → 原文+回答 → 回答+原文”依次尝试。"""
+        candidates = [request.text]
+        if request.followup and request.original and request.original != request.text:
+            answer = request.text.split("\n", 1)[1] if "\n" in request.text else request.text
+            candidates = [answer, f"{request.original}\n{answer}", f"{answer}\n{request.original}"]
+        resolved: list[object] = []
+        first_reason = ""
+        for text in candidates:
+            result = schedule.parse_time_expression(text, now=request.anchor)
+            if result.ok:
+                if not any(specs_match(result.spec, item) for item in resolved):
+                    resolved.append(result.spec)
+            elif not first_reason:
+                first_reason = result.reason
+        return resolved, first_reason
+
+    def _create(self, parsed: object, request: ParseRequest) -> IntakeOutcome:
+        moment = self._now()
+        fields = spec_from_fields(parsed.time_rule, parsed.recurrence, now=moment)
+        if not fields.ok:
+            return self._ask(request, reason_question(fields.reason), fields.reason)
+        anchor_specs, reason = self._anchor_specs(request)
+        if not anchor_specs:
+            return self._ask(request, reason_question(reason), reason or schedule.ASK_UNKNOWN)
+        if len(anchor_specs) > 1:
+            return self._ask(request, QUESTION_TIME_CONFLICT, "time_conflict")
+        if not specs_match(fields.spec, anchor_specs[0]):
+            return self._ask(request, QUESTION_TIME_CONFLICT, "time_conflict")
+        spec = anchor_specs[0]
+        if spec.kind == schedule.KIND_ONCE:
+            # 以真实当前时刻再校验一次：原文锚点可能早于现在（追问顺延）。
+            recheck = schedule.build_spec(schedule.KIND_ONCE, now=moment, hour=spec.hour,
+                                          minute=spec.minute, date=spec.date)
+            if not recheck.ok:
+                return self._ask(request, reason_question(recheck.reason), recheck.reason)
+            spec = recheck.spec
+        keywords = (vocab.habit_keywords(parsed.subject, parsed.associated_words)
+                    if spec.kind != schedule.KIND_ONCE else ())
+        try:
+            item = self._store.add(**reminder_fields(
+                spec, subject=parsed.subject, keywords=keywords,
+                start_date=moment.date().isoformat(),
+            ))
+        except Exception as exc:
+            logger.warning("routine_keeper: reminder not created (%s)", type(exc).__name__)
+            return IntakeOutcome(STATUS_FAILED, reason="store_failed")
+        self._clear_pending()
+        self._notify(item.id)
+        kind = "周期习惯" if item.recurring else "提醒"
+        return IntakeOutcome(STATUS_CREATED, reminder=item,
+                             feedback=f"已记下{kind}：{item.text}（{describe_reminder(item)}）")
+
+    def _resolve_target(self, target: object, request: object = None) -> tuple[object, str]:
+        """唯一命中才返回条目；命中 0 条或多条一律不猜。"""
+        name = target.strip() if isinstance(target, str) else ""
+        if not name:
+            fallback = getattr(request, "reminder_id", None) if request is not None else None
+            name = fallback if isinstance(fallback, str) else ""
+        if not name:
+            return None, "target_missing"
+        try:
+            items = tuple(self._store.list())
+        except Exception as exc:
+            logger.warning("routine_keeper: reminder list unavailable (%s)", type(exc).__name__)
+            return None, "store_unavailable"
+        try:
+            for item in items:
+                if item.id == name:
+                    return item, ""
+            exact = [item for item in items if item.text == name]
+            if len(exact) == 1:
+                return exact[0], ""
+            if len(exact) > 1:
+                return None, "target_ambiguous"
+            partial = [item for item in items if name in item.text or item.text in name]
+            if len(partial) == 1:
+                return partial[0], ""
+            if len(partial) > 1:
+                return None, "target_ambiguous"
+        except Exception as exc:
+            logger.warning("routine_keeper: reminder target unreadable (%s)", type(exc).__name__)
+            return None, "store_unavailable"
+        return None, "target_missing"
+
+    def _modify_spec(self, item: object, parsed: object, request: ParseRequest):
+        """修改后的时间规格；返回 ``(ParseResult | None, 原因码)``，``None`` 表示不动调度。"""
+        moment = self._now()
+        time_rule = parsed.time_rule
+        recurrence = parsed.recurrence
+        if not time_rule and not recurrence:
+            return None, ""
+        kind = _recurrence_kind(recurrence) if recurrence else _REPEAT_TO_KIND.get(item.repeat)
+        if kind is None:
+            return None, schedule.ASK_MISSING_TIME
+        hour = minute = None
+        date = None
+        if time_rule:
+            if _ABSOLUTE_RE.fullmatch(time_rule):
+                if recurrence and recurrence != "once":
+                    return None, schedule.ASK_CONFLICT
+                parsed_moment, reason = _absolute_moment(time_rule)
+                if parsed_moment is None:
+                    return None, reason
+                kind = schedule.KIND_ONCE
+                date, hour, minute = parsed_moment.date(), parsed_moment.hour, parsed_moment.minute
+            else:
+                parsed_moment, reason = _clock_moment(time_rule)
+                if parsed_moment is None:
+                    return None, reason
+                hour, minute = parsed_moment.hour, parsed_moment.minute
+                if kind == schedule.KIND_ONCE:
+                    date = schedule.coerce_day(item.date)
+                    if date is None:
+                        return None, schedule.ASK_MISSING_ANCHOR
+        else:
+            existing, reason = _clock_moment(item.time)
+            if existing is None:
+                return None, reason
+            hour, minute = existing.hour, existing.minute
+            if kind == schedule.KIND_ONCE:
+                date = schedule.coerce_day(item.date) if item.repeat == "once" else None
+                if date is None:
+                    return None, schedule.ASK_MISSING_ANCHOR
+        weekdays: tuple[int, ...] = ()
+        if kind == schedule.KIND_WEEKLY:
+            index = _weekly_index(recurrence) if recurrence else None
+            if index is not None:
+                weekdays = (index + 1,)
+            elif item.repeat == "weekly":
+                weekdays = tuple(day + 1 for day in tuple(item.weekdays))
+            if not weekdays:
+                return None, schedule.ASK_MISSING_ANCHOR
+        built = schedule.build_spec(kind, now=moment, hour=hour, minute=minute, date=date,
+                                    weekdays=weekdays or None)
+        if not built.ok:
+            return None, built.reason
+        anchor = schedule.parse_time_expression(request.text, now=request.anchor)
+        if anchor.ok:
+            if not specs_match(built.spec, anchor.spec):
+                return None, "time_conflict"
+        elif anchor.reason in _STRICT_REASONS:
+            return None, anchor.reason
+        return built, ""
+
+    def _modify(self, parsed: object, request: ParseRequest) -> IntakeOutcome:
+        item, reason = self._resolve_target(parsed.target, request)
+        if item is None:
+            return self._ask(request, _target_question(reason), reason)
+        moment = self._now()
+        changes: dict[str, object] = {}
+        subject = parsed.subject.strip() if isinstance(parsed.subject, str) else ""
+        if subject and subject != item.text:
+            changes["text"] = subject
+        spec = None
+        if parsed.time_rule or parsed.recurrence:
+            built, reason = self._modify_spec(item, parsed, request)
+            if reason:
+                question = QUESTION_TIME_CONFLICT if reason == "time_conflict" else reason_question(reason)
+                return self._ask(request, question, reason, reminder_id=item.id)
+            spec = built.spec if built is not None else None
+        if spec is not None:
+            fields = reminder_fields(spec, subject=changes.get("text", item.text),
+                                     start_date=moment.date().isoformat())
+            for key in ("date", "time", "repeat", "weekdays"):
+                changes[key] = fields[key]
+        recurring = spec.kind != schedule.KIND_ONCE if spec is not None else item.recurring
+        touched = bool(parsed.associated_words) or "text" in changes or "repeat" in changes
+        if touched:
+            if recurring:
+                changes["keywords"] = vocab.habit_keywords(changes.get("text", item.text),
+                                                           parsed.associated_words)
+            else:
+                changes["keywords"] = ()
+        if not changes:
+            return IntakeOutcome(STATUS_UPDATED, reminder=item,
+                                 feedback=f"提醒无需改动：{item.text}（{describe_reminder(item)}）")
+        try:
+            updated = self._store.update(item.id, **changes)
+        except Exception as exc:
+            logger.warning("routine_keeper: reminder not updated (%s)", type(exc).__name__)
+            return IntakeOutcome(STATUS_FAILED, reason="store_failed")
+        self._clear_pending()
+        self._notify(updated.id)
+        return IntakeOutcome(STATUS_UPDATED, reminder=updated,
+                             feedback=f"已更新提醒：{updated.text}（{describe_reminder(updated)}）")
+
+    def manage(self, action: object, target: object, *, request: object = None,
+               now: object = None) -> IntakeOutcome:
+        """确定性的暂停 / 恢复 / 删除 / 完成入口（解析结果与管理员命令共用）。"""
+        if action not in ("pause", "resume", "cancel", "complete"):
+            return IntakeOutcome(STATUS_REJECTED, reason="unknown_action")
+        item, reason = self._resolve_target(target, request)
+        if item is None:
+            question = _target_question(reason)
+            if request is None:
+                return IntakeOutcome(STATUS_REJECTED, feedback=question, question=question, reason=reason)
+            return self._ask(request, question, reason)
+        moment = self._now(now)
+        try:
+            if action == "pause":
+                updated = self._store.pause(item.id)
+            elif action == "resume":
+                updated = self._store.resume(item.id)
+            elif action == "cancel":
+                updated = self._store.delete(item.id)
+            else:
+                updated = self._store.complete(item.id, moment.date().isoformat())
+        except Exception as exc:
+            logger.warning("routine_keeper: reminder not managed (%s)", type(exc).__name__)
+            return IntakeOutcome(STATUS_FAILED, reason="store_failed")
+        self._clear_pending()
+        self._notify(item.id)
+        status, verb = {
+            "pause": (STATUS_PAUSED, "已暂停"),
+            "resume": (STATUS_RESUMED, "已恢复"),
+            "cancel": (STATUS_CANCELLED, "已删除"),
+            "complete": (STATUS_COMPLETED, "已标记完成"),
+        }[action]
+        return IntakeOutcome(status, reminder=updated, feedback=f"{verb}：{item.text}")
+
+    def manual_add(self, subject: object, *, time_rule: object, recurrence: object = "once",
+                   keywords: object = (), now: object = None) -> IntakeOutcome:
+        """确定性手动建卡入口（零模型）：管理员命令与单测直接复用。"""
+        if not isinstance(subject, str) or not subject.strip():
+            return IntakeOutcome(STATUS_REJECTED, reason="missing_subject",
+                                 feedback=QUESTION_UNPARSABLE, question=QUESTION_UNPARSABLE)
+        moment = self._now(now)
+        fields = spec_from_fields(time_rule, recurrence, now=moment)
+        if not fields.ok:
+            question = reason_question(fields.reason)
+            return IntakeOutcome(STATUS_REJECTED, reason=fields.reason, feedback=question,
+                                 question=question)
+        spec = fields.spec
+        words = (vocab.habit_keywords(subject, keywords)
+                 if spec.kind != schedule.KIND_ONCE else ())
+        try:
+            item = self._store.add(**reminder_fields(
+                spec, subject=subject.strip(), keywords=words,
+                start_date=moment.date().isoformat(),
+            ))
+        except Exception as exc:
+            logger.warning("routine_keeper: manual reminder not created (%s)", type(exc).__name__)
+            return IntakeOutcome(STATUS_FAILED, reason="store_failed")
+        self._clear_pending()
+        self._notify(item.id)
+        kind = "周期习惯" if item.recurring else "提醒"
+        return IntakeOutcome(STATUS_CREATED, reminder=item,
+                             feedback=f"已记下{kind}：{item.text}（{describe_reminder(item)}）")
+
+
+__all__ = (
+    "Intake",
+    "IntakeOutcome",
+    "MANAGEMENT_RULE_IDS",
+    "ParseRequest",
+    "QUESTION_TARGET_AMBIGUOUS",
+    "QUESTION_TARGET_MISSING",
+    "QUESTION_TIME_CONFLICT",
+    "QUESTION_UNPARSABLE",
+    "STATUS_ASK",
+    "STATUS_CANCELLED",
+    "STATUS_COMPLETED",
+    "STATUS_CREATED",
+    "STATUS_FAILED",
+    "STATUS_IGNORED",
+    "STATUS_PAUSED",
+    "STATUS_QUEUED",
+    "STATUS_REJECTED",
+    "STATUS_RESUMED",
+    "STATUS_UNAVAILABLE",
+    "STATUS_UPDATED",
+    "describe_reminder",
+    "reason_question",
+    "reminder_fields",
+    "spec_from_fields",
+    "specs_match",
+)
