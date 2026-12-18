@@ -34,6 +34,7 @@ import yaml
 from app.capabilities import MEDIA_DESCRIBE, MEDIA_OUT_IMAGE, MEDIA_OUT_TTS
 from app.commands import ModCommandRegistry
 from app.config import Config, ConfigError
+from app.deterministic_state import DeterministicState, c7e_enabled
 from app.host_turn import HOST_TURN_FAILED, HOST_TURN_REJECTED, HostTurnOutcome
 from app.llm import AgyCliClient, ChatClient
 from app.media import MediaLibrary
@@ -194,6 +195,44 @@ class ReadOnlyViewHandle:
     def _isolated(source: Callable[[], tuple]) -> tuple:
         """Immutable copy; a value that cannot be copied falls back to an empty tuple via call()."""
         return tuple(deepcopy(source()))
+
+
+class StateHandle:
+    """C7e：Mod 可选定义 ``bind_state(handle)``，保存句柄供后续钩子或任务使用。
+
+    开启 ``mod_host.enabled``，并在启动前将 ``app.deterministic_state.C7E_ENABLED``
+    设为 True；自定义配置对象可用布尔属性 ``c7e_enabled`` 覆盖（非 YAML 字段）。
+    Mod 自选命名空间、键和 JSON 值；``expires_at`` 是可选的 Unix 秒时间戳。
+    ``request_settlement()`` 仅表示是否排入后台，提交回调未就绪或窗口重复时返回 False。
+    """
+
+    __slots__ = ("_host", "_name", "_module", "_state")
+
+    def __init__(self, host: ModHost, name: str, module: ModuleType) -> None:
+        self._host = host
+        self._name = name
+        self._module = module
+        self._state = DeterministicState(host._config, clock=host._clock or time.time)
+
+    def _active(self) -> bool:
+        host = self._host
+        return (not host._state_closed and host._config.mod_host.enabled
+                and host._modules.get(self._name) is self._module)
+
+    def write_state(
+        self, namespace: str, key: str, value: object, *, expires_at: float | None = None,
+    ) -> bool:
+        with self._host._state_cache.lock:
+            if not self._active():
+                return False
+        return self._state.write_state(namespace, key, value, expires_at=expires_at)
+
+    def request_settlement(self) -> bool:
+        with self._host._state_cache.lock:
+            if not self._active():
+                return False
+            service = self._host._settlement_locked()
+        return service is not None and service.request_settlement()
 
 
 def _resolved_host_turn(status: str) -> Future:
@@ -587,6 +626,9 @@ class ModHost:
         self._capabilities: frozenset[str] = frozenset()
         self._state_cache = ModStateCache()  # bind_peer may read during initial loading
         self._state_closed = False
+        # The worker arrives after mod loading; capability reloads keep the same daily window.
+        self._settlement_backup: Callable[[], None] | None = None
+        self._daily_settlement = None
         self._delivering: set[str] = set()
         self._depth = 0
         self._command_state = ModCommandState(self._state_cache.lock)
@@ -1030,7 +1072,7 @@ class ModHost:
         """Inject the host handles a loaded mod declares; one failing bind never stops the next one.
 
         Isolate attribute lookup along with each hook: module-level __getattr__ may raise.
-        Order is fixed: static client, dynamic factory, view, peer, commands, rules.
+        Order is fixed: static client, dynamic factory, view, peer, commands, host turn, state, rules.
         """
         def bind_view() -> None:
             bind = getattr(module, "bind_view", None)
@@ -1066,6 +1108,7 @@ class ModHost:
         call(f"mods.{name}.bind_peer", bind_peer)
         call(f"mods.{name}.bind_commands", bind_commands)
         self._bind_host_turn(name, module)
+        self._bind_state(name, module)
         try:
             bind = vars(module).get("bind_rules")
             if callable(bind):
@@ -1108,6 +1151,39 @@ class ModHost:
             bind(HostTurnHandle(self, name, module))
         except (Exception, SystemExit):
             logger.error("mod_host: mods.%s.bind_host_turn failed", _label(name))
+
+    def _bind_state(self, name: str, module: ModuleType) -> None:
+        if not self._config.mod_host.enabled or not c7e_enabled(self._config):
+            return
+        try:
+            bind = vars(module).get("bind_state")
+            if callable(bind):
+                bind(StateHandle(self, name, module))
+        except (Exception, SystemExit):
+            logger.error("mod_host: mods.%s.bind_state failed", _label(name))
+
+    def bind_settlement_backup(self, commit_memory: Callable[[], None]) -> None:
+        """CLI/QQ 注册 worker._commit_memory；已注入的句柄无需重新绑定。"""
+        with self._state_cache.lock:
+            if (self._config.mod_host.enabled and c7e_enabled(self._config)
+                    and not self._state_closed and callable(commit_memory)):
+                self._settlement_backup = commit_memory
+
+    def _settlement_locked(self):
+        """Create once on first use, not when loading mods or binding the worker."""
+        if self._settlement_backup is None or not c7e_enabled(self._config):
+            return None
+        if self._daily_settlement is None:
+            try:
+                from app.daily_settlement import DailySettlement
+
+                self._daily_settlement = DailySettlement(
+                    self._config, commit_memory=self._settlement_backup, clock=self._clock or time.time,
+                )
+            except Exception:
+                logger.warning("mod_host: daily settlement unavailable")
+                return None
+        return self._daily_settlement
 
     def _bind_module_models(self, name: str, module: ModuleType) -> None:
         call(f"mods.{name}.bind_background_client", self._bind_static_client, name, module)
@@ -1333,7 +1409,7 @@ class ModHost:
     def close(self) -> None:
         """Revoke peer snapshots, commands and rules, including any in-flight build.
 
-        No log line and no IO: closing simply starts a fresh empty generation.
+        Drain any requested daily settlement outside the host lock before the store closes.
         """
         with self._state_cache.lock:
             # Retain lifecycle hooks, but switch the sampling registry to an empty generation.
@@ -1346,6 +1422,10 @@ class ModHost:
             self._backends._provided = {}
             self._media_bound.clear()
             self._media_loading = None
+            self._settlement_backup = None
+            settlement, self._daily_settlement = self._daily_settlement, None
+        if settlement is not None:
+            settlement.close()
 
     def peer_state(self, name: str) -> dict:
         """Deep copy of a loaded mod's latest exposed_state() snapshot; {} when there is none."""
