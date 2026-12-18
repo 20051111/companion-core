@@ -48,7 +48,7 @@ _TICK_SECONDS = 900.0
 #: 绑定规则时最多追加的个人事件名词条数（防止词表膨胀触发宿主上限）。
 _MAX_EVENT_KEYWORDS = 8
 
-#: 夜间复盘类 Mod（M8-B）回传事件名占位：本阶段**只声明挂载点，不实现、不订阅**。
+#: 旧版 digest_mount 的占位协议；真实完成事件由 digest_bridge 定义。
 DIGEST_FEEDBACK_EVENT = "life_calendar_digest_feedback"
 
 #: 夜间复盘类 Mod 提取提示词片段占位（纯常量文本，不含任何用户数据）。
@@ -68,6 +68,7 @@ __all__ = (
     "SPARK_EVENT",
     "USAGE",
     "bind_commands",
+    "bind_digest_card",
     "bind_peer",
     "bind_rules",
     "bind_view",
@@ -75,6 +76,7 @@ __all__ = (
     "dynamic_blocks",
     "exposed_state",
     "find_repo_root",
+    "on_event",
     "on_process_start",
     "on_process_stop",
     "on_rule_hits",
@@ -505,15 +507,42 @@ def exposed_state() -> dict:
 
 
 def digest_mount() -> dict:
-    """夜间复盘类 Mod（M8-B）的**纯挂载点**：只回提取提示词片段与回传事件名。
-
-    本阶段**不实现**提取、不订阅事件、不写死任何下游依赖；返回值为纯常量 dict，零 IO。
-    """
+    """保留旧版纯占位描述；实际挂卡使用 bind_digest_card。"""
     return {
         "extraction_hint": DIGEST_EXTRACTION_HINT,
         "feedback_event": DIGEST_FEEDBACK_EVENT,
         "implemented": False,
     }
+
+
+def bind_digest_card(register: object) -> bool:
+    """供外部装配方在激活后传入公开注册回调；宿主未提供该绑定时不自行发现。"""
+    if _runtime is None or not callable(register):
+        return False
+    try:
+        card = _module("digest_card").build_card()
+        if _module("digest_bridge").register_card(register, card):
+            return True
+        _warn("life_calendar: digest card rejected")
+    except Exception as exc:
+        _warn("life_calendar: digest registration failed (error=%s)", _type_name(exc))
+    return False
+
+
+def on_event(name: str, payload: dict) -> None:
+    """只消费夜间完成事件中可由当前窗口核验的个人日历动作。"""
+    runtime, view = _runtime, _view
+    if runtime is None or view is None or not isinstance(payload, dict):
+        return
+    try:
+        bridge = _module("digest_bridge")
+        if name != bridge.DIGEST_DONE:
+            return
+        actions = bridge.verified_actions(payload, MOD_NAME, view, _module("digest_card").normalize_actions)
+        if actions:
+            runtime.apply_digest_actions(actions)
+    except Exception as exc:
+        _warn("life_calendar: digest delivery failed (error=%s)", _type_name(exc))
 
 
 # --------------------------------------------------------------------------- 管理员命令
