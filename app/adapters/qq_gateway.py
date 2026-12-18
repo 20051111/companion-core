@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
+from app.capabilities import MEDIA_IN_AUDIO, MEDIA_IN_IMAGE, declared_capabilities
 from app.cli_chat import build_snapshot_service, format_evict, format_history, format_prompt, format_search, format_stats
 from app.commands import CommandRegistry, CommandSpec, build_default_registry
 from app.core import CoreError, is_meta_bubble, split_bubbles
@@ -60,7 +61,7 @@ class QQGateway:
         self._cfg = cfg
         self._sleep = sleep
         self._rng = rng if rng is not None else random.Random()
-        self._downloader = downloader if downloader is not None else self._default_downloader
+        self._downloader = downloader
         # C2a: QQ images are imported into the content-addressed library only while media is
         # enabled. A disabled config keeps the legacy URL-extension path, its ref shape and
         # the raw_logs byte sequence; nothing here touches the filesystem at construction.
@@ -164,11 +165,22 @@ class QQGateway:
         return self._last_heartbeat
 
     @staticmethod
-    def _default_downloader(url: str) -> bytes:
+    def _default_downloader(url: str, max_bytes: int) -> bytes:
         if urlsplit(url).scheme not in {"http", "https"}:
             raise ValueError("QQ image URL must use HTTP(S)")
         with urllib.request.urlopen(url, timeout=30) as response:
-            return response.read()
+            data = response.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError("QQ media exceeds download limit")
+        return data
+
+    def _download(self, url: str, max_bytes: int) -> bytes:
+        if self._downloader is None:
+            return self._default_downloader(url, max_bytes)
+        data = self._downloader(url)
+        if not isinstance(data, bytes):
+            raise TypeError("downloader must return bytes")
+        return data
 
     @staticmethod
     def _extension(url: str, data: bytes) -> str:
@@ -188,9 +200,7 @@ class QQGateway:
 
     def _save_image(self, url: str) -> str | None:
         try:
-            data = self._downloader(url)
-            if not isinstance(data, bytes):
-                raise TypeError("downloader must return bytes")
+            data = self._download(url, self._cfg.media.max_image_bytes)
             library = self._media_library if self._inbound_media else None
             if library is not None:
                 # MediaLibrary also accepts audio; reject it before importing a QQ image segment.
@@ -225,9 +235,7 @@ class QQGateway:
         if library is None:
             return None
         try:
-            data = self._downloader(url)
-            if not isinstance(data, bytes):
-                raise TypeError("downloader must return bytes")
+            data = self._download(url, self._cfg.media.max_audio_bytes)
             return library.import_qq_record(data)
         except Exception:
             # Downloader/library errors may contain the URL, its credentials, or an encoded payload.
@@ -254,16 +262,10 @@ class QQGateway:
     def _handle_media(self, message) -> tuple[list[str], str, bool]:
         """Return ``(media refs, face placeholder text, record degraded)`` for one message.
 
-        Image segments are downloaded and stored (library while media is enabled, legacy
-        path otherwise). With media enabled, a ``face`` segment becomes the shared text
-        placeholder: it is a QQ system emoticon ID, not an image file. With media disabled,
-        face segments are ignored as before.
+        Only declared inputs reach the library. QQ faces follow image capability but
+        contribute text only. With inbound media off, only legacy image downloads remain.
 
-        C2b: with media enabled a ``record`` (voice) segment is downloaded and handed to
-        ``MediaLibrary.import_qq_record``, which stores the untouched original and decides
-        readability by magic. With media disabled the segment is ignored entirely.
-
-        A ``record`` segment that yields no ref while media is enabled sets the third element:
+        A declared ``record`` segment that yields no ref sets the third element:
         the turn must still be submitted and the shared ``AUDIO_UNAVAILABLE_PLACEHOLDER`` must
         reach the model through the coordinator's ``media_note`` channel — never through
         ``raw_logs`` and never as a second placeholder. Exactly one desensitized WARNING is
@@ -274,6 +276,7 @@ class QQGateway:
         record_degraded = False
         if not isinstance(message, list):
             return media, "", record_degraded
+        capabilities = declared_capabilities(self._cfg) if self._inbound_media else frozenset()
         for segment in message:
             if not isinstance(segment, dict):
                 continue
@@ -281,15 +284,12 @@ class QQGateway:
             data = segment.get("data")
             if kind == "face":
                 if (
-                    self._inbound_media and self._media_library is not None
-                    and isinstance(data, dict) and "id" in data
+                    MEDIA_IN_IMAGE in capabilities and isinstance(data, dict) and "id" in data
                 ):
                     faces.append(QQ_FACE_PLACEHOLDER)
                 continue
             if kind == "record":
-                # C2b: a QQ voice segment is handled only while inbound media is enabled. The
-                # closed state ignores it entirely: no download, no file, no ref and no log line.
-                if not self._inbound_media or self._media_library is None:
+                if MEDIA_IN_AUDIO not in capabilities:
                     continue
                 url = data.get("url") if isinstance(data, dict) else None
                 if not isinstance(url, str) or not url:
@@ -305,6 +305,8 @@ class QQGateway:
                     record_degraded = True
                 continue
             if kind != "image" or not isinstance(data, dict):
+                continue
+            if self._inbound_media and MEDIA_IN_IMAGE not in capabilities:
                 continue
             url = data.get("url")
             if not isinstance(url, str) or not url:

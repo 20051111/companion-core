@@ -1,11 +1,11 @@
 """Offline C2b tests: the OneBot ``record`` (QQ voice) segment of the gateway adapter.
 
 Scope is ``app/adapters/qq_gateway.py`` only: no session audio routing (Stage 2), no LLM
-request bodies, no network, no embedding. Everything lives under ``tmp_path``, the downloader
-is always an injected stub and PyAV is always a controlled stub.
+request bodies, no network, no embedding. Everything lives under ``tmp_path``; the downloader
+or HTTP response is stubbed, and PyAV is always a controlled stub.
 
 Contract exercised here:
-* media enabled → a ``record`` segment is downloaded and handed to
+* media enabled and audio declared → a ``record`` segment is downloaded and handed to
   ``MediaLibrary.import_qq_record``; the ref stored in ``media_refs`` is the library's own
   reference, the index entry carries ``source='qq'`` and no URL / rkey / Base64 / data: trace;
 * the size is decided by the HTTP response bytes only — a lying ``file_size`` changes nothing;
@@ -15,7 +15,7 @@ Contract exercised here:
   segment: no ref, exactly one desensitized WARNING, a normal reply, and the shared
   ``AUDIO_UNAVAILABLE_PLACEHOLDER`` reaching the *request* text (never ``raw_logs``);
 * a pure voice message that degrades is still submitted — the turn is never swallowed;
-* media disabled → the ``record`` segment is ignored entirely (no download, no file, no ref,
+* media disabled or audio undeclared → the ``record`` segment is ignored (no download, no file, no ref,
   no log line).
 """
 
@@ -176,8 +176,8 @@ class FakeWS:
 def _enable_media(core):
     cfg = core.config
     return replace(
-        cfg, media=replace(cfg.media, enabled=True),
-        models=replace(cfg.models, main_chat_input=("image",)),
+        cfg, media=replace(cfg.media, enabled=True, input=("image", "audio")),
+        models=replace(cfg.models, main_chat_input=("image", "audio")),
     )
 
 
@@ -445,6 +445,85 @@ def test_pure_voice_message_that_degrades_is_still_submitted(make_core, attach, 
         tmp_path / "profiles" / "raw_logs.jsonl"
     ).read_text(encoding="utf-8")
     assert len(_gateway_warnings(caplog)) == 1
+
+
+@pytest.mark.parametrize("excluded_by", ["model", "media"])
+@pytest.mark.parametrize("has_url", [True, False], ids=["url", "missing-url"])
+def test_undeclared_audio_is_silent_for_pure_and_mixed_messages(
+    make_core, attach, tmp_path, caplog, excluded_by, has_url,
+):
+    core = make_core()
+    cfg = _enable_media(core)
+    if excluded_by == "model":
+        core.config = replace(cfg, models=replace(cfg.models, main_chat_input=("image",)))
+    else:
+        core.config = replace(cfg, media=replace(cfg.media, input=("image",)))
+    library = _library(tmp_path)
+    gateway, ws = attach(core, downloader=_unexpected, media_library=library)
+    event = _record_event("https://example.invalid/voice")
+    record = event["message"][1]
+    if not has_url:
+        record["data"].pop("url")
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=_GATEWAY_LOGGER):
+        _receive(gateway, {**event, "message": [record]})
+        _wait_for(gateway.coordinator.barrier)
+        assert not core.history() and not core.client.call_log and not ws.sent
+        _receive(gateway, event)
+        _wait_for(gateway.coordinator.barrier)
+
+    user, _ = core.history()
+    assert user.text == "听语音" and user.media_refs == ()
+    (call,) = core.client.call_log
+    assert AUDIO_UNAVAILABLE_PLACEHOLDER not in call[2]
+    assert _replies(ws) == ["ok"]
+    assert _gateway_records(caplog) == []
+    assert not library.index_path.exists()
+    assert not (library.memory_dir / "media").exists()
+
+
+@pytest.mark.parametrize("extra_bytes", [0, 1], ids=["at-limit", "over-limit"])
+def test_default_record_download_respects_audio_limit(
+    make_core, attach, tmp_path, fake_av, monkeypatch, caplog, extra_bytes,
+):
+    content = _wav()
+    limit = len(content) - extra_bytes
+    core = make_core()
+    cfg = _enable_media(core)
+    core.config = replace(cfg, media=replace(cfg.media, max_audio_bytes=limit))
+    library = _library(tmp_path, max_audio_bytes=limit)
+    url = "https://example.invalid/voice?rkey=" + "private-test-value"
+    reads = []
+
+    class Response(io.BytesIO):
+        def read(self, size=-1):
+            reads.append(size)
+            return super().read(size)
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda url, timeout: Response(content))
+    gateway, ws = attach(core, downloader=None, media_library=library)
+    event = _record_event(url)
+    event["message"] = event["message"][1:]
+    _receive(gateway, event)
+    _wait_for(gateway.coordinator.barrier)
+
+    assert reads and all(0 < size <= limit + 1 for size in reads)
+    assert _replies(ws) == ["ok"]
+    user = core.history()[0]
+    raw = (library.memory_dir / "raw_logs.jsonl").read_text(encoding="utf-8")
+    _assert_no_leak(raw + _gateway_text(caplog) + _index_text(library), extra=(url, "private-test-value"))
+    assert AUDIO_UNAVAILABLE_PLACEHOLDER not in raw
+    if extra_bytes:
+        assert user.text == "" and user.media_refs == ()
+        assert AUDIO_UNAVAILABLE_PLACEHOLDER in core.client.call_log[0][2]
+        assert _gateway_warnings(caplog)
+        assert not library.index_path.exists()
+        assert not (library.memory_dir / "media").exists()
+    else:
+        (ref,) = user.media_refs
+        assert _stored(library, ref) == content
+        assert library.lookup_many([ref])[ref].mime == "audio/wav"
 
 
 def test_media_disabled_ignores_record_segment_entirely(make_core, attach, tmp_path, caplog):

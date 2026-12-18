@@ -648,6 +648,84 @@ def _png_bytes():
             + chunk(b"IDAT", zlib.compress(bytes(20))) + chunk(b"IEND", b""))
 
 
+@pytest.mark.parametrize(("media_input", "model_input"), [
+    (("image", "audio"), ()),
+    (("image", "audio"), ("audio",)),
+    (("audio",), ("image", "audio")),
+], ids=["text-only-model", "audio-only-model", "audio-only-media"])
+def test_undeclared_images_and_faces_leave_no_trace(
+    make_core, attach, tmp_path, monkeypatch, caplog, media_input, model_input,
+):
+    core = make_core()
+    cfg = core.config
+    core.config = replace(
+        cfg, media=replace(cfg.media, enabled=True, inbound_enabled=True, input=media_input),
+        models=replace(cfg.models, main_chat_input=model_input),
+    )
+    library = _build_library(tmp_path)
+    monkeypatch.setattr(library, "import_bytes", _unexpected)
+    gateway, ws, _ = attach(core, downloader=_unexpected, media_library=library)
+    submit = Mock(wraps=gateway.coordinator.submit)
+    monkeypatch.setattr(gateway.coordinator, "submit", submit)
+    image = {"type": "image", "data": {"url": "https://example.invalid/photo.png"}}
+    face = {"type": "face", "data": {"id": "4"}}
+    caplog.set_level(logging.DEBUG, logger="app.adapters.qq_gateway")
+    caplog.clear()
+    for segment in (image, face):
+        _receive(gateway, dict(_event(), message=[segment]))
+    submit.assert_not_called()
+    assert core.history() == [] and core.client.calls == 0 and not ws.sent
+
+    event = _event(text="只留文字")
+    # Even a missing URL must be filtered before the gateway logs a diagnostic.
+    event["message"].extend([image, face, {"type": "image", "data": {}}])
+    _receive(gateway, event)
+    _wait_for(gateway.coordinator.barrier)
+    submit.assert_called_once_with("只留文字", None, media_note="")
+    user = core.history()[0]
+    assert user.text == "只留文字" and user.media_refs == ()
+    assert _replies(ws) == ["ok"]
+    assert not (tmp_path / "profiles" / "media").exists()
+    assert not [r for r in caplog.records if r.name == "app.adapters.qq_gateway"]
+
+
+@pytest.mark.parametrize("extra_bytes", [0, 1], ids=["at-limit", "over-limit"])
+def test_default_image_download_is_bounded(make_core, attach, monkeypatch, caplog, extra_bytes):
+    content = _png_bytes()
+    limit = len(content)
+    core = make_core()
+    cfg = _enable_media(core)
+    core.config = replace(cfg, media=replace(cfg.media, max_image_bytes=limit))
+    core.client = FakeClient(("ok",), capabilities={MEDIA_IN_IMAGE})
+    reads = []
+
+    class Response(io.BytesIO):
+        def read(self, size=-1):
+            reads.append(size)
+            return super().read(size)
+
+    response = Response(content + b"x" * extra_bytes)
+    monkeypatch.setattr("urllib.request.urlopen", Mock(return_value=response))
+    gateway, ws, _ = attach(core, downloader=None)
+    event = _event(text="看图")
+    event["message"].append({"type": "image", "data": {"url": "https://example.invalid/x.png"}})
+    _receive(gateway, event)
+    _wait_for(gateway.coordinator.barrier)
+
+    assert reads and all(0 < size <= limit + 1 for size in reads)
+    user = core.history()[0]
+    assert user.text == "看图" and _replies(ws) == ["ok"]
+    if extra_bytes:
+        assert user.media_refs == ()
+        assert not gateway.media_library.root.exists()
+        assert "failed to save QQ image" in caplog.text
+    else:
+        (path,) = user.media_refs
+        assert gateway.media_library.read_bytes(path) == content
+        (rich_call,) = core.client.rich_calls
+        assert rich_call[2] == ({"kind": "image", "data": content, "mime": "image/png"},)
+
+
 def test_media_enabled_imports_into_library_with_sanitized_index(make_core, attach, tmp_path):
     # Enabled state: QQ bytes go through MediaLibrary (sniff + sha256 dedupe + append-only index)
     # regardless of the URL extension; the ref is the canonical record.path and the index never
