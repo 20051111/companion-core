@@ -15,7 +15,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -27,8 +27,11 @@ import numpy as np
 import tiktoken
 
 from app.embedder import Embedder
+from app.hard_facts import HardFactStore
 from app.llm import NON_RETRYABLE_KINDS, ChatClient, LLMError
 from app.media_descriptions import render_purify_media_line
+from app.profile_queue import ProfileQueue
+from app.purify_v8 import ACTIVE_LIMIT, V8Batch, parse_batch, render_context, v8_enabled
 from app.rawlog import RawLog, RawLogError, RawMessage
 from app.retrieval import cosine
 from app.store import Store
@@ -180,10 +183,18 @@ class EvictResult:
     deferred: bool = False
 
 
+class _V8Stores:
+    """The two non-vector destinations must use the pager transaction's connection."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.hard_facts = HardFactStore(conn)
+        self.profiles = ProfileQueue(conn)
+
+
 @dataclass(frozen=True, slots=True)
 class _PurifyOutcome:
     ok: bool
-    facts: list[dict[str, Any]]
+    facts: list[dict[str, Any]] | V8Batch
     raw: str | None
     attempts: int
     last_error: str = ""
@@ -249,6 +260,7 @@ class MemoryPager:
         self._config = config
         self._clock = clock
         self._purify_instruction = purify_instruction
+        self._v8 = _V8Stores(store._require_open()) if v8_enabled(config) else None
         self._alert_callback = alert_callback
         self._probe = default_connectivity_probe if probe is None else probe
         self._sleep = time.sleep if sleep is None else sleep
@@ -521,7 +533,7 @@ class MemoryPager:
             cut_msg_id=messages[cut_index - 1].msg_id,
         )
 
-    def _purify(self, chunk: list[RawMessage]) -> tuple[list[dict[str, Any]], str | None] | None:
+    def _purify(self, chunk: list[RawMessage]) -> tuple[list[dict[str, Any]] | V8Batch, str | None] | None:
         outcome = self._purify_with_attempts(chunk)
         return (outcome.facts, outcome.raw) if outcome.ok else None
 
@@ -557,8 +569,65 @@ class MemoryPager:
                 lines.append(render_purify_media_line(ref, known.get(ref)))
         return "\n".join(lines)
 
+    def _validate_episode(self, item: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise ValueError("purification item must be an object")
+        channel = item.get("channel")
+        is_glossary = channel == "glossary"
+        fact = item.get("fact", "" if is_glossary else None)
+        category = item.get("category")
+        importance = item.get("importance")
+        if is_glossary:
+            if not isinstance(fact, str):
+                raise ValueError("glossary fact must be a string")
+        elif not isinstance(fact, str) or not fact.strip():
+            raise ValueError("fact must be a non-empty string")
+        if any(0xD800 <= ord(char) <= 0xDFFF for char in fact):
+            raise ValueError(f"fact contains lone surrogate: {fact!r}")
+        checked_fact = _REDATED_FACT.sub("", fact).strip()
+        if not is_glossary and not checked_fact:
+            raise ValueError("fact must contain text after its date prefix")
+        if _ASSISTANT_SPEECH.search(checked_fact) or _ASSISTANT_SUBJECT.search(checked_fact):
+            raise ValueError(f"assistant speech in fact: {checked_fact}")
+        if category not in self._config.pager.categories:
+            raise ValueError("invalid fact category")
+        if isinstance(importance, bool) or not isinstance(importance, int) or not 1 <= importance <= 5:
+            raise ValueError("importance must be an integer from 1 to 5")
+        if channel not in ("event", "glossary"):
+            raise ValueError(f"invalid channel: {channel!r}")
+        ts_raw = item.get("ts", "")
+        if is_glossary or not isinstance(ts_raw, str):
+            ts_raw = ""
+        entry = {
+            "channel": channel, "fact": fact if is_glossary else checked_fact,
+            "category": category, "importance": importance, "ts": ts_raw,
+        }
+        if is_glossary:
+            term, aliases, definition = item.get("term"), item.get("aliases"), item.get("definition")
+            if not isinstance(term, str) or not term.strip():
+                raise ValueError("glossary term must be a non-empty string")
+            if not isinstance(definition, str) or not definition.strip():
+                raise ValueError("glossary definition must be a non-empty string")
+            if not isinstance(aliases, list) or any(
+                not isinstance(alias, str) or not alias.strip() for alias in aliases
+            ):
+                raise ValueError("glossary aliases must be a list of non-empty strings")
+            for field, values in (("term", (term,)), ("definition", (definition,)), ("aliases", aliases)):
+                if any(0xD800 <= ord(char) <= 0xDFFF for value in values for char in value):
+                    raise ValueError(f"glossary {field} contains lone surrogate")
+            entry.update(term=term, aliases=list(dict.fromkeys(aliases)), definition=definition)
+        return entry
+
     def _purify_with_attempts(self, chunk: list[RawMessage]) -> _PurifyOutcome:
         serialized = self._purify_material(chunk)
+        context = None
+        if self._v8 is not None:
+            # Freeze both the prompt and its ID allowlist across all attempts for this chunk.
+            context = render_context(
+                self._v8.hard_facts.list_active(limit=ACTIVE_LIMIT),
+                now=datetime.fromtimestamp(self._clock(), _zone(self._config.timezone)),
+            )
+            serialized = f"{context.text}\n\n{serialized}"
         backend = self._config.purify_backend
         self._last_purify_raw = self._last_purify_error = None
         for attempt in range(1, backend.max_attempts + 1):
@@ -572,55 +641,14 @@ class MemoryPager:
                 parsed = json.loads(response)
                 if not isinstance(parsed, list):
                     raise ValueError("purification response must be a JSON array")
-                normalized: list[dict[str, Any]] = []
-                for item in parsed:
-                    if not isinstance(item, dict):
-                        raise ValueError("purification item must be an object")
-                    channel = item.get("channel")
-                    is_glossary = channel == "glossary"
-                    fact = item.get("fact", "" if is_glossary else None)
-                    category = item.get("category")
-                    importance = item.get("importance")
-                    if is_glossary:
-                        if not isinstance(fact, str):
-                            raise ValueError("glossary fact must be a string")
-                    elif not isinstance(fact, str) or not fact.strip():
-                        raise ValueError("fact must be a non-empty string")
-                    if any(0xD800 <= ord(char) <= 0xDFFF for char in fact):
-                        raise ValueError(f"fact contains lone surrogate: {fact!r}")
-                    checked_fact = _REDATED_FACT.sub("", fact).strip()
-                    if not is_glossary and not checked_fact:
-                        raise ValueError("fact must contain text after its date prefix")
-                    if _ASSISTANT_SPEECH.search(checked_fact) or _ASSISTANT_SUBJECT.search(checked_fact):
-                        raise ValueError(f"assistant speech in fact: {checked_fact}")
-                    if category not in self._config.pager.categories:
-                        raise ValueError("invalid fact category")
-                    if isinstance(importance, bool) or not isinstance(importance, int) or not 1 <= importance <= 5:
-                        raise ValueError("importance must be an integer from 1 to 5")
-                    if channel not in ("event", "glossary"):
-                        raise ValueError(f"invalid channel: {channel!r}")
-                    ts_raw = item.get("ts", "")
-                    if is_glossary or not isinstance(ts_raw, str):
-                        ts_raw = ""
-                    entry = {
-                        "channel": channel, "fact": fact if is_glossary else checked_fact,
-                        "category": category, "importance": importance, "ts": ts_raw,
-                    }
-                    if is_glossary:
-                        term, aliases, definition = item.get("term"), item.get("aliases"), item.get("definition")
-                        if not isinstance(term, str) or not term.strip():
-                            raise ValueError("glossary term must be a non-empty string")
-                        if not isinstance(definition, str) or not definition.strip():
-                            raise ValueError("glossary definition must be a non-empty string")
-                        if not isinstance(aliases, list) or any(
-                            not isinstance(alias, str) or not alias.strip() for alias in aliases
-                        ):
-                            raise ValueError("glossary aliases must be a list of non-empty strings")
-                        for field, values in (("term", (term,)), ("definition", (definition,)), ("aliases", aliases)):
-                            if any(0xD800 <= ord(char) <= 0xDFFF for value in values for char in value):
-                                raise ValueError(f"glossary {field} contains lone surrogate")
-                        entry.update(term=term, aliases=list(dict.fromkeys(aliases)), definition=definition)
-                    normalized.append(entry)
+                if context is None:
+                    normalized = [self._validate_episode(item) for item in parsed]
+                else:
+                    normalized = parse_batch(
+                        parsed, active_ids=context.active_ids,
+                        source_msg_ids=[message.msg_id for message in chunk],
+                        validate_episode=self._validate_episode,
+                    )
                 self._last_purify_raw = response
                 self._last_purify_error = None
                 outcome = _PurifyOutcome(True, normalized, response, attempt)
@@ -643,6 +671,12 @@ class MemoryPager:
         else:
             raise PagerError("purification max_attempts must be positive")
 
+        if context is not None:
+            # Successful routes are counted only after the transaction commits.
+            if not outcome.ok:
+                self._log_v8_dispatch(outcome)
+            return outcome
+
         event_count = sum(fact["channel"] == "event" for fact in outcome.facts)
         log_summary = logger.info if outcome.ok else logger.warning
         log_summary(
@@ -652,13 +686,33 @@ class MemoryPager:
         )
         return outcome
 
+    @staticmethod
+    def _log_v8_dispatch(outcome: _PurifyOutcome, *, blocked: bool = False) -> None:
+        counts = outcome.facts.counts if isinstance(outcome.facts, V8Batch) and not blocked else {}
+        log = logger.info if outcome.ok else logger.warning
+        log(
+            "memory purification v8: hard_fact=%d profile=%d episode=%d defer=%d attempts=%d blocked=%s",
+            counts.get("hard_fact", 0), counts.get("profile", 0), counts.get("episode", 0),
+            int(not outcome.ok), outcome.attempts, blocked,
+        )
+
     def _scan_outcome(self, outcome: _PurifyOutcome) -> str | None:
         checker = self._redline
         if checker is None or not outcome.ok:
             return None
         if outcome.raw is not None and (rule := checker(outcome.raw)) is not None:
             return rule
-        for fact in outcome.facts:
+        facts = outcome.facts
+        if isinstance(facts, V8Batch):
+            for hard in facts.hard_facts:
+                if "text" in hard and (rule := checker(hard["text"])) is not None:
+                    return rule
+            for delta in facts.profiles:
+                for text in (delta.entry, delta.previous):
+                    if text is not None and (rule := checker(text)) is not None:
+                        return rule
+            facts = facts.episodes
+        for fact in facts:
             for field in ("fact", "term", "definition"):
                 if field in fact and (rule := checker(fact[field])) is not None:
                     return rule
@@ -904,12 +958,16 @@ class MemoryPager:
             raise PagerError("store is closed")
         if (rule := self._scan_outcome(outcome)) is not None:
             self._backfill_redline(entry.path, rule, drained=True)
+            if self._v8 is not None:
+                self._log_v8_dispatch(outcome, blocked=True)
             return True
         # The timer may run during a turn. Do not share that turn's SQLite
         # transaction (e.g. Store.mark_accessed could otherwise commit it early).
         with closing(sqlite3.connect(self._store.path)) as conn:
             with self._transaction(conn, begin="BEGIN IMMEDIATE"):
-                _, _, fact_records = self._store_facts(conn, outcome.facts, self._fact_ts(chunk))
+                _, _, fact_records = self._dispatch_facts(conn, outcome.facts, chunk)
+        if self._v8 is not None:
+            self._log_v8_dispatch(outcome)
         self._backfill(
             entry.path, purify_raw=outcome.raw, facts=fact_records, purify_error=None,
             extra={"pending": False, "drained_at": self._clock()},
@@ -1007,7 +1065,7 @@ class MemoryPager:
             raise PagerError("store is closed")
         with self._transaction(conn):
             if outcome.ok and rule is None:
-                inserted, updated, fact_records = self._store_facts(conn, outcome.facts, self._fact_ts(chunk))
+                inserted, updated, fact_records = self._dispatch_facts(conn, outcome.facts, chunk)
             conn.execute(
                 "INSERT OR REPLACE INTO system_state (key, value) VALUES ('active_cursor_id', ?)",
                 (str(cut.cut_msg_id),),
@@ -1016,6 +1074,8 @@ class MemoryPager:
         if not outcome.ok:
             self._check_pending_alert()
             return EvictResult(cut, len(chunk), (), (), False, "deferred", str(backup_path), deferred=True)
+        if self._v8 is not None:
+            self._log_v8_dispatch(outcome, blocked=rule is not None)
         if rule is not None:
             return EvictResult(cut, len(chunk), (), (), False, "redline_blocked", str(backup_path))
 
@@ -1134,6 +1194,39 @@ class MemoryPager:
             (*values, fact_ts, fact_ts, identifier),
         )
         return identifier, text, "insert"
+
+    def _dispatch_facts(
+        self, conn: sqlite3.Connection, facts: list[dict[str, Any]] | V8Batch, chunk: list[RawMessage],
+    ) -> tuple[list[str], list[str], list[dict[str, Any]]]:
+        """Write a validated batch inside the caller's cursor or pending-drain transaction."""
+        if not isinstance(facts, V8Batch):
+            return self._store_facts(conn, facts, self._fact_ts(chunk))
+
+        # A pending drain owns a separate connection; never write through the foreground store there.
+        stores = self._v8 if conn is self._store._conn else _V8Stores(conn)
+        assert stores is not None
+        now = self._clock()
+        records = []
+        for hard in facts.hard_facts:
+            fields = hard.copy()
+            action = fields.pop("action")
+            if action == "upsert":
+                saved = stores.hard_facts.upsert(**fields, now=now)
+            else:  # parse_batch allows only upsert and invalidate.
+                saved = stores.hard_facts.invalidate(fields["fact_id"], now=now)
+            records.append({"route": "hard_fact", **hard, "fact_id": saved.fact_id})
+        if facts.profiles:
+            stores.profiles.enqueue(
+                facts.profiles, source_msg_ids=[message.msg_id for message in chunk], created_at=now,
+            )
+            records.extend({"route": "profile", **asdict(delta)} for delta in facts.profiles)
+
+        # EvictResult IDs still refer exclusively to the vector store.
+        if not facts.episodes:
+            return [], [], records
+        inserted, updated, episodes = self._store_facts(conn, facts.episodes, self._fact_ts(chunk))
+        records.extend({"route": "episode", **record} for record in episodes)
+        return inserted, updated, records
 
     def _store_facts(
         self, conn: sqlite3.Connection, facts: list[dict[str, Any]], fact_ts: int,
