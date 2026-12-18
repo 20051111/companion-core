@@ -240,6 +240,29 @@ def test_tomorrow_morning_creates_listed_once_reminder(box):
     assert "背单词" in box.command("list")
 
 
+def test_repeated_entrustment_and_admin_add_share_original_card(box):
+    box.mount()
+    when = "2026-03-12T09:00:00"
+    for msg_id in (1, 2):
+        turn = box.begin("明天早上九点提醒我背单词", msg_id)
+        box.worker.create("背单词", when)
+        box.finish(turn)
+        assert "未归档 1 条" in box.command("status")
+        assert "#1 [启用] 单次 2026-03-12 09:00 背单词" in box.command("list")
+
+    box.command(f"add 背单词 {when}")
+    host = box.mount()
+    assert host.peer_state(NAME)["active_once_count"] == 1
+    assert "未归档 1 条（单次 1 / 周期 0）" in box.command("status")
+    assert box.command("list").count("背单词") == 1
+    saved = yaml.safe_load((box.data / "reminders.yaml").read_text(encoding="utf-8"))
+    assert set(saved) == {"next_id", "reminders", "pending"}
+    assert saved["next_id"] == 2 and saved["pending"] is None
+    row, = saved["reminders"]
+    assert (row["id"], row["text"], row["repeat"], row["date"], row["time"]) == (
+        "1", "背单词", "once", "2026-03-12", "09:00")
+
+
 def test_tomorrow_bare_hour_asks_despite_model_guess(box, caplog):
     host = box.mount()
     turn = box.begin("明天九点提醒我背单词")
@@ -290,6 +313,55 @@ def test_late_clarification_survives_restart_and_midnight_without_rule_hit(box):
     assert "待澄清托付：无" in box.command("status")
     assert host.peer_state(NAME)["active_once_count"] == 1
     assert not box.worker.jobs and len(box.requests) == 1
+
+
+def test_sent_question_survives_conflicting_parse_until_real_answer(box):
+    box.mount()
+    first = "想让我哪天提醒？"
+    other = "想让我几点提醒？"
+
+    def ask(question):
+        box.worker.run("parse", {
+            "operation": "create", "target": "", "subject": "背单词",
+            "time_rule": "", "recurrence": "none", "associated_words": [],
+            "clarification": question,
+        })
+
+    box.finish(box.begin("早上九点提醒我背单词"))
+    ask(first)
+    box.tick()
+    (_, brief, scene, receipt), = box.requests
+    assert scene == "routine_keeper_feedback" and first in brief
+    receipt.set_result(HostTurnOutcome("ok"))
+    path = box.data / "reminders.yaml"
+    original = yaml.safe_load(path.read_text(encoding="utf-8"))["pending"]
+    assert original["question"] == first
+
+    for msg_id, text in ((2, "我想想"), (3, "明天下午三点提醒我关火")):
+        box.now += timedelta(minutes=1)
+        turn = box.begin(text, msg_id)
+        if msg_id == 2:
+            ask(other)
+        else:
+            box.worker.create("关火", "2026-03-12T15:00:00")
+        feedback = "".join(box.finish(turn))
+        assert other not in feedback and "已记下" not in feedback
+        box.tick()
+        assert len(box.requests) == 1
+        assert first in box.command("list")
+        saved = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert saved["pending"] == original and saved["reminders"] == []
+
+    host = box.mount()
+    assert "待澄清托付：有" in box.command("status")
+    assert first in box.command("list")
+    answer = box.begin("明天", 4)
+    box.worker.create("背单词", "2026-03-12T09:00:00")
+    confirmed, = box.finish(answer)
+    assert "已记下提醒：背单词" in confirmed and "2026-03-12 09:00" in confirmed
+    assert "待澄清托付：无" in box.command("status")
+    assert host.peer_state(NAME)["active_once_count"] == 1
+    assert "关火" not in box.command("list")
 
 
 def test_worker_disabled_never_promises_success(box):
