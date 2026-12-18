@@ -331,7 +331,10 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
             minimum = 1
         if value < minimum:
             raise ConfigError(f"{path}: must be at least {minimum}")
-        maximum = {"media.max_audio_seconds": 600, "media.history_turns": 10}.get(path)
+        maximum = {
+            "media.max_audio_seconds": 600,
+            "media.history_turns": 10,
+        }.get(path)
         if maximum is not None and value > maximum:
             raise ConfigError(f"{path}: must be at most {maximum}")
         return value

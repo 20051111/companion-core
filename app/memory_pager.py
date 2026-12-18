@@ -36,6 +36,9 @@ from app.store import Store
 logger = logging.getLogger(__name__)
 
 PENDING_ALERT_COUNT = 5
+# C6d②：可选按龄期清扫的模块级默认阈值（不落配置，缺省即关闭）。
+HYGIENE_EXPIRE_DAYS = 180
+HYGIENE_MAX_IMPORTANCE = 3
 PENDING_ALERT_AGE_SECONDS = 24 * 3600
 PURIFY_DRAIN_INTERVAL_SECONDS = 600
 PROBE_TIMEOUT_SECONDS = 10.0
@@ -1017,7 +1020,63 @@ class MemoryPager:
             return EvictResult(cut, len(chunk), (), (), False, "redline_blocked", str(backup_path))
 
         self._backfill(backup_path, purify_raw=outcome.raw, facts=fact_records, purify_error=None)
+        self._archive_expired_safely()
         return EvictResult(cut, len(chunk), tuple(inserted), tuple(updated), False, "ok", str(backup_path))
+
+    def archive_expired(
+        self,
+        *,
+        enabled: bool = False,
+        expire_days: int = HYGIENE_EXPIRE_DAYS,
+        max_importance: int = HYGIENE_MAX_IMPORTANCE,
+    ) -> tuple[str, ...]:
+        """Archive stale low-importance event memories; a no-op unless explicitly enabled.
+
+        C6d②. The sweep is opt-in and driven purely by explicit arguments: with
+        ``enabled=False`` (the default) this returns immediately — no SQL, no write,
+        no log line — so the closed state stays byte-identical and no configuration
+        field is involved. When enabled, rows that are still active, of channel
+        ``event``, no more important than ``max_importance`` and last accessed before
+        ``now - expire_days`` are archived in one store transaction.
+        """
+        if enabled is not True:
+            return ()
+        if getattr(self._store, "closed", False):
+            return ()
+        if isinstance(expire_days, bool) or not isinstance(expire_days, int) or expire_days < 1:
+            logger.warning("expired memory archive skipped: invalid expire_days %r", expire_days)
+            return ()
+        if isinstance(max_importance, bool) or not isinstance(max_importance, int) or not 0 <= max_importance <= 5:
+            logger.warning("expired memory archive skipped: invalid max_importance %r", max_importance)
+            return ()
+        cutoff = self._clock() - expire_days * 86400
+        conn = self._store._conn
+        if conn is None:
+            return ()
+        try:
+            identifiers = [
+                row[0] for row in conn.execute(
+                    "SELECT m.id FROM memories AS m LEFT JOIN memory_archive AS a ON a.memory_id = m.id "
+                    "WHERE a.memory_id IS NULL AND m.channel = 'event' "
+                    "AND m.last_accessed < ? AND m.importance <= ? ORDER BY m.created_at ASC, m.id ASC",
+                    (cutoff, max_importance),
+                )
+            ]
+            if not identifiers:
+                return ()
+            self._store.archive_memories(identifiers, reason="expired")
+        except Exception as exc:
+            logger.warning("expired memory archive skipped: %s", exc)
+            return ()
+        logger.info("archived %d expired memories", len(identifiers))
+        return tuple(identifiers)
+
+    def _archive_expired_safely(self) -> None:
+        """Run the optional hygiene sweep after a successful purification."""
+        try:
+            self.archive_expired()
+        except Exception as exc:  # never let hygiene break paging
+            logger.warning("expired memory archive failed: %s", exc)
 
     @staticmethod
     @contextmanager
@@ -1052,7 +1111,10 @@ class MemoryPager:
         threshold = max(pager.glossary_upsert_threshold, pager.glossary_upsert_cross_term_threshold)
         # Read the current rows for each glossary item so later items can cover earlier ones.
         existing = conn.execute(
-            "SELECT id, term, embedding FROM memories WHERE channel = 'glossary' ORDER BY created_at ASC, id ASC"
+            "SELECT m.id, m.term, m.embedding FROM memories AS m "
+            "LEFT JOIN memory_archive AS a ON a.memory_id = m.id "
+            "WHERE m.channel = 'glossary' AND a.memory_id IS NULL "
+            "ORDER BY m.created_at ASC, m.id ASC"
         )
         for identifier, stored_term, embedding in existing:
             same_term = stored_term is not None and stored_term.strip().casefold() == term_key
@@ -1102,7 +1164,10 @@ class MemoryPager:
             text = self._stamp_date(fact["fact"], fact_ts)
             vector = np.asarray(self._embedder.embed([text])[0], dtype=np.float32)
             existing = conn.execute(
-                "SELECT id, embedding FROM memories WHERE channel = 'event' ORDER BY created_at ASC, id ASC"
+                "SELECT m.id, m.embedding FROM memories AS m "
+                "LEFT JOIN memory_archive AS a ON a.memory_id = m.id "
+                "WHERE m.channel = 'event' AND a.memory_id IS NULL "
+                "ORDER BY m.created_at ASC, m.id ASC"
             ).fetchall()
             best_id = None
             best_similarity = 0.0

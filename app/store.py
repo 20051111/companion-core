@@ -38,6 +38,8 @@ class Memory:
     ts: int | None = None
     aliases: str = "[]"
     term: str | None = None
+    archived_at: int | None = None
+    archive_reason: str | None = None
 
 
 _MEMORY_CHANNEL_COLUMNS = (
@@ -49,6 +51,8 @@ _MEMORY_CHANNEL_COLUMNS = (
 )
 _MEMORY_CHANNEL_SCHEMA = ",\n    ".join(_MEMORY_CHANNEL_COLUMNS)
 
+# C6d②：过期/失效记忆归档。归档标记存旁挂表，memories 表结构与基线逐列一致
+# （老库可读、老数据无旁挂行 = 未归档），读路径经 LEFT JOIN 填充 Memory.archived_at。
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS system_state (
     key TEXT PRIMARY KEY,
@@ -65,7 +69,17 @@ CREATE TABLE IF NOT EXISTS memories (
     access_count INTEGER DEFAULT 0,
     {_MEMORY_CHANNEL_SCHEMA}
 );
+CREATE TABLE IF NOT EXISTS memory_archive (
+    memory_id TEXT PRIMARY KEY,
+    archived_at INTEGER NOT NULL,
+    archive_reason TEXT
+);
 """
+
+_MEMORY_SELECT = (
+    "SELECT m.*, a.archived_at AS archived_at, a.archive_reason AS archive_reason "
+    "FROM memories AS m LEFT JOIN memory_archive AS a ON a.memory_id = m.id"
+)
 
 _FTS_CREATE = """
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts
@@ -197,6 +211,7 @@ class Store:
         return vector
 
     def _row_to_memory(self, row: sqlite3.Row) -> Memory:
+        columns = set(row.keys())
         return Memory(
             id=row["id"], fact_text=row["fact_text"],
             embedding=np.frombuffer(row["embedding"], dtype=np.float32).copy(),
@@ -205,6 +220,8 @@ class Store:
             access_count=row["access_count"],
             channel=row["channel"], chunk_id=row["chunk_id"],
             ts=row["ts"], aliases=row["aliases"], term=row["term"],
+            archived_at=row["archived_at"] if "archived_at" in columns else None,
+            archive_reason=row["archive_reason"] if "archive_reason" in columns else None,
         )
 
     def insert(
@@ -249,12 +266,76 @@ class Store:
         return identifier
 
     def get(self, memory_id: str) -> Memory | None:
-        row = self._require_open().execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+        row = self._require_open().execute(
+            f"{_MEMORY_SELECT} WHERE m.id = ?", (memory_id,)
+        ).fetchone()
         return None if row is None else self._row_to_memory(row)
 
     def all_memories(self) -> list[Memory]:
-        rows = self._require_open().execute("SELECT * FROM memories ORDER BY created_at ASC, id ASC").fetchall()
+        rows = self._require_open().execute(
+            f"{_MEMORY_SELECT} ORDER BY m.created_at ASC, m.id ASC"
+        ).fetchall()
         return [self._row_to_memory(row) for row in rows]
+
+    def active_memories(self) -> list[Memory]:
+        """Return only non-archived rows, ordered exactly like :meth:`all_memories`."""
+        rows = self._require_open().execute(
+            f"{_MEMORY_SELECT} WHERE a.memory_id IS NULL ORDER BY m.created_at ASC, m.id ASC"
+        ).fetchall()
+        return [self._row_to_memory(row) for row in rows]
+
+    @staticmethod
+    def _validated_ids(memory_ids: Sequence[str]) -> list[str]:
+        if isinstance(memory_ids, (str, bytes)) or not isinstance(memory_ids, Sequence):
+            raise StoreError("memory_ids must be a non-empty sequence of strings")
+        identifiers = list(memory_ids)
+        if not identifiers:
+            raise StoreError("memory_ids must be a non-empty sequence of strings")
+        for memory_id in identifiers:
+            if not isinstance(memory_id, str) or not memory_id:
+                raise StoreError("memory_ids must contain non-empty strings")
+        return identifiers
+
+    def archive_memories(
+        self,
+        memory_ids: Sequence[str],
+        *,
+        archived_at: int | None = None,
+        reason: str | None = None,
+    ) -> None:
+        """Mark rows archived in one transaction; archived rows leave recall and dedup scans."""
+        identifiers = self._validated_ids(memory_ids)
+        timestamp = self._clock() if archived_at is None else archived_at
+        if isinstance(timestamp, bool) or not isinstance(timestamp, int):
+            raise StoreError("archived_at must be an integer")
+        if reason is not None and not isinstance(reason, str):
+            raise StoreError("reason must be a string or None")
+        conn = self._require_open()
+        try:
+            with conn:
+                for memory_id in identifiers:
+                    if conn.execute("SELECT 1 FROM memories WHERE id = ?", (memory_id,)).fetchone() is None:
+                        raise StoreError(f"memory not found: {memory_id}")
+                    conn.execute(
+                        "INSERT OR REPLACE INTO memory_archive (memory_id, archived_at, archive_reason) "
+                        "VALUES (?, ?, ?)",
+                        (memory_id, timestamp, reason),
+                    )
+        except sqlite3.Error as exc:
+            raise StoreError(f"cannot archive memories: {exc}") from exc
+
+    def restore_memories(self, memory_ids: Sequence[str]) -> None:
+        """Clear archive marks in one transaction."""
+        identifiers = self._validated_ids(memory_ids)
+        conn = self._require_open()
+        try:
+            with conn:
+                for memory_id in identifiers:
+                    if conn.execute("SELECT 1 FROM memories WHERE id = ?", (memory_id,)).fetchone() is None:
+                        raise StoreError(f"memory not found: {memory_id}")
+                    conn.execute("DELETE FROM memory_archive WHERE memory_id = ?", (memory_id,))
+        except sqlite3.Error as exc:
+            raise StoreError(f"cannot restore memories: {exc}") from exc
 
     def count(self) -> int:
         row = self._require_open().execute("SELECT COUNT(*) FROM memories").fetchone()
@@ -300,6 +381,7 @@ class Store:
         conn = self._require_open()
         try:
             conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+            conn.execute("DELETE FROM memory_archive WHERE memory_id = ?", (memory_id,))
             conn.commit()
         except sqlite3.Error as exc:
             conn.rollback()
