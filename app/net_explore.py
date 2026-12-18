@@ -42,6 +42,7 @@ import json
 import math
 import re
 import socket
+import ssl
 import threading
 import time
 from collections import deque
@@ -749,6 +750,21 @@ class _NoRedirectHandler(urllib_request.HTTPRedirectHandler):
         return None
 
 
+def _build_ssl_context() -> ssl.SSLContext:
+    """构建 HTTPS 校验上下文：系统/环境变量缺失 CA 路径时自动回退到 certifi。"""
+    paths = ssl.get_default_verify_paths()
+    if paths.cafile is None and paths.capath is None:
+        try:
+            import certifi
+
+            cafile = certifi.where()
+            if cafile:
+                return ssl.create_default_context(cafile=cafile)
+        except Exception:
+            pass
+    return ssl.create_default_context()
+
+
 def fetch_url_body(
     url: str,
     *,
@@ -762,7 +778,10 @@ def fetch_url_body(
         return ""
     timeout = max(1.0, min(float(timeout_seconds), float(MAX_TIMEOUT_SECONDS)))
     http_opener = (
-        urllib_request.build_opener(_NoRedirectHandler())
+        urllib_request.build_opener(
+            _NoRedirectHandler(),
+            urllib_request.HTTPSHandler(context=_build_ssl_context()),
+        )
         if opener is None
         else opener
     )
