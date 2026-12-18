@@ -605,15 +605,12 @@ class MemoryPager:
             "category": category, "importance": importance, "ts": ts_raw,
         }
         if is_glossary:
-            term, aliases, definition = item.get("term"), item.get("aliases"), item.get("definition")
+            term, definition = item.get("term"), item.get("definition")
             if not isinstance(term, str) or not term.strip():
                 raise ValueError("glossary term must be a non-empty string")
             if not isinstance(definition, str) or not definition.strip():
                 raise ValueError("glossary definition must be a non-empty string")
-            # v0.3 A3：aliases 缺失或显式为 None 时按空列表处理，不再整批 defer；
-            # 其余非法形态（非 list、含非字符串、含空串/空白）仍按违规走 defer 链路。
-            if aliases is None:
-                aliases = []
+            aliases = item.get("aliases", [])
             if not isinstance(aliases, list) or any(
                 not isinstance(alias, str) or not alias.strip() for alias in aliases
             ):
