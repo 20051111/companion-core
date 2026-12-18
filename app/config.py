@@ -184,6 +184,10 @@ class ModHostCfg:
     host_turn_enabled: bool = True
     admin_commands_enabled: bool = True
     host_turn_timeout_seconds: float = 0.0
+    # Opt-in switch for the explicit URL body reading mode (C6c) and the URL read-aloud request
+    # hook. Default false keeps the existing search semantics and the media-only read-aloud path
+    # byte-identical; it never affects ordinary retrieval or media handling.
+    url_body_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)

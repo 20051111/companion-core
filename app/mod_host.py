@@ -54,6 +54,9 @@ _last_bg_warning: dict[str, float] = {}
 # mod label plus one of these tokens - never a query, a URL, an exception body or a traceback.
 _NET_REASONS = frozenset({"module", "backend", "config", "schema", "construct", "callback", "submit", "bind"})
 _NET_WARNING_INTERVAL = 600.0
+# Match the coordinator's per-batch URL tokens and C3 read limit before queue submission.
+_URL_TOKEN = re.compile(r"""(?<![a-z0-9_])https?://[^\s<>"'`，。！？；、“”‘’（）【】]+""", re.I)
+_MAX_DELEGATE_URLS = 4
 _last_net_warning: dict[tuple[str, str], float] = {}
 _MISSING_VALIDATOR = object()
 _schema_validator: object = _MISSING_VALIDATOR
@@ -645,6 +648,7 @@ class ModHost:
         # CC-08: created lazily on the first approved exploration; a closed or unapproved host
         # never constructs it (no import, no directory, no file, no thread, no log).
         self._net_limiter: object | None = None
+        self._url_delegates: dict[str, tuple[Callable[[TurnInfo], object], Callable[..., Future | None]]] = {}
         self._reload_if_loaded()
 
     def mods(self) -> Mapping[str, ModDeclaration]:
@@ -808,7 +812,10 @@ class ModHost:
             _last_net_warning[key] = now
             logger.warning("mod_host: net explore unavailable for %s (%s)", label, token)
 
-    def net_explore_client(self, name: str) -> ChatClient | None:
+    def _net_mode_enabled(self, mode: str) -> bool:
+        return mode == "search" or (mode == "url_body" and getattr(self._config.mod_host, "url_body_enabled", False))
+
+    def net_explore_client(self, name: str, *, mode: str = "search") -> ChatClient | None:
         """CC-08: build one read-only network exploration client for an explicitly approved mod.
 
         Approval comes only from the mod's own declaration (``network: true`` in
@@ -821,7 +828,7 @@ class ModHost:
         rate-limited sanitized WARNING carrying the mod label and a fixed reason enum. No directory
         is created and no file is written here: the client only computes paths.
         """
-        if not self._fast_enabled() or not isinstance(name, str):
+        if not self._fast_enabled() or not isinstance(name, str) or not self._net_mode_enabled(mode):
             return None
         with self._state_cache.lock:
             declaration = self._mods.get(name)
@@ -836,7 +843,7 @@ class ModHost:
                 reason = "backend"
             else:
                 try:
-                    params = net_explore.build_net_client_params(backend=backend, models=models)
+                    params = net_explore.build_net_client_params(backend=backend, models=models, mode=mode)
                 except Exception:
                     reason = "config"
                 else:
@@ -873,10 +880,11 @@ class ModHost:
             return
         try:
             bind = getattr(module, "bind_net_explorer", None)
+            delegate = vars(module).get("delegate_url_read_request") if self._url_delegate_enabled() else None
         except (Exception, SystemExit):
             logger.error("mod_host: mods.%s.bind_net_explorer lookup failed", _label(name))
             return
-        if not callable(bind):
+        if not callable(bind) and not callable(delegate):
             return
 
         revoked = False
@@ -886,9 +894,11 @@ class ModHost:
                     and self._modules.get(name) is module
                     and self._mods.get(name) is declaration and declaration.network)
 
-        def explore(query: object, *, max_results: object = None,
-                    timeout: object = None) -> Future | None:
-            """Queue one read-only network exploration; ``None`` means nothing was enqueued."""
+        def submit(query: object, *, mode: str, max_results: object = None,
+                   timeout: object = None) -> Future | None:
+            """Keep invalid queries distinct from valid but unavailable submissions for C3."""
+            if not self._net_mode_enabled(mode):
+                return None
             with self._state_cache.lock:
                 if not current():
                     return None
@@ -897,9 +907,9 @@ class ModHost:
             except (Exception, SystemExit):
                 self._warn_net_explore(name, "module")
                 return None
-            # Pure validation first: a rejected request must never consume rate-limit quota.
+            # NetExploreError (ValueError) means the input is invalid, not a failed read.
+            prompt = net_explore.build_net_explore_prompt(query, mode=mode)
             try:
-                prompt = net_explore.build_net_explore_prompt(query)
                 limit = net_explore.MAX_RESULTS if max_results is None else max_results
                 if type(limit) is not int or not 1 <= limit <= net_explore.MAX_RESULTS:
                     return None
@@ -923,7 +933,7 @@ class ModHost:
                 allowed = False
             if not allowed:
                 return None
-            client = self.net_explore_client(name)
+            client = self.net_explore_client(name, mode=mode)
             if client is None:
                 return None
 
@@ -933,7 +943,7 @@ class ModHost:
                         system_instruction=prompt.system_instruction, history=[], user_text=prompt.user_text,
                     )
                     payload = _net_payload(text, net_explore.NET_EXPLORE_RESULT_KEY)
-                    return net_explore.normalize_net_results(payload)[:limit]
+                    return net_explore.normalize_net_results(payload, mode=mode)[:limit]
                 except (Exception, SystemExit):
                     # One sanitized line; the query, the URL and the exception body stay out.
                     self._warn_net_explore(name, "callback")
@@ -951,15 +961,30 @@ class ModHost:
                 self._warn_net_explore(name, "submit")
                 return None
 
+        def explore(query: object, *, max_results: object = None,
+                    timeout: object = None, mode: str = "search") -> Future | None:
+            """Queue a search or an explicitly enabled URL read; None means not enqueued."""
+            try:
+                return submit(query, mode=mode, max_results=max_results, timeout=timeout)
+            except (Exception, SystemExit):
+                return None
+
         with self._state_cache.lock:
             if not current():
                 return
         try:
-            bind(explore)
+            if callable(bind):
+                bind(explore)
         except (Exception, SystemExit):
             with self._state_cache.lock:
                 revoked = True
             logger.error("mod_host: mods.%s.bind_net_explorer failed", _label(name))
+            return
+        # A delegate-only mod need not store an explorer handle itself.
+        if callable(delegate):
+            with self._state_cache.lock:
+                if current():
+                    self._url_delegates[name] = (delegate, submit)
 
     def _stage_provider(self, name: str, module: ModuleType, media: _MediaBuild) -> None:
         hooks = vars(module)
@@ -1495,6 +1520,7 @@ class ModHost:
             self._state_closed = True
             self._state_cache.clear()
             self._fast_generation = None
+            self._url_delegates.clear()
             self._command_state.close()
             self._rule_state.close()
             self._media_build = _MediaBuild({}, {}, set())
@@ -1611,6 +1637,53 @@ class ModHost:
                 if ref not in refs:
                     refs.append(ref)
         return tuple(refs)
+
+    def _url_delegate_enabled(self) -> bool:
+        cfg = self._config.mod_host
+        return (self._net_mode_enabled("url_body") and self._fast_enabled()
+                and cfg.gate_enabled and cfg.inject_enabled)
+
+    def has_url_delegate(self) -> bool:
+        """Registry-only probe: never invoke a Mod or initialize the network channel."""
+        with self._state_cache.lock:
+            return self._url_delegate_enabled() and bool(self._url_delegates)
+
+    def delegate_url_read_request(self, turn: TurnInfo) -> tuple[tuple[str, Future | None], ...]:
+        """Submit this turn's URLs under the requesting Mod's own C6c authorization.
+
+        Invalid requests are ignored. A valid URL rejected by the limiter, client or queue
+        keeps its position with None so C3 can inject the objective fallback.
+        """
+        with self._state_cache.lock:
+            if not self._url_delegate_enabled() or not self._url_delegates:
+                return ()
+            delegates = tuple(self._url_delegates.items())
+        allowed = {match.group().rstrip(".,!?:;)]}") for match in _URL_TOKEN.finditer(turn.text)}
+        if not allowed:
+            return ()
+
+        requests: dict[str, Future | None] = {}
+        for name, (hook, submit) in delegates:
+            try:
+                urls = hook(turn)
+            except Exception:
+                self._warn_net_explore(name, "callback")
+                continue
+            if not isinstance(urls, tuple) or not all(type(url) is str for url in urls):
+                continue
+            for url in urls:
+                if url not in allowed or url in requests:
+                    continue
+                try:
+                    requests[url] = submit(url, mode="url_body")
+                except ValueError:  # rejected by the C6c URL validator
+                    continue
+                except Exception:
+                    self._warn_net_explore(name, "submit")
+                    requests[url] = None
+                if len(requests) >= _MAX_DELEGATE_URLS:
+                    return tuple(requests.items())
+        return tuple(requests.items())
 
     def collect_dynamic_blocks(self, turn: TurnInfo) -> tuple[str, ...]:
         if not self._config.mod_host.enabled or not self._config.mod_host.inject_enabled:
@@ -1869,6 +1942,7 @@ class ModHost:
                     return
                 self._capabilities = caps
             self._fast_generation = None
+            self._url_delegates.clear()
             building = self._command_state.begin_locked()
             self._media_loading = building
             rules = self._rule_state.begin_locked()
