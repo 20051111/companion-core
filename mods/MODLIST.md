@@ -17,7 +17,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | 1 | **`weather_sense`** | 纯规则零 LLM 异常气象感知（断崖温差/体感背离/恶劣降水/久阴骤晴）+ 按需问天气 | C6a 公共口（CC-03 / CC-11 规则匹配）+ 天气 API 白名单 | [DESIGN](./weather_sense/DESIGN.md) · [LINKAGE](./weather_sense/LINKAGE.md) |
 | 2 | **`emoji_tone`** | 动态区灵活调控 Emoji 频率/风格/黑名单（不改 `SOUL.md`，可随情绪退回纯文字） | 无（可选 CC-03 调试口） | [DESIGN](./emoji_tone/DESIGN.md) · [LINKAGE](./emoji_tone/LINKAGE.md) |
-| 3 | **`life_calendar`** · ✅ 已交付（A + B） | 法定节假日与调休补班 + 个人重大事件与纪念日（三段式时间感，手动清单独立可用）。**M3-A 已交付，验收提交号 Stage 1 `54c56c9b` / Stage 2 `37967b0b`（历史记录保留）；M8-B 夜间自动提取与行程改期/取消回传代码已交付（`527989d7` / `aad4ffea`），但生产自动挂卡仍需外部装配，不得视为已联通** | C6a 公共口（CC-03 / CC-11 规则匹配；自动提取运行期仍需 `night_digest` 启用并完成挂卡装配） | [DESIGN](./life_calendar/DESIGN.md) · [LINKAGE](./life_calendar/LINKAGE.md) |
+| 3 | **`life_calendar`** · ✅ 已交付（A + B） | 法定节假日与调休补班 + 个人重大事件与纪念日（三段式时间感，手动清单独立可用）。**M3-A 已交付，验收提交号 Stage 1 `54c56c9b` / Stage 2 `37967b0b`（历史记录保留）；M8-B 夜间自动提取与行程改期/取消回传代码已交付（`527989d7` / `aad4ffea`），生产自动挂卡已由宿主 `927db78` 的通用钩子 `_bind_digest_cards` 接通（`on_night_digest_done` 回传同时在位），真实节奏联调未跑** | C6a 公共口（CC-03 / CC-11 规则匹配；自动提取运行期仍需 `night_digest` 与本 Mod 同时启用，挂卡由宿主自动完成） | [DESIGN](./life_calendar/DESIGN.md) · [LINKAGE](./life_calendar/LINKAGE.md) |
 
 ### 第二梯队：活人感核心底座与夜间大脑（需 v0.3 末期 C6a / C6b，4 个）
 
@@ -33,7 +33,7 @@
 | 序 | Mod | 核心定位 | 内核前置 | 专属文档 |
 | :--- | :--- | :--- | :--- | :--- |
 | 8 | **`routine_keeper`** | 托付即守约的准点单次提醒 + 预制详尽词表防智障的周期习惯守护（独立不耦合 `mind_spark`） | C6a（CC-03/06/07/11）+ C6b（CC-04） | [DESIGN](./routine_keeper/DESIGN.md) · [LINKAGE](./routine_keeper/LINKAGE.md) · [CORE](./routine_keeper/CORE_CHANGES.md) |
-| 9 | **`shared_shelf`** · ✅ 代码已交付 | 夜间预制精炼词条与常用别名、白天经 CC-11 规则匹配直接拼接的共同书影音游架。**M9 代码已交付（提交号待合入后回填），但生产自动挂卡仍需外部装配，不得视为已联通；真实节奏与真实模型效果联调未跑** | 依赖 `night_digest` + C6a（CC-03/11；自动建表运行期仍需 `night_digest` 启用并完成挂卡装配） | [DESIGN](./shared_shelf/DESIGN.md) · [LINKAGE](./shared_shelf/LINKAGE.md) |
+| 9 | **`shared_shelf`** · ✅ 代码已交付 | 夜间预制精炼词条与常用别名、白天经 CC-11 规则匹配直接拼接的共同书影音游架。**M9 代码已交付（提交号待合入后回填），生产自动挂卡已由宿主 `927db78` 的通用钩子 `_bind_digest_cards` 接通（本轮终端实测 `/shelf card` 与 `/night_digest status` 均显示已挂载）；真实节奏与真实模型效果联调未跑** | 依赖 `night_digest` + C6a（CC-03/11；自动建表运行期仍需 `night_digest` 与本 Mod 同时启用，挂卡由宿主自动完成） | [DESIGN](./shared_shelf/DESIGN.md) · [LINKAGE](./shared_shelf/LINKAGE.md) |
 | 10 | **`web_surfer`** | 可配关心方向 + 总结线索极低频自发联网冲浪，严选去重递交 `mind_spark` 或进短期顺嘴池 | C6a（CC-03/06/07/11）+ C6c（CC-08） | [DESIGN](./web_surfer/DESIGN.md) · [LINKAGE](./web_surfer/LINKAGE.md) · [CORE](./web_surfer/CORE_CHANGES.md) |
 
 ### 第四梯队：v0.3 多模态与内容代读（1 个）
@@ -42,9 +42,9 @@
 | :--- | :--- | :--- | :--- | :--- |
 | 11 | **`link_reader`** · ✅ 代码已交付 | 当轮 URL 正文代读（最多 4 条，宿主注入正文或客观占位）；保留首条检索摘录与 2–3 轮追问窗口 | C6a（CC-03/11）+ C6c（CC-08）+ 宿主 URL 代读挂起口 + `network: true`（开关见下） | [DESIGN](./link_reader/DESIGN.md) · [LINKAGE](./link_reader/LINKAGE.md) · [CORE](./link_reader/CORE_CHANGES.md) |
 
-> **`life_calendar` M8-B 交付口径（2026-12-17）**：代码侧已闭环（任务卡 `digest_card` / 回传核验 `digest_bridge` / 自动账本 `auto_events` + 手动清单合并，含幂等、手动优先冲突裁决、提取失败静默降级）。**生产环境仍不会自动挂卡**：宿主未提供 `bind_digest_card` 钩子，而本 Mod 按红线不 import 兄弟 mod，需外部装配方显式调用 `life_calendar.bind_digest_card(night_digest.register_digest_card)`；单测中的 Fake 注册回调与测试侧显式装配（`tests/test_mod_life_calendar_digest_contract.py`）仅验证公开契约兼容，不代表宿主已自动挂载。真实节奏联调（`DEV_ORDER.md` §五 第 5 项）与真实模型效果验证均未执行。详见 [DEV_ORDER.md](./DEV_ORDER.md) §四「M8-B 交付状态与遗留缺口」。
+> **`life_calendar` M8-B 交付口径（2026-12-17）**：代码侧已闭环（任务卡 `digest_card` / 回传核验 `digest_bridge` / 自动账本 `auto_events` + 手动清单合并，含幂等、手动优先冲突裁决、提取失败静默降级）。**生产自动挂卡已接通（历史「需外部装配」口径已过时）**：宿主 `927db78` 已提供通用挂卡钩子 `ModHost._bind_digest_cards()`——`on_process_start` 之后自动把 `night_digest.register_digest_card` 注入本 Mod 公开的 `bind_digest_card`，`on_night_digest_done` 回传链路同时在位；本 Mod 仍按红线不 import 兄弟 mod，生产环境无需外部装配方手动挂卡。单测中的 Fake 注册回调与测试侧显式装配（`tests/test_mod_life_calendar_digest_contract.py`）属历史测试口径，仅验证公开契约兼容。**仍需注意**：启用依赖 `night_digest` 与本 Mod 同时开启（默认均关闭）；宿主自动挂卡路径未纳入 M12 离线组合测试，真实节奏联调（`DEV_ORDER.md` §五 第 5 项）与真实模型效果验证均未执行。详见 [DEV_ORDER.md](./DEV_ORDER.md) §四「M8-B 交付状态与遗留缺口」。
 
-> **`shared_shelf` M9 交付口径（2026-12-17）**：代码侧已闭环（书架层增量覆盖与确定性淘汰、别名归一化与全局唯一、零虚构词条护栏、CC-11 精准路 / 盘点路规则注册与热更新、只注入命中少数条目的动态块、`on_night_digest_done` 回传核验、`/shelf` 管理员子命令，含默认关闭零变更与静默降级单测）。**生产环境仍不会自动挂卡**：宿主未提供通用挂卡钩子，而本 Mod 按红线不 import 兄弟 mod，需外部装配方显式调用 `shared_shelf.bind_digest_card(night_digest.register_digest_card)`；单测中的 Fake 注册回调与测试侧显式装配仅验证公开契约兼容。立即触发夜间提取请用 `/night_digest run`。真实节奏联调（`DEV_ORDER.md` §五 第 5 / 7 项）与真实模型效果验证均未执行。详见 [DEV_ORDER.md](./DEV_ORDER.md) §四「M9 交付状态与遗留缺口」。
+> **`shared_shelf` M9 交付口径（2026-12-17）**：代码侧已闭环（书架层增量覆盖与确定性淘汰、别名归一化与全局唯一、零虚构词条护栏、CC-11 精准路 / 盘点路规则注册与热更新、只注入命中少数条目的动态块、`on_night_digest_done` 回传核验、`/shelf` 管理员子命令，含默认关闭零变更与静默降级单测）。**生产自动挂卡已接通（历史「需外部装配」口径已过时）**：宿主 `927db78` 的通用挂卡钩子 `ModHost._bind_digest_cards()` 已在 `on_process_start` 后自动调用 `shared_shelf.bind_digest_card(night_digest.register_digest_card)`，`on_night_digest_done` 回传同时接通，本轮终端实测 `/shelf card` 与 `/night_digest status` 均显示已挂载；本 Mod 仍按红线不 import 兄弟 mod，生产环境无需外部装配方。单测中的 Fake 注册回调与测试侧显式装配属历史测试口径。立即触发夜间提取仍用 `/night_digest run`；启用依赖 `night_digest` 与本 Mod 同时开启（默认均关闭）。宿主自动挂卡路径未纳入 M12 离线组合测试，真实节奏联调（`DEV_ORDER.md` §五 第 5 / 7 项）与真实模型效果验证均未执行。详见 [DEV_ORDER.md](./DEV_ORDER.md) §四「M9 交付状态与遗留缺口」。
 
 > **`mind_spark` C7d 提醒交付口径（2026-12-17）**：权威规格见 `PLAN.md` §11.16.6（提醒载体是 Mod）。内核只读暴露已合入（提交 `050e286`，稳定键 `c7.upcoming_facts`），**本批只做 Mod 侧**：`mods/mind_spark/reminders.py`（只读筛选 + 本地送达账本 `modsdata/mind_spark/reminders.json`）、`params.py`（`fact_scan_seconds` 默认 300 / `fact_window_hours` 默认 24 / `fact_followup_enabled` 默认 **false** / `fact_followup_cooldown_hours` 默认 24）、`deliberation.py` + `engine.py`（`SCENE_REMINDER` 候选）、`runtime.py`（节流扫描、手动扫描、重置、仅成功回执后记账）。
 >
@@ -90,7 +90,7 @@
 
 ## 四、M12 离线联调结论（2026-12-17）
 
-> **范围**：`DEV_ORDER.md` §五 第 1～6 项的**离线**回归（`tmp_path` + Fake/Mock，注入假时钟；零真实网络 / LLM / embedding，零读写真实 `memory/` · `data/` · `modsdata/`）。覆盖对象为当时已交付的 9 个 Mod：`emoji_tone` / `mood_climate` / `night_digest` / `weather_sense` / `life_calendar` / `sleep_rhythm` / `routine_keeper` / `mind_spark` / `shared_shelf`（联调当时 `link_reader` / `web_surfer` 未开工，不在本轮范围；**`link_reader` MVP 已于 2026-12-17 另行交付，但未纳入本轮 M12 联调**，`web_surfer` 仍未开工）。**本轮只新增测试与文档，未改动任何 Mod 生产代码。**
+> **范围**：`DEV_ORDER.md` §五 第 1～6 项的**离线**回归（`tmp_path` + Fake/Mock，注入假时钟；零真实网络 / LLM / embedding，零读写真实 `memory/` · `data/` · `modsdata/`）。覆盖对象为当时已交付的 9 个 Mod：`emoji_tone` / `mood_climate` / `night_digest` / `weather_sense` / `life_calendar` / `sleep_rhythm` / `routine_keeper` / `mind_spark` / `shared_shelf`（联调当时 `link_reader` / `web_surfer` 未开工，不在本轮范围；**`link_reader` MVP 已于 2026-12-17 另行交付，但未纳入本轮 M12 联调**，`web_surfer` 仍未开工）。**该轮联调只新增测试与文档，未改动任何 Mod 生产代码；其暴露的口径缺口（粘人度刻度不一致、未回复 → 粘人度回撤无事件驱动）已由 `22b706fd` 修复，见文末「缺口修复」小节。**
 
 **已由 `tests/mods/test_m12_*.py` 覆盖并通过的条目**
 
@@ -110,12 +110,13 @@
 2. **真机慢节奏观测**（§五 第 8 项）：全部结论均基于注入时钟与 Fake 后台，真实节奏下的表现留给服务器逐个验证。
 3. **宿主 `async_worker.enabled=false` 下的后台执行路径**：测试台固定 `async_worker.enabled = false` + `mod_jobs_enabled = true`，并用零线程同步假队列顶替串行队列；本轮只覆盖「无后台通道 / 任务客户端缺失」的降级形态，**真实 `AsyncWorker` 线程调度、超时与优先级隔离未覆盖**。
 4. **真实 QQ 网关下的 `/指令` 端到端联调**：本轮只验证宿主统一管理员命令口（CC-03）本身，未在真实 QQ 网关侧端到端跑过。
-5. **生产自动挂卡装配**：`life_calendar` B 与 `shared_shelf` 的夜间任务卡**在生产环境仍不会自动挂载**，宿主未提供通用挂卡钩子，需外部装配方显式调用 `bind_digest_card(night_digest.register_digest_card)`；测试侧显式装配与 Fake 注册回调仅验证公开契约兼容。
+5. **生产自动挂卡 —— 已接通，真实节奏联调未跑**：`life_calendar` B 与 `shared_shelf` 的夜间任务卡已由宿主 `927db78` 的通用钩子 `ModHost._bind_digest_cards()` 自动挂载（`on_process_start` 后自动调用各 Mod 的 `bind_digest_card(night_digest.register_digest_card)`），`on_night_digest_done` 回传同时接通，本轮终端实测 `/shelf card` 与 `/night_digest status` 均显示已挂载；测试侧显式装配与 Fake 注册回调属历史测试口径。**仍未覆盖**：宿主自动挂卡路径未纳入本轮 M12 离线组合测试，真实节奏（§五 第 5 项）与真实模型效果联调未跑，且依赖 `night_digest` 与对应 Mod 同时启用（默认均关闭）。
 6. **真实模型效果联调**：属 `@pytest.mark.integration`，本轮未执行；`life_calendar` M8-B 与 `shared_shelf` M9 的「真实节奏与真实模型效果联调未跑」缺口表述**继续有效**。
 7. **已知缺口保留（待 L1 拍板）**：`emoji_tone` 的 CC-03 管理员 `/emoji` 指令本轮仍未实现、未交付（`DEV_ORDER.md` M0 行已记录），联调仅断言它「未注册任何命令」，未改生产代码补命令。
 
-**本轮暴露、留待 L1 拍板的口径冲突（未改生产代码，仅记录）**
+**本轮暴露的口径冲突（第 2 / 3 条已由 `22b706fd` 修复；第 1 条仍未处理，不得当作已验证）**
 
 1. **裁决 2 的口径冲突**：`routine_keeper` 的提醒**不经过** `mind_spark` 的 `spark_signal` 通道（其 `engine._blocked` 只读 `sleep_rhythm` / `life_calendar`，从不读 `mind_spark`），而 `MOD_LINKAGE.md` §四.6 明确「单次提醒契约 > 未回复熔断 / 睡眠静音」。因此联调**未**断言「熔断期间 `routine_keeper` 提醒不开口」，该冲突留待 L1 拍板。
-2. **裁决 5 的实现缺口**：「粘人度回撤」在生产链路里**没有事件驱动实现**（`mood_climate.on_event` 只消费 `on_woke_up`）；联调只断言了可离线验证的两半（未回复负反馈收敛 + 粘人度自身规则下单调回落并停止开口）。
-3. **跨 Mod 粘人度刻度不一致**：`mood_climate.exposed_state()` 的 `clinginess_value` 为 0–100 刻度，而 `sleep_rhythm._clinginess()` 只接受 0–1；裁决 1 因此额外在 `sleep_rhythm` 自身纯函数层以 `clinginess=1.0` 断言「硬上限恒优先」，不依赖跨 mod 刻度口径（已在 `tests/mods/test_m12_state_combo.py` 记录）。
+2. **裁决 5 的实现缺口 —— 已修复（`22b706fd`）**：`mood_climate.on_event` 现同时消费 `mind_spark` 广播的 `on_proactive_outcome`：`engaged` → 粘人度正向微调、`unanswered` → 负向回撤（只动粘人度、心情轴不动、不推进 cursor），原因取 `payload.reason`（截断 60 字，缺失 / 非 printable 用固定客观文案），经 `runtime.commit` 落盘，落盘失败只记 1 条 WARNING；事件异常自捕获不抛宿主；非法 payload（`非 dict / 缺 outcome / 缺 at / 取值非法`）静默忽略、零状态变更；`on_woke_up` 行为不变。定向覆盖见 `tests/test_mod_mood_climate.py`。
+3. **跨 Mod 粘人度刻度不一致 —— 已修复（`22b706fd`）**：`sleep_rhythm._clinginess()` 现以 `mood_climate.exposed_state()` 同时暴露的 `clinginess_base` 为锚，把 0–100 归一化为 0–1（`0.5 + (value - base) / (2 * base)`，clamp 到 [0, 1]：基线 → 0.5、贴近 → > 0.5、收着 → < 0.5；基线缺失 / 非法时退化为 `value / 100`；无基线且值已在 [0, 1] 的旧口径仍原样接受；`None` / 非法值仍回 `None`）。冷却调制真实生效，「最晚硬上限恒优先」语义不变。定向覆盖见 `tests/test_mod_sleep_rhythm.py`。
+4. **M12 联调用例的历史口径注释尚未同步**：`tests/mods/test_m12_conflicts.py` / `tests/mods/test_m12_state_combo.py` 的 docstring 与部分断言仍写「刻度不一致 / 无事件驱动实现、只验证两半」，属联调当时的记录；生产代码已按第 2 / 3 条修复，真实链路回归以 `tests/test_mod_mood_climate.py` 与 `tests/test_mod_sleep_rhythm.py` 的定向用例为准，不得据此认为跨 Mod 真实链路已在 M12 组合测试中验证。
