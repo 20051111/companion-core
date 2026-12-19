@@ -1338,7 +1338,7 @@ def test_build_core_c0_capability_wiring_structure():
     # C4' (Stage 4) deliberately re-baselines run_repl: the outbound-media dispatch wiring
     # (optional on_outbound_media keyword, forwarded only in the enabled state) is an intended
     # contract change, not a deleted assertion. main is still the 7324135 baseline.
-    ("run_repl", "81d62a5f427fde38a4631ba90d8e19ec613f6922a74d4fa86fa12c1471d50fc7"),
+    ("run_repl", "3b9880c427f32ba438626d8de3df5f95270f0aa0e00cc1401921657307a25f8e"),
     ("main", "86853dc0aa1d8f06fc77e43964d89ed771f832ac9a12c48b9208a452ec5b4e4f"),
 ])
 def test_cli_c0_repl_and_main_source_matches_baseline(name, baseline_sha256):

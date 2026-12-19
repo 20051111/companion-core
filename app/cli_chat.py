@@ -18,7 +18,7 @@ except ImportError:  # pragma: no cover - exercised on non-Windows hosts.
     msvcrt = None
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from types import MappingProxyType
 
@@ -45,7 +45,7 @@ from app.media_descriptions import MediaDescriptionLog
 from app.memory_pager import EvictResult, MemoryPager, PURIFY_DRAIN_INTERVAL_SECONDS
 from app.mod_host import ModHost
 from app.rawlog import RawLog, RawLogError, RawMessage
-from app.reembed import embedding_model, ensure_embedding_lock
+from app.reembed import embedding_model, ensure_embedding_lock, reembed
 from app.retrieval import Hit, Retriever
 from app.session import TurnCoordinator
 from app.session_digest import SUMMARIES_FILENAME, format_digest, load_summaries, run_session_digest, start_idle_digest
@@ -839,12 +839,35 @@ class _ReplCommandInput:
         return handle
 
 
+def reembed_command(core: CompanionCore, argument: str) -> str:
+    argument = argument.strip().lower()
+    if argument not in {"dry", ""}:
+        return "用法：/reembed [dry]"
+    dry_run = argument == "dry"
+    try:
+        embedder = core.retriever._embedder
+        model = embedding_model(core.config, embedder)
+        count = reembed(core.store, embedder, model, dry_run=dry_run)
+    except Exception as exc:
+        return f"Re-embed 失败：{exc}"
+    return f"Re-embed {'预览（dry-run）' if dry_run else '完成'}：{count} 条记忆"
+
+
 _repl_input: ContextVar[_ReplCommandInput | None] = ContextVar("repl_input", default=None)
+_repl_reembed: ContextVar[Callable[[str], str] | None] = ContextVar("repl_reembed", default=None)
 
 
-def build_default_registry(snapshot_service: Callable[[str], str]) -> CommandRegistry:
+def build_default_registry(
+    snapshot_service: Callable[[str], str],
+    reembed_service: Callable[[str], str] | None = None,
+) -> CommandRegistry:
     adapter = _repl_input.get()
-    return _build_default_registry(adapter.bind(snapshot_service) if adapter is not None else snapshot_service)
+    if reembed_service is None:
+        reembed_service = _repl_reembed.get()
+    return _build_default_registry(
+        adapter.bind(snapshot_service) if adapter is not None else snapshot_service,
+        reembed_service=reembed_service,
+    )
 
 
 def _with_mod_commands(repl):
@@ -852,12 +875,12 @@ def _with_mod_commands(repl):
     def run(core, input_fn=input, *args, **kwargs):
         dispatch = getattr(getattr(core, "mod_host", None), "dispatch_mod_command", None)
         adapter = _ReplCommandInput(input_fn, dispatch) if callable(dispatch) else None
-        if adapter is None and _repl_input.get() is None:
-            return repl(core, input_fn, *args, **kwargs)
         token = _repl_input.set(adapter)
+        reembed_token = _repl_reembed.set(partial(reembed_command, core))
         try:
             return repl(core, adapter or input_fn, *args, **kwargs)
         finally:
+            _repl_reembed.reset(reembed_token)
             _repl_input.reset(token)
 
     return run
@@ -953,7 +976,7 @@ def run_repl(
             acknowledged.set()
         return ""
 
-    commands = build_default_registry(snapshot_command)
+    commands: CommandRegistry = build_default_registry(snapshot_command)
 
     def on_user_message(text: str) -> None:
         block = "\n".join(with_speaker(user_name, text))
@@ -1073,9 +1096,7 @@ def run_repl(
                             continue
                         limit = min(int(argument), 500)
                     emit(format_history(core.history(limit), core.config.timezone))
-                elif command == "/snapshot":
-                    spec = commands.get(command)
-                    assert spec is not None
+                elif (spec := commands.get(command)) is not None:
                     response = spec.handler(arguments[0] if arguments else "")
                     if response:
                         emit(response)

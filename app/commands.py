@@ -45,9 +45,14 @@ class CommandRegistry:
         return name in self._commands
 
 
-def build_default_registry(snapshot_service: Callable[[str], str]) -> CommandRegistry:
+def build_default_registry(
+    snapshot_service: Callable[[str], str],
+    reembed_service: Callable[[str], str] | None = None,
+) -> CommandRegistry:
     registry = CommandRegistry()
     registry.register("/snapshot", snapshot_service, admin_only=True, usage="/snapshot [dry]")
+    if reembed_service is not None:
+        registry.register("/reembed", reembed_service, admin_only=True, usage="/reembed [dry]")
     return registry
 
 
