@@ -16,7 +16,7 @@ try:
     import msvcrt
 except ImportError:  # pragma: no cover - exercised on non-Windows hosts.
     msvcrt = None
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
@@ -28,11 +28,13 @@ if not __package__:
 
 from app.async_worker import AsyncWorker as _AsyncWorker
 from app.capabilities import MEDIA_DESCRIBE, declared_capabilities
-from app.config import Config, ConfigError, LoggingCfg, find_repo_root, load_config
+from app.config import Config, ConfigError, LoggingCfg, find_repo_root, load_config as _load_config
 from app.context_builder import ContextBuildError, ContextBuilder, format_local_time
 from app.core import CompanionCore, CoreError, split_bubbles
 from app.deterministic_state import c7e_enabled
-from app.embedder import Embedder, FastEmbedEmbedder
+from app.embedder import (
+    Embedder, EmbeddingRequestError, EmbeddingResponseError, FastEmbedEmbedder, OpenAICompatEmbedder,
+)
 from app.hard_facts import HardFact, HardFactStore
 from app.llm import (
     AgyCliClient, ChatClient, GeminiClient, LLMError, OpenAICompatClient,
@@ -43,6 +45,7 @@ from app.media_descriptions import MediaDescriptionLog
 from app.memory_pager import EvictResult, MemoryPager, PURIFY_DRAIN_INTERVAL_SECONDS
 from app.mod_host import ModHost
 from app.rawlog import RawLog, RawLogError, RawMessage
+from app.reembed import embedding_model, ensure_embedding_lock
 from app.retrieval import Hit, Retriever
 from app.session import TurnCoordinator
 from app.session_digest import SUMMARIES_FILENAME, format_digest, load_summaries, run_session_digest, start_idle_digest
@@ -185,10 +188,42 @@ def _default_client_factory(cfg: Config, *, capabilities: frozenset[str] = froze
     return client
 
 
+class _CoreRemoteEmbedder(OpenAICompatEmbedder):
+    """Report remote failures through the core's startup and turn error handlers."""
+
+    def embed(self, texts: Sequence[str]):
+        try:
+            return super().embed(texts)
+        except (EmbeddingRequestError, EmbeddingResponseError) as exc:
+            raise CoreError(str(exc)) from exc
+
+
+def build_embedder(cfg: Config) -> Embedder:
+    """Construct the configured embedder without running an embedding probe."""
+    backend = cfg.embedding_backend
+    if backend.kind == "openai_api":
+        return _CoreRemoteEmbedder(
+            endpoint=backend.endpoint,
+            api_key=backend.api_key,
+            model=backend.model,
+            timeout_seconds=backend.timeout_seconds,
+            batch_size=backend.batch_size,
+        )
+    return FastEmbedEmbedder(cfg.models.embedding)
+
+
+def load_config(config_path: str | Path | None = None) -> Config:
+    """Resolve relative paths against the same workspace for chat and offline rebuilds."""
+    if config_path is None:
+        return _load_config("config.yaml")
+    path = Path(config_path).resolve()
+    return _load_config(path, repo_root=path.parent)
+
+
 def build_core(
     config_path: str | Path | None = None, *, embedder: Embedder | None = None,
 ) -> CompanionCore:
-    cfg = load_config("config.yaml" if config_path is None else config_path)
+    cfg = load_config(config_path)
     repo_root = find_repo_root() if config_path is None else Path(config_path).resolve().parent
     view = _CoreView()
     mod_host = ModHost(repo_root, cfg, view=view)
@@ -248,7 +283,7 @@ def build_core(
         purify_client = OpenAICompatClient(**background_openai_kwargs(cfg))
     fallback_client = build_fallback_client(cfg)
     if embedder is None:
-        embedder = FastEmbedEmbedder(cfg.models.embedding)
+        embedder = build_embedder(cfg)
 
     memory_dir = Path(cfg.paths.memory_dir)
     # Built only while media is enabled, and without any filesystem access: a disabled config
@@ -275,6 +310,11 @@ def build_core(
     store = Store(cfg.paths.db_path, categories=cfg.pager.categories, clock=_now)
     try:
         retriever = Retriever(store=store, embedder=embedder, retrieval_cfg=cfg.retrieval, clock=_now)
+        # The anchor matrix gives the actual width even for embed-only implementations.
+        anchors = getattr(retriever, "_recall_vecs", None)
+        dim = anchors.shape[1] if anchors is not None else getattr(embedder, "dim", None)
+        if dim is not None:
+            ensure_embedding_lock(store, embedding_model(cfg, embedder), dim, config_path=config_path)
         # C7 Stage 6: the hard-fact consumption side (出口① upcoming + FTS search) shares the
         # pager's database and connection convention, so no extra SQLite handle is opened.
         # The switch is the very same ``v8_enabled(cfg)`` predicate used for the purify client:
