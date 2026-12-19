@@ -149,7 +149,9 @@ c7e_enabled: false
 # ---------- 可选：后台槽位与远程 Embedding ----------
 # 留空即继承主对话槽位 / 使用本地 fastembed，通常无需填写。
 # 切到远程 Embedding：把 embedding_backend.kind 改为 openai_api 并填 endpoint / api_key / model，
-# 之后必须执行 /reembed（或 app/reembed.py）重算全部向量，否则维度锁会给出可读错误。
+# 之后必须先停止使用该库的进程，再执行独立工具 python -m app.reembed --config config.yaml
+# （可先加 --dry-run 预览条数）重算全部向量，否则维度锁会给出可读错误。
+# 注意：Re-embed 不是 CLI 斜杠命令，cli_chat 内没有 /reembed。
 # background_api:
 #   api_key: ""
 #   endpoint: ""

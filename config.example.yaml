@@ -231,7 +231,8 @@ background_api:
 # ---------- Embedding 后端（G1：本地 fastembed / 远程 openai_api 双轨，默认本地 = 现状不变） ----------
 # kind: fastembed（默认，本地 CPU，模型取 models.embedding）| openai_api（远程 POST {endpoint}/embeddings）
 # 切到远程后向量维度可能变化：启动/装配时会与 system_state 中记录的 embedding_model / embedding_dim 比对，
-# 不一致必须先执行 Re-embed（CLI 斜杠命令 /reembed 或 app/reembed.py），严禁静默混用。
+# 不一致必须先执行 Re-embed（独立工具：python -m app.reembed --config config.yaml，先停止使用该库的进程），严禁静默混用。
+# 注意：Re-embed 不是 CLI 斜杠命令，cli_chat 内没有 /reembed。
 embedding_backend:
   kind: fastembed              # fastembed | openai_api
   endpoint: ""                 # 远程模式必填：OpenAI 兼容 base_url（请求 {endpoint}/embeddings）

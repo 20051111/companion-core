@@ -13,6 +13,8 @@ import yaml
 
 from app import cli_chat, config as app_config, llm, memory_pager, mod_host, session_digest
 from app.embedder import FakeEmbedder
+from app.reembed import reembed_from_config
+from mods import night_digest
 from mods.night_digest import cards, digest
 
 
@@ -43,6 +45,7 @@ def sdk(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=factory))
     forbidden = Mock(side_effect=AssertionError("BYOK 不应启动 agy 子进程"))
+    monkeypatch.setattr(llm.AgyCliClient, "chat", forbidden)
     monkeypatch.setattr(llm.subprocess, "run", forbidden)
     yield SimpleNamespace(calls=calls, replies=replies)
     forbidden.assert_not_called()
@@ -62,7 +65,7 @@ def make_core(tmp_path, example_yaml_path, monkeypatch, sdk):
     )
     cores = []
 
-    def build(**overrides):
+    def build(*, embedder=None, **overrides):
         cfg = yaml.safe_load(example_yaml_path.read_text(encoding="utf-8"))
         cfg["paths"] = {"memory_dir": str(memory), "db_path": str(tmp_path / "episodic.db")}
         cfg["api_keys"]["gemini"], cfg["endpoints"]["gemini"], cfg["models"]["main_chat"] = _MAIN
@@ -78,18 +81,19 @@ def make_core(tmp_path, example_yaml_path, monkeypatch, sdk):
             cfg.setdefault(section, {}).update(values)
         path = tmp_path / "config.yaml"
         path.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
-        core = cli_chat.build_core(config_path=path, embedder=FakeEmbedder())
+        core = cli_chat.build_core(config_path=path, embedder=embedder or FakeEmbedder())
         cores.append(core)
         return core
 
     yield build
     for core in cores:
+        if core.store.closed:
+            continue
         core.mod_host.close()
         core.store.close()
 
 
-def _exercise_workers(core, sdk, expected):
-    start = len(sdk.calls)
+def _purify_summarize_and_extract_topics(core, sdk, expected):
     sdk.replies.append(json.dumps([{
         "channel": "event", "category": "fact", "importance": 3, "fact": "用户计划周末爬山。",
     }]))
@@ -111,6 +115,11 @@ def _exercise_workers(core, sdk, expected):
     raw = static.chat(system_instruction="归纳主题", history=[], user_text=summary)
     assert json.loads(raw) == ["爬山"]
 
+
+def _exercise_workers(core, sdk, expected):
+    start = len(sdk.calls)
+    _purify_summarize_and_extract_topics(core, sdk, expected)
+    host = core.mod_host
     dynamic = host.background_task_client(
         "night_digest", json_schema=cards.build_task_card(()), result_key=cards.RESULT_KEY,
     )
@@ -120,7 +129,10 @@ def _exercise_workers(core, sdk, expected):
     group = digest.run_group(dynamic, new=host.active_window(), old_impression="", cards=())
     assert group is not None and group.impression == impression
 
-    calls = sdk.calls[start:]
+    _assert_worker_requests(sdk.calls[start:], expected)
+
+
+def _assert_worker_requests(calls, expected):
     assert len(calls) == 4
     for key, endpoint, body in calls:
         assert (key, endpoint, body["model"]) == expected
@@ -168,6 +180,56 @@ def test_byok_worker_requests(make_core, sdk, overrides, expected):
         core.raw_log.append("user", text)
         core.raw_log.append("assistant", "好。")
     _exercise_workers(core, sdk, expected)
+
+
+def test_byok_turn_through_night_digest_and_reembed(make_core, sdk, tmp_path, monkeypatch):
+    core = make_core()
+    assert core.config.purify_backend.kind == core.config.mod_backend.kind == "openai"
+    sdk.replies.append("<bubble>准备好装备了吗？</bubble>")
+    assert core.handle_turn("我打算周末爬山。") == ["准备好装备了吗？"]
+    (key, endpoint, body), = sdk.calls
+    assert (key, endpoint, body["model"]) == _MAIN
+    assert body["reasoning_effort"] == "high"
+
+    # 换页后保留双边对话，供摘要与夜间反刍读取。
+    core.raw_log.append("user", "登山鞋已经准备好了。我还打算带上足够的饮用水和一些干粮。")
+    core.raw_log.append("assistant", "记得出发前再确认一下天气。")
+    core.raw_log.append("user", "我会提前看天气预报。")
+    core.raw_log.append("assistant", "祝你一路顺利。")
+    _purify_summarize_and_extract_topics(core, sdk, _MAIN)
+    fact, = core.store.active_memories()
+    assert "周末爬山" in fact.fact_text
+
+    # 同步执行队列内的真实反刍逻辑，不启动定时器或后台线程。
+    host = core.mod_host
+    monkeypatch.setattr(night_digest, "_view", host)
+    monkeypatch.setattr(night_digest, "_peer", None)
+    monkeypatch.setattr(night_digest, "_factory", lambda **kw: host.background_task_client("night_digest", **kw))
+    monkeypatch.setattr(cards, "_cards", {})
+    runtime = night_digest._Runtime(
+        night_digest.Params(), night_digest.DigestState(), tmp_path / "modsdata" / "night_digest",
+    )
+    impression = "双方讨论了周末爬山的安排。用户已经准备好登山鞋。"
+    sdk.replies.append(json.dumps({"result": {"impression": impression}}))
+    assert runtime.run_digest(trigger="manual")
+    state = night_digest.load_state(runtime.state_path)
+    assert state.impression == impression
+    assert state.cursor == core.raw_log.read_all()[-1].msg_id
+    assert night_digest.load_history(runtime.history_path)[-1]["summary"] == impression
+    _assert_worker_requests(sdk.calls[1:], _MAIN)
+
+    core.mod_host.close()
+    core.store.close()
+    query = "周末有什么计划？"
+    new = FakeEmbedder(3, vectors={query: [1, 0, 0], fact.fact_text: [1, 0, 0]})
+    assert fact.embedding.size != new.dim
+    assert reembed_from_config(tmp_path / "config.yaml", embedder=new) == 1
+    restored = make_core(embedder=new)
+    assert restored.store.get_state("embedding_model") == restored.config.models.embedding
+    assert restored.store.get_state("embedding_dim") == str(new.dim)
+    hit, = restored.retriever.search(query)
+    assert hit.memory.id == fact.id and hit.memory.embedding.size == new.dim
+    assert not sdk.replies and len(sdk.calls) == 5
 
 
 def test_inherited_openai_keeps_mod_clients_disabled(make_core, sdk, caplog, monkeypatch):
