@@ -24,7 +24,11 @@ def _message(outcome):
     if outcome.status == intake.STATUS_FAILED:
         return '本次托付处理失败，未确认生效，请如实告知并请用户稍后重试。'
     if outcome.status == intake.STATUS_ASK:
-        return f'尚未设置或更改提醒，请自然追问：{outcome.question}'
+        if outcome.reason in intake._REASON_QUESTIONS or outcome.reason == 'time_conflict':
+            detail = outcome.feedback or outcome.question
+        else:
+            detail = outcome.question
+        return f'尚未设置或更改提醒，请自然追问：{detail}'
     return outcome.feedback
 
 
@@ -254,7 +258,12 @@ class Runtime:
         return outcome
 
     def _append_note(self, outcome):
-        """同一回执只排队一次；未发送的问题不会被重复解析复制。"""
+        """同一回执只排队一次；新追问替换同待澄清的未发送旧追问，避免重复拼接。"""
+        if outcome.status == intake.STATUS_ASK and outcome.pending and outcome.question:
+            self._notes[:] = [
+                note for note in self._notes
+                if not (note.status == intake.STATUS_ASK and note.pending and note.question == outcome.question)
+            ]
         key = (outcome.status, _message(outcome), outcome.reason)
         if any((note.status, _message(note), note.reason) == key
                for note in (*self._fallback, *self._notes)):
@@ -333,7 +342,7 @@ class Runtime:
             asked_keys = []
             for note in candidates:
                 if note.status == intake.STATUS_ASK and pending is not None:
-                    ask_key = (pending.created_at, _message(note), note.reason)
+                    ask_key = (pending.created_at, _message(note))
                     if ask_key == self._last_asked_key:
                         continue
                     asked_keys.append(ask_key)
