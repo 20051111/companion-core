@@ -1141,9 +1141,19 @@ def AsyncWorker(core: CompanionCore, **kwargs) -> _AsyncWorker:
     return worker
 
 
-def _start_purify_drain_timer(pager: MemoryPager) -> threading.Event:
+class _PurifyDrainStop(threading.Event):
+    """Preserve the CLI's set() API and let workspace owners wait for an active drain."""
+
+    def __init__(self, thread: threading.Thread) -> None:
+        super().__init__()
+        self._thread = thread
+
+    def join(self, timeout: float | None = None) -> None:
+        self._thread.join(timeout)
+
+
+def _start_purify_drain_timer(pager: MemoryPager) -> _PurifyDrainStop:
     """Start the daemon periodic-drain thread; the returned Event stops it."""
-    stop_event = threading.Event()
 
     def drain_loop() -> None:
         while not stop_event.wait(PURIFY_DRAIN_INTERVAL_SECONDS):
@@ -1152,7 +1162,9 @@ def _start_purify_drain_timer(pager: MemoryPager) -> threading.Event:
             except Exception as exc:
                 logger.warning("后台提纯补齐失败：%s", exc)
 
-    threading.Thread(target=drain_loop, name="purify-drain", daemon=True).start()
+    thread = threading.Thread(target=drain_loop, name="purify-drain", daemon=True)
+    stop_event = _PurifyDrainStop(thread)
+    thread.start()
     return stop_event
 
 
