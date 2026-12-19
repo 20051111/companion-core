@@ -11,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
-from app import cli_chat, llm, memory_pager, mod_host, session_digest
+from app import cli_chat, config as app_config, llm, memory_pager, mod_host, session_digest
 from app.embedder import FakeEmbedder
 from mods.night_digest import cards, digest
 
@@ -180,3 +180,125 @@ def test_inherited_openai_keeps_mod_clients_disabled(make_core, sdk, caplog, mon
         assert host.background_task_client("topics", json_schema=_TOPICS, result_key="topics") is None
     assert any("background client unavailable" in msg and "backend" in msg for msg in caplog.messages)
     assert not sdk.calls
+
+
+# --- 库模式装配：工作区（配置 + 可写数据）与安装包内只读 Mod 源码分离 ---
+
+_PROBE_SOURCE = '''"""Library-mode probe mod: records the injected view handle and answers one hook."""
+
+VIEW = None
+
+
+def bind_view(view):
+    global VIEW
+    VIEW = view
+
+
+def on_process_start():
+    return "probe-mod-ready"
+'''
+
+
+@pytest.fixture
+def isolated_mod_modules():
+    """Isolate the ``mods`` import cache so another mods_root can be pinned for one test."""
+    saved = {name: module for name, module in sys.modules.items()
+             if name == "mods" or name.startswith("mods.")}
+    for name in saved:
+        del sys.modules[name]
+    try:
+        yield
+    finally:
+        for name in [name for name in sys.modules if name == "mods" or name.startswith("mods.")]:
+            del sys.modules[name]
+        sys.modules.update(saved)
+
+
+def _library_workspace(tmp_path, example_yaml_path):
+    """A client workspace: config + memory + declarations, with no mod source of its own."""
+    workspace = tmp_path / "workspace"
+    (workspace / "memory").mkdir(parents=True)
+    (workspace / "memory" / "SOUL.md").write_text("离线助手", encoding="utf-8")
+    (workspace / "memory" / "USER.md").write_text("测试用户", encoding="utf-8")
+    (workspace / "data").mkdir()
+    declarations = workspace / "config" / "mods"
+    declarations.mkdir(parents=True)
+    (declarations / "probe_mod.yaml").write_text(
+        "enabled: true\nmodule: mods.probe_mod\n", encoding="utf-8")
+    cfg = yaml.safe_load(example_yaml_path.read_text(encoding="utf-8"))
+    cfg["paths"] = {"memory_dir": "memory", "db_path": "data/episodic.db"}
+    cfg["api_keys"]["gemini"], cfg["endpoints"]["gemini"], cfg["models"]["main_chat"] = _MAIN
+    cfg["models"].update(main_chat_protocol="openai", main_chat_thinking_effort="none")
+    cfg["purify_backend"].update(kind="openai", workdir="agy", max_attempts=1)
+    cfg["mod_host"].update(enabled=True, config_dir="config/mods", data_dir="modsdata")
+    cfg["mod_backend"]["kind"] = "openai"
+    cfg.pop("background_api", None)
+    path = workspace / "config.yaml"
+    path.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+    return workspace, path
+
+
+def _tree(root):
+    return sorted(str(item.relative_to(root)) for item in root.rglob("*"))
+
+
+def test_library_mode_assembly_with_explicit_mods_root(
+    tmp_path, example_yaml_path, sdk, isolated_mod_modules, monkeypatch,
+):
+    workspace, config_path = _library_workspace(tmp_path, example_yaml_path)
+    install = tmp_path / "site-packages"
+    source = install / "mods" / "probe_mod" / "__init__.py"
+    source.parent.mkdir(parents=True)
+    source.write_text(_PROBE_SOURCE, encoding="utf-8")
+    before = _tree(install)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("显式装配不得依赖 find_repo_root")
+
+    monkeypatch.setattr(cli_chat, "find_repo_root", forbidden)
+    monkeypatch.setattr(app_config, "find_repo_root", forbidden)
+
+    core = cli_chat.build_core(
+        config_path=config_path, embedder=FakeEmbedder(), mods_root=install / "mods",
+    )
+    try:
+        host = core.mod_host
+        assert "probe_mod" in host.mods()
+        module = sys.modules["mods.probe_mod"]
+        assert Path(module.__file__).resolve() == source.resolve()
+        assert module.VIEW is not None
+        assert host.call_hook("on_process_start") == ("probe-mod-ready",)
+
+        # 配置与可写数据仍然归属工作区，安装目录保持只读。
+        assert Path(core.config.paths.memory_dir).resolve() == (workspace / "memory").resolve()
+        assert Path(core.config.paths.db_path).resolve() == (workspace / "data" / "episodic.db").resolve()
+        assert host.mod_config_path("probe_mod").resolve() == (
+            workspace / "config" / "mods" / "probe_mod.yaml").resolve()
+        assert host.mod_data_dir("probe_mod").resolve() == (
+            workspace / "modsdata" / "probe_mod").resolve()
+        assert host.write_mod_file("probe_mod", "note.md", "工作区可写") is True
+        assert (workspace / "modsdata" / "probe_mod" / "note.md").read_text(encoding="utf-8") == "工作区可写"
+        assert _tree(install) == before
+        assert not sdk.calls
+    finally:
+        core.mod_host.close()
+        core.store.close()
+
+
+def test_default_assembly_keeps_mods_under_repo_root(
+    tmp_path, example_yaml_path, sdk, isolated_mod_modules,
+):
+    workspace, config_path = _library_workspace(tmp_path, example_yaml_path)
+    source = workspace / "mods" / "probe_mod" / "__init__.py"
+    source.parent.mkdir(parents=True)
+    source.write_text(_PROBE_SOURCE, encoding="utf-8")
+
+    core = cli_chat.build_core(config_path=config_path, embedder=FakeEmbedder())
+    try:
+        assert "probe_mod" in core.mod_host.mods()
+        assert Path(sys.modules["mods.probe_mod"].__file__).resolve() == source.resolve()
+        assert core.mod_host.call_hook("on_process_start") == ("probe-mod-ready",)
+        assert not sdk.calls
+    finally:
+        core.mod_host.close()
+        core.store.close()

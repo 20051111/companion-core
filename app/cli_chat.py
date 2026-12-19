@@ -222,11 +222,14 @@ def load_config(config_path: str | Path | None = None) -> Config:
 
 def build_core(
     config_path: str | Path | None = None, *, embedder: Embedder | None = None,
+    mods_root: str | Path | None = None,
 ) -> CompanionCore:
+    """Use the config directory as workspace; mods_root overrides only the Mod source tree."""
     cfg = load_config(config_path)
     repo_root = find_repo_root() if config_path is None else Path(config_path).resolve().parent
     view = _CoreView()
-    mod_host = ModHost(repo_root, cfg, view=view)
+    host_kwargs = {"mods_root": mods_root} if mods_root is not None else {}
+    mod_host = ModHost(repo_root, cfg, view=view, **host_kwargs)
     # Inbound (direct read) and outbound/service-port sides of media are independent switches on
     # top of the master ``media.enabled``. Both default to true, so the default build is
     # byte-identical to the previous single-switch behaviour.

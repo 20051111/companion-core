@@ -560,15 +560,16 @@ class _LocalFinder:
         return self.specs.get(fullname)
 
 
-def _local_specs(root: Path, declaration: ModDeclaration) -> dict[str, ModuleSpec]:
+def _local_specs(mods_root: Path, declaration: ModDeclaration) -> dict[str, ModuleSpec]:
+    """Map the logical 'mods' package directly to the selected source directory."""
     parts = declaration.module.split(".")
     if parts[:2] != ["mods", declaration.name]:
         raise ValueError("module outside its mod directory")
-    mod_root = root / "mods" / declaration.name
+    mod_root = mods_root / declaration.name
     specs = {}
     for index in range(1, len(parts) + 1):
         qualified = ".".join(parts[:index])
-        entry = root.joinpath(*parts[:index])
+        entry = mods_root.joinpath(*parts[1:index])
         if _linked(entry) or (index <= 2 and not entry.is_dir()):
             raise ValueError("invalid package directory")
         folder = entry if entry.is_dir() else None
@@ -599,8 +600,8 @@ def _local_specs(root: Path, declaration: ModDeclaration) -> dict[str, ModuleSpe
     return specs
 
 
-def _import_mod(root: Path, declaration: ModDeclaration) -> ModuleType:
-    finder = _LocalFinder(_local_specs(root, declaration))
+def _import_mod(mods_root: Path, declaration: ModDeclaration) -> ModuleType:
+    finder = _LocalFinder(_local_specs(mods_root, declaration))
     previous = sys.dont_write_bytecode
     sys.meta_path.insert(0, finder)
     sys.dont_write_bytecode = True
@@ -613,8 +614,12 @@ def _import_mod(root: Path, declaration: ModDeclaration) -> ModuleType:
 
 class ModHost:
     def __init__(self, repo_root: str | Path, config: Config, *, view: ReadOnlyView | None = None,
-                 media_library: MediaLibrary | None = None, clock: Callable[[], int] | None = None) -> None:
+                 media_library: MediaLibrary | None = None, clock: Callable[[], int] | None = None,
+                 mods_root: str | Path | None = None) -> None:
         self._root = Path(repo_root).resolve()
+        # Keep the final directory link visible to _local_specs, including in the default layout.
+        self._mods_root = self._root / "mods" if mods_root is None else Path(mods_root).absolute()
+        self._explicit_mods_root = mods_root is not None
         self._config = config
         self._view = view
         self._backends = BackendRegistry(on_register=self._backend_registered)
@@ -1119,7 +1124,7 @@ class ModHost:
             for name in ready:
                 declaration = pending.pop(name)
                 try:
-                    module = _import_mod(self._root, declaration)
+                    module = _import_mod(self._mods_root, declaration)
                     self._bind_module(name, module, building, rules)
                     if media_enabled:
                         self._stage_provider(name, module, media)
@@ -1322,7 +1327,7 @@ class ModHost:
                 raise ValueError("linked storage path")
         resolved = target.resolve()
         protected = (
-            self._root / "memory", self._root / "data", self._root / "mods",
+            self._root / "memory", self._root / "data", self._root / "mods", self._mods_root,
             self._root / "app", self._root / "tests", self._root / "config", self._root / ".git",
             self._root / self._config.mod_host.config_dir,
             self._root / self._config.paths.memory_dir, self._root / self._config.paths.db_path,
@@ -1460,6 +1465,26 @@ class ModHost:
             for card in retained:
                 provider.register_digest_card(card.slot, card.prompt_fragment, card.schema)
 
+    def _start_in_workspace(self, module: ModuleType, callback: Callable, *args: object) -> object:
+        """Bridge legacy startup hooks that locate modsdata relative to their source tree."""
+        namespace = vars(module)
+        overrides = {}
+        if callable(namespace.get("find_repo_root")):
+            overrides["find_repo_root"] = lambda source=None: self._root
+        elif module.__name__ == "mods.mind_spark":
+            # This entry point derives the workspace directly from __file__. Leave the real
+            # spec and package search path intact for relative imports.
+            overrides["__file__"] = str(self._root / "mods" / "mind_spark" / "__init__.py")
+        original = {key: namespace[key] for key in overrides}
+        previous = sys.dont_write_bytecode
+        try:
+            namespace.update(overrides)
+            sys.dont_write_bytecode = True  # Some packages import their helpers only at startup.
+            return callback(*args)
+        finally:
+            sys.dont_write_bytecode = previous
+            namespace.update(original)
+
     def call_hook(self, name: str, *args: object, default: object | None = None) -> tuple[object, ...]:
         if not self._config.mod_host.enabled:
             return ()
@@ -1471,7 +1496,11 @@ class ModHost:
             callback = getattr(module, name, None)
             if not callable(callback):
                 continue
-            result = call(f"mods.{mod_name}.{name}", callback, *args, default=default)
+            if name == "on_process_start" and self._explicit_mods_root:
+                result = call(f"mods.{mod_name}.{name}", self._start_in_workspace, module, callback,
+                              *args, default=default)
+            else:
+                result = call(f"mods.{mod_name}.{name}", callback, *args, default=default)
             if result is not None:
                 results.append(result)
         if name == "on_process_start" and not self._state_closed:

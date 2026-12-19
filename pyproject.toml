@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "companion-core"
+version = "0.3.1"
+requires-python = ">=3.12"
+dependencies = [
+    "google-genai>=1.0.0",
+    "openai>=1.40.0",
+    "httpx>=0.27.0",
+    "PyYAML>=6.0",
+    "numpy>=1.26",
+    "tzdata>=2024.1",
+    "fastembed>=0.4.0",
+    "tiktoken>=0.7.0",
+    "websockets>=13,<18",
+    "av>=14.0.0",
+]
+
+[tool.setuptools.packages.find]
+namespaces = true
+include = ["app", "app.*", "mods", "mods.*"]
+exclude = ["tests", "tests.*", "*.tests", "*.tests.*", "*.__pycache__"]
