@@ -47,6 +47,12 @@ PLAN.md
 PLAN-v0.3.1-exe.md
 AGENTS.md
 
+# --- 客户端 UI 原型（复刻基准；权威副本在 companion-core-client/web/reference/preview.html） ---
+preview.html
+
+# --- 本地可编辑安装产物（客户端 venv 装引擎时生成） ---
+companion_core.egg-info/
+
 # --- 快照回拉目录（PLAN §9.7：本机只读，绝不入库） ---
 .snapshots/
 
