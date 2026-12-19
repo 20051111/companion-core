@@ -27,13 +27,6 @@
   ``sleep_rhythm`` / ``life_calendar``，从不读 ``mind_spark``；而 ``mods/MOD_LINKAGE.md`` §四.6
   明确「单次提醒契约 > 未回复熔断 / 睡眠静音」。因此本文件**不**断言「熔断期间 routine_keeper
   提醒不开口」，该口径冲突留待 L1 拍板，不在本阶段改生产代码。
-- 裁决 5 的「粘人度回撤」在生产链路里**没有事件驱动实现**（``mood_climate.on_event`` 只消费
-  ``on_woke_up``）。本文件只断言可离线验证的两半：① ``mind_spark`` 未回复负反馈只结算一次且
-  熔断锁死、主动频率收敛到 0；② 粘人度按 ``mood_climate`` 自身规则连续负向评估**单调回落**，
-  落到「收着」阈值后 ``mind_spark`` 停止开口。
-- ``mood_climate.exposed_state()`` 的 ``clinginess_value`` 是 0–100 刻度，而 ``sleep_rhythm._clinginess()``
-  只接受 0–1（``tests/mods/test_m12_state_combo.py`` 已记录）。裁决 1 因此额外用 ``sleep_rhythm``
-  自己的纯函数层以 ``clinginess=1.0`` 断言「硬上限恒优先」，不依赖跨 mod 刻度口径。
 """
 
 from __future__ import annotations
@@ -181,11 +174,20 @@ def test_hard_limit_beats_mood_clinginess(m12_harness):
     m12_harness.build_host(["mood_climate", "sleep_rhythm"], view=view)
     sleep_mod = _module("sleep_rhythm")
 
-    # 粘人度拉满（0–100 刻度），走真实管理员命令口。
-    reply = m12_harness.command("/mood", "set 平 100 联调注入的客观原因")
-    assert isinstance(reply, str) and "已设定" in reply, reply
-    _refresh(m12_harness)
-    assert m12_harness.peer_state("mood_climate").get("clinginess_value") == 100
+    def set_clinginess(value):
+        reply = m12_harness.command("/mood", f"set 平 {value} 联调注入的客观原因")
+        assert isinstance(reply, str) and "已设定" in reply, reply
+        _refresh(m12_harness)
+        assert m12_harness.peer_state("mood_climate").get("clinginess_value") == value
+        return sleep_mod._clinginess()
+
+    # 真实 0–100 刻度的 1 分不能误读成旧口径的满分。最后保持满分进入热聊。
+    lowest = set_clinginess(0)
+    low = set_clinginess(1)
+    normal = set_clinginess(50)
+    high = set_clinginess(100)
+    assert lowest == 0.0 and normal == 0.5 and high == 1.0
+    assert lowest < low < normal
 
     # 先跑一次 tick 让本周期计划落定（之后不再重抽，判定完全可复现）。
     _drive("sleep_rhythm")
@@ -200,17 +202,20 @@ def test_hard_limit_beats_mood_clinginess(m12_harness):
     assert sleep_mod._state.state != "SLEEPING", "硬上限之前不得被粘滞提前拖下线"
     state_before = sleep_mod._state
 
-    # 纯函数层：即使按 sleep_rhythm 自己的 0–1 口径把粘人度拉满，硬上限判定仍恒优先。
+    # 将作息模块从真实 peer_state 读到的值直接送入冷却与硬上限判定。
     engine = sys.modules["mods.sleep_rhythm.engine"]
     params = sleep_mod._params
-    assert engine.effective_cooldown_minutes(params, clinginess=1.0) > \
-        engine.effective_cooldown_minutes(params, clinginess=0.0), "粘人度应只调制冷却时长"
+    base = engine.effective_cooldown_minutes(params)
+    assert engine.effective_cooldown_minutes(params, clinginess=normal) == base
+    assert engine.effective_cooldown_minutes(params, clinginess=lowest) < base
+    assert engine.effective_cooldown_minutes(params, clinginess=low) < base
+    assert engine.effective_cooldown_minutes(params, clinginess=high) > base
     hot = m12_harness.clock.time() - 60
     kept = engine.advance(state_before, params, plan.hard_limit - 120,
-                          last_message_at=hot, clinginess=1.0, pending_count=0)
+                          last_message_at=hot, clinginess=high, pending_count=0)
     assert getattr(kept.state, "state", "") != "SLEEPING", "未到硬上限不得入睡"
     forced = engine.advance(state_before, params, plan.hard_limit + 60,
-                            last_message_at=hot, clinginess=1.0, pending_count=0)
+                            last_message_at=hot, clinginess=high, pending_count=0)
     assert getattr(forced.state, "state", "") == "SLEEPING", "到硬上限必须入睡（粘滞不得突破）"
     assert [payload.get("reason") for name, payload in forced.events
             if name == EVENT_ENTERING_SLEEP] == ["hard_limit"]
@@ -368,15 +373,17 @@ def test_goodnight_still_fires_without_farewell(m12_harness):
 
 
 def test_unanswered_negative_feedback_converges(m12_harness):
-    """裁决 5（上半）：单向负反馈收敛 —— 未回复只结算一次，熔断锁死，主动频率收敛到 0。"""
+    """裁决 5：未回复只结算一次，事件驱动粘人度回撤，熔断期间不追发。"""
     m12_harness.clock.set(DAY)
-    m12_harness.build_host(["mind_spark"])
+    m12_harness.build_host(["mood_climate", "mind_spark"])
     m12_harness.set_result("verdict", PASS_VERDICT)
 
     m12_harness.host.publish("m12_probe", SIGNAL, _signal(m12_harness.clock.time(), "probe:first"))
     assert len(m12_harness.turns.of_kind(HOST_TURN_PROACTIVE)) == 1
     _refresh(m12_harness)
     assert m12_harness.peer_state("mind_spark")["awaiting_reply"] is True
+
+    before = m12_harness.peer_state("mood_climate")["clinginess_value"]
 
     # 超过未回复判定等待后结算一次负反馈；熔断保持锁死。
     m12_harness.clock.advance(UNANSWERED_HOURS * 3600)
@@ -386,6 +393,8 @@ def test_unanswered_negative_feedback_converges(m12_harness):
     assert outcomes[0][2]["outcome"] == OUTCOME_UNANSWERED
     _refresh(m12_harness)
     assert m12_harness.peer_state("mind_spark")["awaiting_reply"] is True, "超时不得解除熔断"
+    after = m12_harness.peer_state("mood_climate")["clinginess_value"]
+    assert after < before, f"未回复事件应触发粘人度回撤：{before} → {after}"
 
     # 继续单向负反馈（换来源的新引信 + 反复 tick）：一律不再评估、不再开口、不重复结算。
     for index in range(2):
@@ -404,7 +413,7 @@ def test_unanswered_negative_feedback_converges(m12_harness):
 
 
 def test_clinginess_decline_stops_proactive(m12_harness):
-    """裁决 5（下半）：粘人度连续负向评估单调回落，落到「收着」阈值后总闸门停止开口。"""
+    """裁决 5：粘人度连续负向评估单调回落，落到「收着」阈值后总闸门停止开口。"""
     m12_harness.clock.set(DAY)
     m12_harness.build_host(["mood_climate", "mind_spark"])
     m12_harness.set_result("verdict", VETO_VERDICT)

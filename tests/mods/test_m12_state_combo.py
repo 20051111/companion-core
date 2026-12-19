@@ -14,10 +14,13 @@
   **已被宿主加载**的模块对象做只读驱动 / 钩子替换。
 - 不改 ``m12_harness.py``（并发安全）。
 
-已知观察（不在本文件断言为「期望行为」，只按契约断言可安全降级）：
-``mood_climate.exposed_state()`` 暴露的 ``clinginess_value`` 是 0–100 刻度，而
-``sleep_rhythm`` 的 ``_clinginess()`` 只接受 0–1，真实联调里粘人度调制会静默回落成
-「只用基准冷却」。这是刻度口径不一致的**真实缺口**，需 L1 拍板后再改生产代码。
+跨 Mod 联动口径（M12 联调缺口已修复，本文件按**真实链路已接通**断言）：
+
+- ``mood_climate.exposed_state()`` 的 ``clinginess_value`` 是 0–100 刻度，``sleep_rhythm._clinginess()``
+  已按同时暴露的 ``clinginess_base`` 归一化为 0–1（基线 → 0.5、贴近 → > 0.5、收着 → < 0.5），
+  因此 ``effective_cooldown_minutes`` 的粘人度调制在真实链路上生效（硬上限仍恒优先）。
+- ``mood_climate.on_event`` 已消费 ``mind_spark`` 广播的 ``on_proactive_outcome``：
+  ``unanswered`` → 粘人度确定性小幅回撤并记录客观原因；``engaged`` → 小幅正向微调；非法 payload 静默忽略。
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from app.context_builder import ContextBuilder, build_system_instruction
+from app.mod_host import HOST_TURN_PROACTIVE
 from app.rawlog import RawLog
 
 try:  # 仓库根在 sys.path 上时走包路径；否则退回 pytest 预置的 tests/mods 目录。
@@ -71,6 +75,21 @@ SIM_DATE = "2027-03-10"
 DAYLIGHT = datetime(2027, 3, 10, 14, 0, 0)
 EVENT_NAME = "联调事件"
 
+#: ``mind_spark`` 统一外部引信事件名（``mods.mind_spark.intake.SIGNAL_NAME`` 口径）。
+SIGNAL = "spark_signal"
+
+#: ``mind_spark`` 广播的主动结果事件名（``mods.mind_spark.outcome`` 口径）。
+OUTCOME_EVENT = "on_proactive_outcome"
+
+#: ``mind_spark`` 后台评估结果槽：三问全 true 才放行主动开口。
+PASS_VERDICT = {"verdict": {"authentic": True, "natural": True, "necessary": True}}
+
+#: 未回复判定等待（默认 ``params.unanswered_minutes`` = 120 分钟），留足余量。
+UNANSWERED_HOURS = 3
+
+#: ``/mood set`` 用的客观原因（只写互动事实，不写心理描写）。
+MOOD_REASON = "联调注入的客观原因"
+
 #: 最小静态头素材（与范围 1 基线用例同口径）。
 NOW = 1_800_000_000
 SOUL = "  soul <voice>v</voice>\n<protocol>x &amp; y</protocol>\n"
@@ -106,6 +125,41 @@ def _set_daylight(harness) -> None:
     harness.clock.set(DAYLIGHT)
 
 
+def _refresh(harness) -> None:
+    """经宿主真实钩子刷新 ``peer_state`` 缓存（``on_turn_end`` 属宿主状态刷新钩子）。"""
+    harness.call_hook("on_turn_end", harness.turn("", msg_ids=(1,)), "")
+
+
+def _drive(name: str) -> None:
+    """只跑该 Mod 自己的 ``scheduled_jobs()`` 回调（不跑别人的 tick，判定更可控）。"""
+    module = _module(name)
+    jobs = module.scheduled_jobs()
+    assert jobs, f"{name} 应注册本地 tick"
+    for _interval, callback in jobs:
+        callback()
+
+
+def _signal(now: float, label: str) -> dict:
+    """一条**带真实锚点**的外部引信载荷（经宿主真实 ``publish`` 通道投递）。"""
+    return {
+        "signal": SIGNAL,
+        "source": "m12_probe",
+        "fact": "联调注入的客观事实",
+        "cooldown_label": label,
+        "generated_at": float(now),
+        "ttl_seconds": 3600,
+    }
+
+
+def _events(harness, name: str, publisher: str | None = None) -> tuple:
+    """宿主真实 ``publish`` 通道上出现过的指定事件。"""
+    return tuple(
+        (owner, event, payload)
+        for owner, event, payload in harness.events
+        if event == name and (publisher is None or owner == publisher)
+    )
+
+
 def _prime_blocks(harness) -> None:
     """让 ``mood_climate`` 与 ``life_calendar`` 各自确定性地产出一个动态块。"""
     reply = harness.command("/mood", "set 闷 收着 联调注入的客观原因")
@@ -138,6 +192,7 @@ def _assert_runtime_writes_confined(harness) -> None:
     """临时仓库根下的运行期产物只允许落在 ``modsdata/<自己的 mod 名>/``。"""
     root = harness.root
     assert root is not None
+    allowed_mods = set(harness.host.mods())
     static = {"mods", "config", "ARCHITECTURE.md", "config.example.yaml", "config.yaml"}
     for path in root.rglob("*"):
         if not path.is_file():
@@ -146,7 +201,7 @@ def _assert_runtime_writes_confined(harness) -> None:
         if relative.parts[0] in static:
             continue
         assert relative.parts[0] == "modsdata", f"写到了 modsdata 之外：{relative}"
-        assert len(relative.parts) >= 2 and relative.parts[1] in COMBO, (
+        assert len(relative.parts) >= 2 and relative.parts[1] in allowed_mods, (
             f"写到了组合之外的 Mod 目录：{relative}"
         )
 
@@ -333,11 +388,14 @@ def test_state_combo_degrades_when_upstream_missing(m12_harness, subset):
         calendar = sleep_module._calendar_state()
         clinginess = sleep_module._clinginess()
         assert isinstance(calendar, dict)
-        assert clinginess is None or 0.0 <= clinginess <= 1.0
+        if "mood_climate" in subset:
+            # 上游已启用且有有效状态：必须拿到真实归一化粘人度，不允许用 None 放宽。
+            assert clinginess is not None, "上游已启用时不得降级成只用基准冷却"
+            assert 0.0 <= clinginess <= 1.0
+        else:
+            assert clinginess is None, "上游缺失时必须按基准冷却降级"
         if "life_calendar" not in subset:
             assert calendar == {}, "上游缺失时必须按空日历降级"
-        if "mood_climate" not in subset:
-            assert clinginess is None, "上游缺失时必须按基准冷却降级"
 
     names = set(m12_harness.command_names())
     for name in subset:
@@ -416,6 +474,136 @@ def test_state_combo_admin_commands_are_independent(m12_harness):
 
     assert len(set(replies.values())) == len(COMBO), "三个命令的回复必须互不相同"
     assert m12_harness.command("/m12_unknown", "status", is_admin=True) is None
+
+    _assert_runtime_writes_confined(m12_harness)
+    m12_harness.assert_no_outside_writes()
+
+
+# --------------------------------------------------------------------------- ⑤ 真实粘人度刻度
+
+
+def test_sleep_rhythm_cooldown_follows_real_mood_clinginess(m12_harness):
+    """真实 0–100 粘人度下冷却调制生效：基线≈0.5、贴近>0.5、收着<0.5，冷却按正确方向变化。"""
+    _set_daylight(m12_harness)
+    m12_harness.build_host(["mood_climate", "sleep_rhythm"])
+    sleep_module = _module("sleep_rhythm")
+    params = sleep_module._params
+    assert params is not None, "sleep_rhythm 运行态未创建"
+    _drive("sleep_rhythm")  # 先跑一次 tick：让 engine 子模块被宿主已加载的 mod 惰性导入
+    engine = sys.modules["mods.sleep_rhythm.engine"]
+
+    _refresh(m12_harness)
+    baseline = sleep_module._clinginess()
+    assert baseline is not None, "上游已启用且有有效状态时不得降级成 None"
+    assert 0.0 <= baseline <= 1.0
+    assert baseline == pytest.approx(0.5, abs=1e-6), baseline
+
+    levels = {}
+    for token in ("贴近", "收着"):
+        reply = m12_harness.command("/mood", f"set 平 {token} {MOOD_REASON}")
+        assert isinstance(reply, str) and "已设定" in reply, reply
+        _refresh(m12_harness)
+        level = sleep_module._clinginess()
+        assert level is not None, f"{token}: 上游已启用时不得降级成 None"
+        assert 0.0 <= level <= 1.0, level
+        levels[token] = level
+
+    assert levels["贴近"] > 0.5 > levels["收着"], levels
+
+    # 真实链路上的冷却方向：粘人时多留一会、收着时聊完即收；缺省仍是基准冷却。
+    base = engine.effective_cooldown_minutes(params)
+    assert engine.effective_cooldown_minutes(params, clinginess=None) == base
+    steady = engine.effective_cooldown_minutes(params, clinginess=baseline)
+    clingy = engine.effective_cooldown_minutes(params, clinginess=levels["贴近"])
+    calm = engine.effective_cooldown_minutes(params, clinginess=levels["收着"])
+    assert steady == base, (steady, base)
+    assert calm <= steady <= clingy, (calm, steady, clingy)
+    assert clingy > calm, "粘人时必须多留一会、收着时聊完即收"
+
+    # 调制只影响冷却时长：粘人度拉满也只把容忍时间拉长，最晚硬上限由 engine 恒优先裁决
+    # （跨 Mod 真实链路的硬上限优先级由 tests/mods/test_m12_conflicts.py 裁决 1 断言）。
+    assert engine.effective_cooldown_minutes(params, clinginess=1.0) >= clingy
+    assert engine.effective_cooldown_minutes(params, bilateral_farewell=True) <= base
+
+    _assert_runtime_writes_confined(m12_harness)
+    m12_harness.assert_no_outside_writes()
+
+
+# --------------------------------------------------------------------------- ⑥ 未回复事件驱动
+
+
+def test_unanswered_outcome_pulls_back_clinginess_through_real_chain(m12_harness):
+    """真实链路：mind_spark 结算 unanswered → mood_climate 粘人度回撤并记录客观原因。"""
+    _set_daylight(m12_harness)
+    m12_harness.build_host(["mood_climate", "mind_spark", "sleep_rhythm"])
+    m12_harness.set_result("verdict", PASS_VERDICT)
+
+    m12_harness.host.publish("m12_probe", SIGNAL, _signal(m12_harness.clock.time(), "probe:m12"))
+    assert len(m12_harness.turns.of_kind(HOST_TURN_PROACTIVE)) == 1
+    _refresh(m12_harness)
+    assert m12_harness.peer_state("mind_spark")["awaiting_reply"] is True
+
+    before = m12_harness.peer_state("mood_climate")["clinginess_value"]
+    level_before = _module("sleep_rhythm")._clinginess()
+    assert level_before is not None
+
+    m12_harness.clock.advance(UNANSWERED_HOURS * 3600)
+    _drive("mind_spark")
+
+    outcomes = _events(m12_harness, OUTCOME_EVENT, "mind_spark")
+    assert len(outcomes) == 1, f"负反馈只应结算一次：{outcomes}"
+    payload = outcomes[0][2]
+    assert payload["outcome"] == "unanswered"
+
+    _refresh(m12_harness)
+    after = m12_harness.peer_state("mood_climate")
+    assert after["clinginess_value"] < before, (before, after["clinginess_value"])
+    mood_module = _module("mood_climate")
+    assert mood_module._runtime.state.reason == payload["reason"]
+
+    level_after = _module("sleep_rhythm")._clinginess()
+    assert level_after is not None and level_after < level_before, (level_before, level_after)
+
+    # 再怎么 tick 也不重复结算、不重复回撤（自然衰减只会把偏移拉回基线）。
+    m12_harness.clock.advance(3600)
+    _drive("mind_spark")
+    assert len(_events(m12_harness, OUTCOME_EVENT, "mind_spark")) == 1
+    _refresh(m12_harness)
+    assert m12_harness.peer_state("mood_climate")["clinginess_value"] >= after["clinginess_value"]
+
+    _assert_runtime_writes_confined(m12_harness)
+    m12_harness.assert_no_outside_writes()
+
+
+def test_engaged_outcome_and_invalid_payloads(m12_harness):
+    """engaged → 粘人度正向微调；非法 payload 一律零状态变更、零异常。"""
+    _set_daylight(m12_harness)
+    m12_harness.build_host(["mood_climate"])
+    mood_module = _module("mood_climate")
+    runtime = mood_module._runtime
+    assert runtime is not None, "mood_climate 运行态未创建"
+
+    _refresh(m12_harness)
+    before = m12_harness.peer_state("mood_climate")["clinginess_value"]
+    stamp = m12_harness.clock.time()
+    reason = "用户明确回应了上一条主动消息"
+
+    m12_harness.host.publish("mind_spark", OUTCOME_EVENT, {
+        "outcome": "engaged", "at": stamp, "sent_at": stamp - 60, "reason": reason,
+    })
+    _refresh(m12_harness)
+    engaged = m12_harness.peer_state("mood_climate")
+    assert engaged["clinginess_value"] > before, (before, engaged["clinginess_value"])
+    assert runtime.state.reason == reason
+
+    # 非法 payload：非 dict / 缺 outcome / 未知 outcome / 缺 at → 不改状态、不抛异常。
+    frozen = runtime.state
+    for payload in ("not-a-dict", None, {"at": stamp}, {"outcome": "bogus", "at": stamp},
+                    {"outcome": "unanswered"}):
+        mood_module.on_event(OUTCOME_EVENT, payload)
+    assert runtime.state == frozen, "非法 payload 不得改动状态"
+    _refresh(m12_harness)
+    assert m12_harness.peer_state("mood_climate")["clinginess_value"] == engaged["clinginess_value"]
 
     _assert_runtime_writes_confined(m12_harness)
     m12_harness.assert_no_outside_writes()

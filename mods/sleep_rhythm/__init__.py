@@ -434,7 +434,7 @@ def _clinginess() -> float | None:
 
     两种上游口径都接受：
 
-    - 旧口径：``clinginess_value`` 已在 ``[0, 1]`` 内 → 原样返回。
+    - 旧口径：无明确百分制基线（``clinginess_base > 1``）且值在 ``[0, 1]`` 内时原样返回。
     - 真实口径（0–100 刻度）：以同时暴露的 ``clinginess_base`` 为锚归一化 ——
       ``0.5 + (value - base) / (2 * base)``（基线 → 0.5，贴近 → > 0.5，收着 → < 0.5）；
       基线缺失 / 非法 / ``<= 0`` 时退化为 ``value / 100``。
@@ -447,9 +447,9 @@ def _clinginess() -> float | None:
     value = _number(state.get("clinginess_value"))
     if value is None:
         return None
-    if value <= 1.0:
-        return value
     base = _number(state.get("clinginess_base"))
+    if value <= 1.0 and (base is None or base <= 1.0):
+        return value
     if base is not None and base > 0:
         level = 0.5 + (value - base) / (2 * base)
     else:

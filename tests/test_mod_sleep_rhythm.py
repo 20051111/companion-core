@@ -1491,6 +1491,14 @@ def test_clinginess_falls_back_to_percent_when_base_missing_or_invalid(host):
     assert _clinginess_from(host, {"clinginess_value": 80}) == pytest.approx(0.8)
 
 
+@pytest.mark.parametrize("value", [0.5, 1])
+def test_percent_base_disambiguates_low_clinginess_and_shortens_cooldown(host, value):
+    level = _clinginess_from(host, {"clinginess_value": value, "clinginess_base": 50})
+    assert level == pytest.approx(value / 100)
+    baseline = sr_engine.effective_cooldown_minutes(PARAMS)
+    assert sr_engine.effective_cooldown_minutes(PARAMS, clinginess=level) < baseline
+
+
 def test_clinginess_keeps_legacy_zero_to_one_input(host):
     legacy = _clinginess_from(host, {"clinginess_value": 1.0})
     assert legacy is not None and 0.0 <= legacy <= 1.0
