@@ -160,6 +160,7 @@ class ParseRequest:
     rule_ids: tuple[str, ...] = ()
     followup: bool = False
     reminder_id: str | None = None
+    question: str = ""
 
 
 # ───────────────────────────── 纯函数工具 ─────────────────────────────
@@ -291,6 +292,89 @@ def describe_reminder(item: object) -> str:
                            if 0 <= day <= 6)
         return f"每周{labels} {clock}"
     return f"未知周期 {clock}"
+
+
+_NEUTRAL_DAY_WORDS = {0: "今天", 1: "明天", 2: "后天", 3: "大后天"}
+
+
+def _meridiem_group(word: str) -> str:
+    if word in schedule._MERIDIEM_AM:
+        return "am"
+    if word in schedule._MERIDIEM_NOON:
+        return "noon"
+    if word in schedule._MERIDIEM_PM:
+        return "pm"
+    return ""
+
+
+def _scan_day_words(text: str) -> tuple[list[int], list[str]]:
+    body = schedule._normalize(text)
+    offsets: list[int] = []
+    meridiems: list[str] = []
+    for word, offset, hint in schedule._DAY_WORDS:
+        if word in body:
+            offsets.append(offset)
+            if hint is not None:
+                meridiems.append(hint)
+            body = body.replace(word, "")
+    for word in sorted(schedule._MERIDIEM_ALL, key=len, reverse=True):
+        if word in body:
+            meridiems.append(word)
+            body = body.replace(word, "")
+    return offsets, meridiems
+
+
+def _extract_context_hints(*texts: object) -> tuple[int | None, str]:
+    """从原托付和待澄清问题中提取无冲突的相对日期偏移与时段词。"""
+    offsets: set[int] = set()
+    meridiems: list[str] = []
+    for text in texts:
+        if not isinstance(text, str) or not text:
+            continue
+        found_offsets, found_meridiems = _scan_day_words(text)
+        offsets.update(found_offsets)
+        meridiems.extend(found_meridiems)
+    offset: int | None = None
+    if len(offsets) == 1:
+        only = next(iter(offsets))
+        if only in _NEUTRAL_DAY_WORDS:
+            offset = only
+    meridiem = ""
+    groups = {_meridiem_group(word) for word in meridiems if _meridiem_group(word)}
+    if len(groups) == 1:
+        meridiem = meridiems[0]
+    return offset, meridiem
+
+
+def _has_date_or_cycle_anchor(body: str) -> bool:
+    if any(word in body for word, _, _ in schedule._DAY_WORDS):
+        return True
+    return any(regex.search(body) is not None for regex in (
+        schedule._WEEKLY_RE, schedule._DAILY_RE, schedule._WORKDAY_RE, schedule._WEEKEND_RE,
+        schedule._YMD_RE, schedule._ISO_RE, schedule._MD_RE, schedule._WEEKDAY_RE,
+    ))
+
+
+def _enriched_followup_candidate(answer: str, original: str, question: str) -> str:
+    """追问补答缺日期或时段词时，用原托付/待澄清问题里的无冲突线索补齐。"""
+    body = schedule._normalize(answer)
+    match = schedule._CLOCK_RE.search(body)
+    if match is None:
+        return ""
+    offset, meridiem = _extract_context_hints(original, question)
+    day_prefix = _NEUTRAL_DAY_WORDS[offset] if (offset is not None and not _has_date_or_cycle_anchor(body)) else ""
+    hour = schedule._number(match.group("hour"))
+    colon_form = match.group("colon") is not None
+    need_meridiem = (
+        bool(meridiem)
+        and match.group("meridiem") is None
+        and not any(word in body for word in schedule._MERIDIEM_ALL)
+        and not colon_form
+        and (hour is None or 0 < hour <= 12)
+    )
+    meridiem_prefix = meridiem if need_meridiem else ""
+    prefix = day_prefix + meridiem_prefix
+    return f"{prefix}{body}" if prefix else ""
 
 
 def _target_question(reason: str) -> str:
@@ -462,7 +546,11 @@ class Intake:
             if current is None:
                 current = self._live_pending(self._now())
             if current is not None:
-                return IntakeOutcome(STATUS_ASK, feedback=current.question,
+                feedback = current.question
+                if ((reason in _REASON_QUESTIONS or reason == "time_conflict")
+                        and question and question != current.question):
+                    feedback = f"{current.question}（本次未存上：{question}）"
+                return IntakeOutcome(STATUS_ASK, feedback=feedback,
                                      question=current.question, reason=reason, pending=True)
         persisted = False
         if request is not None:
@@ -511,6 +599,7 @@ class Intake:
             request = ParseRequest(
                 text=f"{pending.text}\n{text}", original=pending.text, anchor=anchor,
                 rule_ids=hits, followup=True, reminder_id=pending.reminder_id,
+                question=pending.question,
             )
         else:
             request = ParseRequest(text=text, original=text, anchor=moment, rule_ids=hits)
@@ -552,6 +641,7 @@ class Intake:
         system, user = analysis.build_parse_prompt(
             request.text, now=request.anchor, timezone_name=self._timezone,
             known_reminders=self._known(), rule_ids=request.rule_ids,
+            pending_question=request.question,
         )
         return client.chat(system_instruction=system, history=[], user_text=user)
 
@@ -612,8 +702,9 @@ class Intake:
         return self.manage(parsed.operation, parsed.target, request=request)
 
     def _anchor_specs(self, request: ParseRequest) -> tuple[list[object], str]:
-        """原文时间锚点的确定性解析；追问时按“补充回答 → 原文+回答 → 回答+原文”依次尝试。"""
+        """原文时间锚点的确定性解析；追问时依次尝试原拼接，失败再用无冲突上下文补齐缺项。"""
         candidates = [request.text]
+        answer = ""
         if request.followup and request.original and request.original != request.text:
             answer = request.text.split("\n", 1)[1] if "\n" in request.text else request.text
             candidates = [answer, f"{request.original}\n{answer}", f"{answer}\n{request.original}"]
@@ -626,6 +717,14 @@ class Intake:
                     resolved.append(result.spec)
             elif not first_reason:
                 first_reason = result.reason
+        if not resolved and request.followup and answer:
+            enriched = _enriched_followup_candidate(answer, request.original, request.question)
+            if enriched:
+                result = schedule.parse_time_expression(enriched, now=request.anchor)
+                if result.ok:
+                    resolved.append(result.spec)
+                elif result.reason:
+                    first_reason = result.reason
         return resolved, first_reason
 
     def _find_duplicate(self, subject: object, spec: object) -> object | None:
@@ -649,7 +748,8 @@ class Intake:
         current = self._live_pending(self._now())
         if current is not None:
             # 只有属于原托付、沿用原锚点且不带新管理意图的补答才能落卡。
-            if (self._matching_pending(request) is None or request.rule_ids
+            management = any(rule in MANAGEMENT_RULE_IDS for rule in request.rule_ids)
+            if (self._matching_pending(request) is None or management
                     or not _subject_in_original(parsed.subject, request.original)):
                 return self._pending_hold()
         return self._create_validated(parsed, request)

@@ -47,6 +47,7 @@ class Runtime:
         self._waiting = deque()
         self._notes = []
         self._fallback = []
+        self._last_asked_key = None
         self._queued = False
         if rules is not None:
             self.bind_rules(rules)
@@ -101,6 +102,7 @@ class Runtime:
             self._waiting.clear()
             self._notes.clear()
             self._fallback.clear()
+            self._last_asked_key = None
 
     close = stop
     on_process_start = start
@@ -200,6 +202,16 @@ class Runtime:
                        if not _field(hit, 'carried') and _field(hit, 'owner', 'routine_keeper') == 'routine_keeper')
         return self.on_turn_start(turn, direct)
 
+    def _check_pending_expired(self, now=None):
+        stale = self.store.pending
+        if stale is not None and self.intake.pending(now) is None:
+            self._discard_questions()
+            self._fallback.append(intake.IntakeOutcome(
+                intake.STATUS_IGNORED,
+                feedback=f'上一项待澄清托付「{stale.text}」已超时未确认，未创建提醒；如仍需提醒请再说一次。',
+                reason='pending_expired',
+            ))
+
     def on_turn_start(self, turn, rule_ids=()):
         with self.lock:
             if not self.active:
@@ -217,6 +229,7 @@ class Runtime:
             direct = tuple(rule for rule in rule_ids if isinstance(rule, str) and rule in vocab.INTENT_RULE_IDS)
             timestamp = _field(turn, 'now')
             now = schedule.coerce_now(timestamp) if timestamp is not None else self.now()
+            self._check_pending_expired(now)
             if self.intake.busy:
                 # 先保留原时间：前一条可能返回追问，下一条即使没有命中也可能是答案。
                 if len(self._waiting) >= 32:
@@ -250,6 +263,8 @@ class Runtime:
 
     def _discard_questions(self):
         pending = self.store.pending
+        if pending is None:
+            self._last_asked_key = None
         for notes in (self._notes, self._fallback):
             notes[:] = [note for note in notes if note.status != intake.STATUS_ASK or (
                 note.pending and pending is not None and pending.question == note.question
@@ -312,9 +327,22 @@ class Runtime:
             if not self.active or not self._notes or self.engine.sleeping() or self.host_turn is None:
                 return
             source = self.engine
-            notes = self._take_notes(self._notes)
+            pending = self.store.pending
+            candidates = self._take_notes(self._notes)
+            notes = []
+            asked_keys = []
+            for note in candidates:
+                if note.status == intake.STATUS_ASK and pending is not None:
+                    ask_key = (pending.created_at, _message(note), note.reason)
+                    if ask_key == self._last_asked_key:
+                        continue
+                    asked_keys.append(ask_key)
+                notes.append(note)
             if not notes:
                 return
+            sent_ask_key = asked_keys[-1] if asked_keys else None
+            if sent_ask_key is not None:
+                self._last_asked_key = sent_ask_key
             text = '\n'.join(_message(note) for note in notes)
 
         def received(future):
@@ -326,6 +354,8 @@ class Runtime:
             # 拒绝或失败时只向下一轮动态区退回，不在每个 tick 再次主动打扰。
             with self.lock:
                 if source is self.engine:
+                    if sent_ask_key is not None and self._last_asked_key == sent_ask_key:
+                        self._last_asked_key = None
                     pending = self.store.pending
                     for note in notes:
                         # 迟到的失败回执不能恢复已回答或被取代的追问。
@@ -350,8 +380,7 @@ class Runtime:
             if not self.active:
                 return {}
             self.poll()
-            if self.store.pending is not None and self.intake.pending() is None:
-                self._discard_questions()
+            self._check_pending_expired()
             engine = self.engine
         try:
             results = engine.tick()
