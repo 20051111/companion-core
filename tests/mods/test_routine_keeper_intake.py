@@ -1261,3 +1261,141 @@ def test_followup_subject_matching_tolerates_leading_verb_or_time_word(
     else:
         assert outcome.status == intake.STATUS_ASK
         assert store.list() == () and store.pending is not None
+
+
+def test_progressive_clarification_absorbs_clock_meridiem_and_cycle_without_loop(tmp_path):
+    """复现验收报告 4.1：首问 → 补钟点 → 补时段 → 补周期 三步链应逐步吸收并最终落卡。"""
+    clock = Clock(datetime(2026, 12, 19, 20, 0, 0))
+    engine, store, queue, factory, _ = _build(
+        tmp_path,
+        _parse(subject="喝水", time_rule="", recurrence="none",
+               clarification="请问几点提醒你喝水？是一次性的还是每天？"),
+        clock=clock,
+    )
+    o1 = _turn(engine, queue, "提醒我喝水", rule_ids=[vocab.CREATE_RULE_ID])
+    assert o1.status == intake.STATUS_ASK and store.pending is not None
+    assert store.pending.text == "提醒我喝水"
+
+    # 第 2 轮只补钟点：必须吸收“八点”并更新待澄清问题，绝不丢弃退回首问。
+    factory.payload = _parse(
+        subject="喝水", time_rule="", recurrence="none",
+        clarification="请问是早上八点还是晚上八点？一次性的还是每天？",
+    )
+    o2 = _turn(engine, queue, "八点")
+    assert o2.status == intake.STATUS_ASK and o2.pending is True
+    assert "八点" in store.pending.text
+    assert store.pending.question == "请问是早上八点还是晚上八点？一次性的还是每天？"
+    assert o2.feedback == store.pending.question
+
+    # 第 3 轮只补时段：必须合并出“早上八点”并更新待澄清问题。
+    factory.payload = _parse(
+        subject="喝水", time_rule="", recurrence="none",
+        clarification="请问是单次还是每天早上八点提醒你喝水？",
+    )
+    o3 = _turn(engine, queue, "早上")
+    assert o3.status == intake.STATUS_ASK and o3.pending is True
+    assert "早上八点" in store.pending.text
+    assert store.pending.question == "请问是单次还是每天早上八点提醒你喝水？"
+    sent_to_model = factory.client.calls[-1][1]
+    assert "（补充：八点）" in sent_to_model
+
+    # 第 4 轮补周期“每天”：模型与确定性锚点逐字段一致，成功建卡并结清 pending。
+    factory.payload = _parse(
+        subject="喝水", time_rule="08:00", recurrence="daily", associated_words=["喝了水"],
+    )
+    o4 = _turn(engine, queue, "每天")
+    assert o4.status == intake.STATUS_CREATED
+    assert (o4.reminder.text, o4.reminder.repeat, o4.reminder.time) == ("喝水", "daily", "08:00")
+    assert store.pending is None
+
+
+@pytest.mark.parametrize("steps", [
+    ("每天", "八点", "早上"),
+    ("早上", "八点", "每天"),
+    ("每天", "早上", "八点"),
+])
+def test_progressive_clarification_different_orders_converge_to_daily(tmp_path, steps):
+    """不同顺序分轮补齐周期/时段/钟点，均应逐步吸收并最终创建每日提醒。"""
+    clock = Clock(datetime(2026, 12, 19, 20, 0, 0))
+    engine, store, queue, factory, _ = _build(
+        tmp_path,
+        _parse(subject="喝水", time_rule="", recurrence="none", clarification="几点？单次还是每天？"),
+        clock=clock,
+    )
+    assert _turn(engine, queue, "提醒我喝水", rule_ids=[vocab.CREATE_RULE_ID]).status == intake.STATUS_ASK
+
+    factory.payload = _parse(subject="喝水", time_rule="", recurrence="none", clarification="还需要补充时间信息？")
+    assert _turn(engine, queue, steps[0]).status == intake.STATUS_ASK
+    factory.payload = _parse(subject="喝水", time_rule="", recurrence="none", clarification="再确认一下最后一项？")
+    assert _turn(engine, queue, steps[1]).status == intake.STATUS_ASK
+
+    factory.payload = _parse(subject="喝水", time_rule="08:00", recurrence="daily")
+    outcome = _turn(engine, queue, steps[2])
+    assert outcome.status == intake.STATUS_CREATED
+    assert (outcome.reminder.text, outcome.reminder.repeat, outcome.reminder.time) == ("喝水", "daily", "08:00")
+    assert store.pending is None
+
+
+def test_runtime_progressive_clarification_surfaces_new_question_and_creates(tmp_path):
+    """Runtime 默认快路径下：提醒我喝水 → 八点 → 早上 → 每天，每轮明确追问、不被去重吞掉、最终落卡。"""
+    from types import SimpleNamespace
+    from app.host_turn import HostTurnOutcome
+    from mods.routine_keeper.runtime import Runtime
+
+    clock = Clock(datetime(2026, 12, 19, 20, 0, 0))
+    queue = FakeQueue()
+    factory = FakeFactory(_parse(
+        subject="喝水", time_rule="", recurrence="none",
+        clarification="请问几点提醒你喝水？是一次性的还是每天？",
+    ))
+    pushes = []
+
+    class FakeHostTurn:
+        def request_proactive(self, brief, *, scene):
+            future = Future()
+            future.set_result(HostTurnOutcome("ok"))
+            pushes.append((scene, brief))
+            return future
+
+    rt = Runtime(tmp_path, clock=clock, submit=queue, factory=factory, host_turn=FakeHostTurn())
+
+    t1 = SimpleNamespace(text="提醒我喝水", msg_ids=(1,), now=int(clock.moment.timestamp()))
+    rt.on_turn_start(t1, rule_ids=(vocab.CREATE_RULE_ID,))
+    b1 = rt.dynamic_blocks(t1)
+    assert b1 and "具体几点" in b1[0]
+    rt.on_turn_end(t1, "几点提醒你喝水呀？")
+    queue.run_next()
+    rt.tick()
+    assert rt.store.pending is not None
+
+    # 第 2 轮补“八点”：0ms 立即精化并在当轮动态区明确追问上午/晚上，不留假确认空隙。
+    clock.moment += timedelta(seconds=15)
+    t2 = SimpleNamespace(text="八点", msg_ids=(2,), now=int(clock.moment.timestamp()))
+    rt.on_turn_start(t2)
+    b2 = rt.dynamic_blocks(t2)
+    assert b2 and "尚未设置或更改提醒" in b2[0] and "上午还是下午/晚上" in b2[0]
+    assert "八点" in rt.store.pending.text
+    rt.on_turn_end(t2, "是上午八点还是晚上八点呀？")
+
+    # 第 3 轮补“早上”：20:00 时今天早上八点已过，0ms 精化追问哪一天（或周期）。
+    clock.moment += timedelta(seconds=15)
+    t3 = SimpleNamespace(text="早上", msg_ids=(3,), now=int(clock.moment.timestamp()))
+    rt.on_turn_start(t3)
+    b3 = rt.dynamic_blocks(t3)
+    assert b3 and "尚未设置或更改提醒" in b3[0] and "哪一天" in b3[0]
+    assert "早上八点" in rt.store.pending.text
+    rt.on_turn_end(t3, "今天早上八点已经过了，改到明天还是每天？")
+
+    # 第 4 轮补“每天”：交由后台模型提取习惯关键词并落盘。
+    clock.moment += timedelta(seconds=15)
+    factory.payload = _parse(
+        subject="喝水", time_rule="08:00", recurrence="daily", associated_words=["喝了水"],
+    )
+    t4 = SimpleNamespace(text="每天", msg_ids=(4,), now=int(clock.moment.timestamp()))
+    rt.on_turn_start(t4)
+    queue.run_next()
+    rt.tick()
+    item, = rt.store.list()
+    assert (item.text, item.repeat, item.time) == ("喝水", "daily", "08:00")
+    assert rt.store.pending is None
+    assert pushes and "已记下周期习惯：喝水" in pushes[-1][1]

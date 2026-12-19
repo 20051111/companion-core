@@ -95,7 +95,7 @@ class _Runtime:
         self.history_path = data_dir / HISTORY_FILE_NAME
         self.pending_since = 0.0
         self.last_attempt_key = ""
-        self.last_summary = "尚未执行夜间反刍"
+        self.last_summary = self._initial_summary(state)
 
     def window(self) -> tuple:
         view = _view
@@ -267,6 +267,16 @@ class _Runtime:
             peer.publish("on_night_digest_done", payload)
         except Exception:
             logger.warning("night_digest: completion event not published; committed state retained")
+
+    @classmethod
+    def _initial_summary(cls, state: DigestState) -> str:
+        if state.last_digest_at:
+            return cls._summary(
+                trigger="上次反刍（已恢复）",
+                delivered=list(state.last_slots),
+                dropped=list(state.last_dropped),
+            )
+        return "尚未执行夜间反刍"
 
     @staticmethod
     def _summary(*, trigger: str, delivered: list[str], dropped: list[str]) -> str:

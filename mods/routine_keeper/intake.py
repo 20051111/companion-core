@@ -432,10 +432,61 @@ def _is_cross_day_ambiguous_answer(answer: str, original: str, question: str) ->
     return True
 
 
+_ONE_SHOT_RE = re.compile(r"(?:单次|一次性|只提醒一次|就这一次|就一次)")
+_CYCLE_ANCHOR_RES = (
+    schedule._WEEKLY_RE, schedule._DAILY_RE, schedule._WORKDAY_RE, schedule._WEEKEND_RE,
+)
+
+
+def _extract_cycle_token(text: object) -> str:
+    if not isinstance(text, str) or not text:
+        return ""
+    body = schedule._normalize(text)
+    for regex in _CYCLE_ANCHOR_RES:
+        match = regex.search(body)
+        if match is not None:
+            return match.group(0)
+    return ""
+
+
+def _has_followup_schedule_cue(text: object) -> bool:
+    """判断补答是否包含有效的时间、时段、日期或周期线索（排除纯闲聊）。"""
+    if not isinstance(text, str) or not text:
+        return False
+    body = schedule._normalize(text)
+    return bool(
+        schedule._CLOCK_RE.search(body)
+        or _has_date_or_cycle_anchor(body)
+        or _has_explicit_meridiem(body)
+        or schedule._RELATIVE_RE.search(body)
+        or _ONE_SHOT_RE.search(body)
+    )
+
+
+def _merge_supplement(current_text: str, answer: str, question: str) -> str:
+    """把多轮渐进补答合并进待澄清补充段，保留此前已给出的钟点、时段或周期。"""
+    _, existing = _split_supplement(current_text)
+    clean_answer = answer.strip()
+    if not existing:
+        return clean_answer
+    if _is_cross_day_ambiguous_answer(clean_answer, current_text, question):
+        return clean_answer
+    enriched = _enriched_followup_candidate(clean_answer, current_text, question)
+    if enriched:
+        existing_cycle = _extract_cycle_token(existing)
+        if existing_cycle and not _extract_cycle_token(enriched):
+            return f"{existing_cycle}，{enriched}"
+        return enriched
+    if schedule._normalize(clean_answer) in schedule._normalize(existing):
+        return existing
+    combined = f"{existing}，{clean_answer}"
+    return combined if len(combined) <= 80 else existing
+
+
 def _enriched_followup_candidate(answer: str, original: str, question: str) -> str:
     """追问补答缺日期或时段词时，用原托付/待澄清问题里的无冲突线索补齐。
 
-    - 同日补钟点（未换日期）才继承原托付的时段词；
+    - 同日补钟点（未换日期）才继承原托付/已补充段里的时段词；
     - 跨日改口（如“明天九点”）未写时段词时不继承前一日的“晚上”，交由上层追问早/晚；
     - 若原托付已带“（补充：明天九点）”且本轮只补“早上/晚上”，将时段词插回该钟点前。
     """
@@ -458,9 +509,14 @@ def _enriched_followup_candidate(answer: str, original: str, question: str) -> s
         enriched = target[:target_match.start()] + chosen_meridiem + target[target_match.start():]
         return f"{day_prefix}{enriched}"
 
-    offset, meridiem = _extract_context_hints(base_original, question)
+    offset, meridiem = _extract_context_hints(supplement, base_original, question)
     has_anchor = _has_date_or_cycle_anchor(body)
-    day_prefix = _NEUTRAL_DAY_WORDS[offset] if (offset is not None and not has_anchor) else ""
+    cycle_prefix = _extract_cycle_token(supplement) if (supplement and not has_anchor) else ""
+    day_prefix = (
+        _NEUTRAL_DAY_WORDS[offset]
+        if (not cycle_prefix and offset is not None and not has_anchor)
+        else ""
+    )
     ans_offsets, _ = _scan_day_words(body)
     same_day_anchor = (
         not has_anchor
@@ -482,11 +538,11 @@ def _enriched_followup_candidate(answer: str, original: str, question: str) -> s
         and (hour is None or 0 < hour <= 12)
     )
     meridiem_prefix = meridiem if need_meridiem else ""
-    if not day_prefix and not meridiem_prefix:
+    if not cycle_prefix and not day_prefix and not meridiem_prefix:
         return ""
     if meridiem_prefix:
         body = body[:match.start()] + meridiem_prefix + body[match.start():]
-    return f"{day_prefix}{body}"
+    return f"{cycle_prefix}{day_prefix}{body}"
 
 
 _PURE_TIME_REJECT = re.compile(
@@ -705,21 +761,19 @@ class Intake:
             return None
         return current
 
-    def _refine_pending_if_cross_day(
+    def _refine_pending_followup(
         self, request: object, current: PendingClarification, question: str, reason: str,
         parsed: object = None,
     ) -> PendingClarification | None:
-        """同事项跨日改口仅缺上午/晚上时，保留新日期与钟点并精化追问，便于用户直接回“早上/晚上”。"""
+        """同事项多轮追问中吸收有效的时间/周期补答，精化待澄清文本与下一轮追问。"""
         if not getattr(request, "followup", False):
-            return None
-        if reason not in (schedule.ASK_AMBIGUOUS_TIME, "model_clarification"):
             return None
         text = getattr(request, "text", "")
         original = getattr(request, "original", "")
         if not original or "\n" not in text:
             return None
         answer = text.split("\n", 1)[1].strip()
-        if not answer or not _is_cross_day_ambiguous_answer(answer, original, current.question):
+        if not answer:
             return None
         if parsed is not None:
             if getattr(parsed, "operation", "") != "create":
@@ -727,12 +781,31 @@ class Intake:
             subject = getattr(parsed, "subject", "")
             if subject and not _subject_in_original(subject, original):
                 return None
+
         base_original, _ = _split_supplement(current.text)
-        refined_text = f"{base_original}（补充：{answer}）"
-        refined_question = (
-            question if (reason == "model_clarification" and question)
-            else f"{answer}是指上午还是下午/晚上？"
-        )
+        body = schedule._normalize(answer)
+        if (reason in (schedule.ASK_AMBIGUOUS_TIME, "model_clarification")
+                and _is_cross_day_ambiguous_answer(answer, original, current.question)):
+            refined_text = f"{base_original}（补充：{answer}）"
+            refined_question = (
+                question if (reason == "model_clarification" and question)
+                else f"{answer}是指上午还是下午/晚上？"
+            )
+        elif (reason == schedule.ASK_AMBIGUOUS_TIME and parsed is None
+              and schedule._CLOCK_RE.search(body) is not None
+              and not _has_explicit_meridiem(body)):
+            merged = _merge_supplement(current.text, answer, current.question)
+            refined_text = f"{base_original}（补充：{merged}）"
+            refined_question = f"{answer}是指上午还是下午/晚上？"
+        elif reason == "model_clarification" and question and _has_followup_schedule_cue(answer):
+            merged = _merge_supplement(current.text, answer, current.question)
+            refined_text = f"{base_original}（补充：{merged}）"
+            refined_question = question
+        else:
+            return None
+
+        if refined_text == current.text and refined_question == current.question:
+            return None
         refined = PendingClarification(
             text=refined_text,
             question=refined_question,
@@ -755,7 +828,7 @@ class Intake:
         if request is not None:
             current = self._matching_pending(request)
             if current is not None:
-                refined = self._refine_pending_if_cross_day(request, current, question, reason, parsed=parsed)
+                refined = self._refine_pending_followup(request, current, question, reason, parsed=parsed)
                 if refined is not None:
                     return IntakeOutcome(STATUS_ASK, feedback=refined.question,
                                          question=refined.question, reason=reason, pending=True)
@@ -816,6 +889,11 @@ class Intake:
         if not anchor_specs and _is_cross_day_ambiguous_answer(text, pending.text, pending.question):
             logger.info("routine_keeper: fast-path followup refined cross-day ambiguous clarification")
             return self._ask(request, reason_question(schedule.ASK_AMBIGUOUS_TIME), schedule.ASK_AMBIGUOUS_TIME)
+        if not anchor_specs and reason == schedule.ASK_AMBIGUOUS_TIME:
+            body = schedule._normalize(text)
+            if schedule._CLOCK_RE.search(body) is not None and not _has_explicit_meridiem(body):
+                logger.info("routine_keeper: fast-path followup refined bare-clock ambiguous clarification")
+                return self._ask(request, reason_question(schedule.ASK_AMBIGUOUS_TIME), schedule.ASK_AMBIGUOUS_TIME)
         if not anchor_specs and reason == schedule.ASK_MISSING_ANCHOR:
             # 用户已补全时段（如 20:42 说“十一点”后补“上午呀”），但今天该时刻已过：0ms 精化追问哪一天。
             body = schedule._normalize(text)

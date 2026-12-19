@@ -182,6 +182,8 @@ class EvictResult:
     reason: str
     backup_path: str | None
     deferred: bool = False
+    hard_fact_count: int = 0
+    profile_count: int = 0
 
 
 class _V8Stores:
@@ -1099,7 +1101,19 @@ class MemoryPager:
 
         self._backfill(backup_path, purify_raw=outcome.raw, facts=fact_records, purify_error=None)
         self._archive_expired_safely()
-        return EvictResult(cut, len(chunk), tuple(inserted), tuple(updated), False, "ok", str(backup_path))
+        hard_fact_count = len(outcome.facts.hard_facts) if isinstance(outcome.facts, V8Batch) else 0
+        profile_count = len(outcome.facts.profiles) if isinstance(outcome.facts, V8Batch) else 0
+        return EvictResult(
+            cut,
+            len(chunk),
+            tuple(inserted),
+            tuple(updated),
+            False,
+            "ok",
+            str(backup_path),
+            hard_fact_count=hard_fact_count,
+            profile_count=profile_count,
+        )
 
     def archive_expired(
         self,

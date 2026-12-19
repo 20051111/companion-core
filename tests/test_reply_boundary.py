@@ -21,6 +21,10 @@ def test_guarded_reply_keeps_only_tagged_bodies(caplog):
     "<bubble>外层<bubble>内层</bubble>尾部</bubble>",
     "<bubble>完整</bubble><bubble>未闭合",
     "草稿<bubble> \n </bubble>夹在中间的草稿<bubble></bubble>尾部草稿",
+    "<，bubble>行。<，/bubble>",
+    "<、bubble>行。</，bubble>",
+    "<,bubble>行。</bubble>",
+    "<bubble，>行。</bubble>",
 ])
 def test_guarded_reply_never_falls_back_on_invalid_or_empty_tags(raw, caplog):
     assert parse_guarded_reply(raw, OutputCfg()) is None
