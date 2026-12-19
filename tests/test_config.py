@@ -62,15 +62,15 @@ def _mutate(example_yaml_path, tmp_path):
     return load_mutated
 
 
-def test_template_has_exactly_90_leaves(example_yaml_path):
+def test_template_has_exactly_135_leaves(example_yaml_path):
     template = _load_template_yaml(example_yaml_path)
     assert set(template) == {
         "paths", "api_keys", "endpoints", "models", "window", "retrieval", "pager", "purify_backend",
         "logging", "timezone", "qq", "output", "fallback", "async_worker", "mod_host", "session_digest",
-        "mod_backend", "media", "c7_enabled", "c7e_enabled",
+        "mod_backend", "media", "c7_enabled", "c7e_enabled", "background_api", "embedding_backend",
     }
     leaves = dict(_leaves(template))
-    assert len(leaves) == 126
+    assert len(leaves) == 135
     assert {path for path, value in leaves.items() if isinstance(value, list)} == {
         "retrieval.anchor_phrases.recall", "retrieval.anchor_phrases.decision", "pager.categories",
         "purify_backend.backoff_seconds", "qq.admin_user_ids", "qq.allow_group_ids",
@@ -82,7 +82,7 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
     template_leaves = dict(_leaves(_load_template_yaml(example_yaml_path)))
     declared = list(iter_leaf_fields())
     dataclass_leaves = dict(declared)
-    assert len(declared) == 126
+    assert len(declared) == 135
     assert template_leaves.keys() == dataclass_leaves.keys()
     assert list(dataclass_leaves) == list(template_leaves)
     for path, value in template_leaves.items():
@@ -108,6 +108,19 @@ _B42_DEFAULTS = {
     "async_worker.enabled": False,
     "async_worker.git_commit_interval_seconds": 3600,
     "async_worker.drain_interval_seconds": 600,
+}
+
+
+_G1_DEFAULTS = {
+    "background_api.api_key": "",
+    "background_api.endpoint": "",
+    "background_api.model": "",
+    "embedding_backend.kind": "fastembed",
+    "embedding_backend.endpoint": "",
+    "embedding_backend.api_key": "",
+    "embedding_backend.model": "",
+    "embedding_backend.timeout_seconds": 60,
+    "embedding_backend.batch_size": 32,
 }
 
 
@@ -233,8 +246,9 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "media.max_image_pixels": 40000000,
         "c7_enabled": False,
         "c7e_enabled": False,
+        **_G1_DEFAULTS,
     }
-    assert len(expected) == 126
+    assert len(expected) == 135
     assert list(expected) == [path for path, _ in iter_leaf_fields()]
     for path, value in expected.items():
         assert _get(cfg, path) == value, path
@@ -976,7 +990,7 @@ def test_c1_strip_rich_media_requires_bool(_mutate, bad_value):
 def test_c0_template_and_schema_media_leaf_order(example_yaml_path):
     template_paths = [path for path, _ in _leaves(_load_template_yaml(example_yaml_path))]
     declared_paths = [path for path, _ in iter_leaf_fields()]
-    assert len(template_paths) == len(declared_paths) == 126
+    assert len(template_paths) == len(declared_paths) == 135
     assert template_paths == declared_paths
     assert declared_paths.index("models.main_chat_input") == declared_paths.index("models.embedding") + 1
     assert declared_paths.index("output.strip_rich_media") == declared_paths.index("output.drop_trailing_reminder") + 1
@@ -990,7 +1004,7 @@ def test_c0_template_and_schema_media_leaf_order(example_yaml_path):
     assert declared_paths.index("media.max_image_pixels") == declared_paths.index("media.max_audio_bytes") + 1
     assert declared_paths.index("c7_enabled") == declared_paths.index("media.max_image_pixels") + 1
     assert declared_paths.index("c7e_enabled") == declared_paths.index("c7_enabled") + 1
-    assert declared_paths[-1] == "c7e_enabled"
+    assert declared_paths[-10:] == ["c7e_enabled", *_G1_DEFAULTS]
 
 
 # ---------- B6 回复边界加固：新增四个带默认值叶子 ----------
@@ -1256,9 +1270,76 @@ def test_mod_backend_section_defaults_to_inherit(_mutate):
 def test_mod_backend_kind_rejects_unsupported_values(_mutate):
     assert _mutate("mod_backend.kind", "").mod_backend.kind == ""
     assert _mutate("mod_backend.kind", "agy_cli").mod_backend.kind == "agy_cli"
-    for bad_value in ("openai", "x"):
-        with pytest.raises(ConfigError, match=r"^mod_backend\.kind: must be '' or 'agy_cli'$"):
+    assert _mutate("mod_backend.kind", "openai").mod_backend.kind == "openai"
+    for bad_value in ("openai_api", "x"):
+        with pytest.raises(ConfigError, match=r"^mod_backend\.kind: must be ''.*'agy_cli'.*'openai'$"):
             _mutate("mod_backend.kind", bad_value)
+
+
+@pytest.mark.parametrize("kind", ["", "openai"])
+def test_mod_backend_preserves_explicit_choice_with_openai_purify(_mutate, kind):
+    cfg = _mutate("purify_backend.kind", "openai", ("mod_backend.kind", kind))
+    assert cfg.mod_backend.kind == kind
+
+
+def test_g1_legacy_config_defaults_to_local_without_credentials(_mutate):
+    cfg = _mutate("background_api", _DELETE, ("embedding_backend", _DELETE))
+    assert {path: _get(cfg, path) for path in _G1_DEFAULTS} == _G1_DEFAULTS
+
+
+def test_g1_partial_sections_keep_unspecified_defaults(_mutate):
+    cfg = _mutate("background_api", {"model": "worker"}, ("embedding_backend", {"batch_size": 8}))
+    assert {path: _get(cfg, path) for path in _G1_DEFAULTS} == {
+        **_G1_DEFAULTS, "background_api.model": "worker", "embedding_backend.batch_size": 8,
+    }
+
+
+_REMOTE_EMBEDDING = {
+    "kind": "openai_api",
+    "endpoint": "https://example.invalid/v1",
+    "api_key": "fake-embedding-key",
+    "model": "test-embedding",
+}
+
+
+def test_remote_embedding_config(_mutate):
+    cfg = _mutate("embedding_backend", _REMOTE_EMBEDDING)
+    for field, value in _REMOTE_EMBEDDING.items():
+        assert getattr(cfg.embedding_backend, field) == value
+    assert cfg.embedding_backend.timeout_seconds == 60
+    assert cfg.embedding_backend.batch_size == 32
+    with pytest.raises(ConfigError, match=r"embedding_backend\.kind"):
+        _mutate("embedding_backend.kind", "unknown")
+
+
+@pytest.mark.parametrize("field", ["endpoint", "api_key", "model"])
+def test_remote_embedding_requires_connection_fields(_mutate, field):
+    remote = _REMOTE_EMBEDDING.copy()
+    del remote[field]
+    with pytest.raises(ConfigError, match=rf"embedding_backend\.{field}"):
+        _mutate("embedding_backend", remote)
+
+
+@pytest.mark.parametrize("field", ["timeout_seconds", "batch_size"])
+@pytest.mark.parametrize("value", [0, -1, 1.5, True])
+def test_remote_embedding_requires_positive_integers(_mutate, field, value):
+    with pytest.raises(ConfigError, match=rf"embedding_backend\.{field}"):
+        _mutate("embedding_backend", {**_REMOTE_EMBEDDING, field: value})
+
+
+def test_byok_template_only_needs_main_key_and_model(repo_root, tmp_path):
+    template = _load_template_yaml(repo_root / "config.byok.example.yaml")
+    template["api_keys"]["gemini"] = "fake-main-key"
+    template["models"]["main_chat"] = "test-main"
+    source = tmp_path / "config.yaml"
+    source.write_text(yaml.safe_dump(template, allow_unicode=True), encoding="utf-8")
+    cfg = load_config(source, repo_root=tmp_path)
+    assert cfg.api_keys.gemini == "fake-main-key"
+    assert cfg.models.main_chat == "test-main"
+    assert cfg.api_keys.glm == cfg.api_keys.minimax == cfg.background_api.api_key == ""
+    assert cfg.purify_backend.kind == cfg.mod_backend.kind == "openai"
+    assert cfg.c7_enabled is False
+    assert cfg.c7e_enabled is False
 
 
 def test_mod_backend_workdir_resolution(_mutate, tmp_path):

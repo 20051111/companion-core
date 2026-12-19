@@ -189,7 +189,7 @@ session_digest:
 
 # ---------- Mod 后台通道（默认全空 = 继承 purify_backend，保持现状） ----------
 mod_backend:
-  kind: ""                      # 留空 = 继承 purify_backend.kind；仅允许 "" 或 agy_cli
+  kind: ""                      # 留空 = 继承 purify_backend.kind；允许 "" | agy_cli | openai。仅显式写 openai 才开通 OpenAI 兼容后台客户端（Mod 后台任务 / night_digest 反刍）；留空继承到 openai 时仍保持关闭（background_client 返回 None + warn），绝不自动开通
   command: ""                   # 留空 = 继承 purify_backend.command
   workdir: ""                   # 留空 = 继承 purify_backend.workdir（原样保留，不解析为仓库根）；非空相对路径按仓库根解析
   timeout_seconds: 0            # 0 = 继承 purify_backend.timeout_seconds
@@ -215,5 +215,27 @@ media:
 #   2) 确认同一批内 glossary 与 hard_fact upsert 共存时分别落各自表、无整批拒绝；
 #   3) 确认画像日结在 03:00–05:00 窗口成功，且 memory/ 内 USER.md 有 git 备份；
 #   4) 确认 system_state 写入与过期清理正常。
-c7_enabled: false   # v8 提纯契约开关。开启后效果：启用 v8 提纯契约、硬事实与画像 delta 入队；开启前提：purify_backend.kind == "agy_cli"，否则不生效（保持关闭态行为）；默认关闭
+c7_enabled: false   # v8 提纯契约开关。开启后效果：启用 v8 提纯契约、硬事实与画像 delta 入队；开启前提：purify_backend.kind == "agy_cli"，否则不生效（保持关闭态行为）；默认关闭。C7 记忆双轨需要 agy CLI；纯 API Key（BYOK）环境下 C7 保持关闭
 c7e_enabled: false  # C7e 确定性状态开关。开启后效果：启用确定性状态写入、过期清理与画像显式日结；独立于 v8，不依赖 purify_backend.kind；默认关闭
+
+# ---------- 后台槽位（G1：提纯 / 近况摘要等后台 Worker 的 OpenAI 兼容凭据） ----------
+# 三项全部留空 = 继承主对话槽位（api_keys.gemini / endpoints.gemini / models.main_chat），
+# 用户无需再单独填写 api_keys.glm / endpoints.glm；显式填写则优先于继承值。
+# 旧配置里已显式配置的 GLM 槽位（api_keys.glm / endpoints.glm）继续兼容，不受本节影响。
+# 后台 Worker 一律显式关闭深度思考（口径不变），本节只决定「用哪个 Key / 端点 / 模型」。
+background_api:
+  api_key: ""                   # 留空 = 继承 api_keys.gemini
+  endpoint: ""                  # 留空 = 继承 endpoints.gemini（OpenAI 兼容 base_url）
+  model: ""                     # 留空 = 继承 models.main_chat
+
+# ---------- Embedding 后端（G1：本地 fastembed / 远程 openai_api 双轨，默认本地 = 现状不变） ----------
+# kind: fastembed（默认，本地 CPU，模型取 models.embedding）| openai_api（远程 POST {endpoint}/embeddings）
+# 切到远程后向量维度可能变化：启动/装配时会与 system_state 中记录的 embedding_model / embedding_dim 比对，
+# 不一致必须先执行 Re-embed（CLI 斜杠命令 /reembed 或 app/reembed.py），严禁静默混用。
+embedding_backend:
+  kind: fastembed              # fastembed | openai_api
+  endpoint: ""                 # 远程模式必填：OpenAI 兼容 base_url（请求 {endpoint}/embeddings）
+  api_key: ""                  # 远程模式必填：留空会给出可读错误，不静默降级
+  model: ""                    # 远程模式必填：embedding 模型名
+  timeout_seconds: 60          # 单次请求超时（秒，整数 >= 1）
+  batch_size: 32               # 单次批量条数（正整数）

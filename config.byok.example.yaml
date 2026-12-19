@@ -1,0 +1,163 @@
+# Companion-Core BYOK 最小配置模板（只填一个 API Key 即可跑通全链路）
+# =====================================================================
+# 用法：复制本文件为 config.yaml，只填「api_keys.gemini」与「models.main_chat」两处，
+# 其余保持默认即可跑通：主对话 → 换页提纯 → 近况摘要 → Mod 后台任务 → night_digest 反刍。
+# config.yaml 已被 .gitignore 忽略，严禁提交入库；本模板不含任何真实凭据。
+#
+# 与 config.example.yaml 的差异：
+#   * purify_backend.kind / mod_backend.kind 显式写 openai（后台全链路走 OpenAI 兼容通道，不启动 agy 子进程）
+#   * C7 记忆双轨需要 agy CLI；纯 API Key（BYOK）环境下 C7 保持关闭
+#   * 路径指向独立的相对工作目录，避免污染生产 memory/ 与 data/episodic.db
+#
+# 想改用 OpenAI 兼容主对话（任意 /chat/completions 中转）：
+#   * models.main_chat_protocol: openai
+#   * endpoints.gemini: 填服务商的 OpenAI 兼容 base_url（此时必填，留空会报 ConfigError）
+#   * api_keys.gemini: 填该服务商的 Key
+#   * 后台槽位默认继承主对话槽位，通常无需再填 background_api
+# =====================================================================
+
+# ---------- 路径（独立工作目录，避免污染生产数据） ----------
+paths:
+  memory_dir: byok_workspace/memory        # SOUL.md / USER.md / raw_logs.jsonl
+  db_path: byok_workspace/data/episodic.db # SQLite 单文件库
+
+# ---------- 密钥（只填这一处） ----------
+api_keys:
+  gemini: ""                    # 必填：Google AI Studio Key（或 OpenAI 兼容服务商的 Key）
+  glm: ""                       # 留空即可：后台槽位已继承主对话，无需再填
+  minimax: ""                   # 留空即可
+
+# ---------- 服务端点 ----------
+endpoints:
+  gemini: ""                    # google 协议留空即可；main_chat_protocol: openai 时必填 base_url
+  glm: ""
+  minimax: ""
+
+# ---------- 模型路由 ----------
+models:
+  main_chat: ""                 # 必填：主对话真实 model id
+  fast_worker_a: ""             # 留空即可（openai 后端下后台模型取后台槽位 / 主对话模型）
+  fast_worker_a_effort: medium  # agy 通道口径保留；openai 后端不使用
+  fast_worker_b: ""
+  main_chat_protocol: google    # google（默认，原生 SDK）| openai（任意 OpenAI 兼容 /chat/completions）
+  disable_thinking_kwargs: true # 后台 Worker 必须显式关闭思考
+  embedding: Qwen/Qwen3-Embedding-0.6B # 本地 fastembed 使用的模型
+  main_chat_thinking_effort: low # 主对话 Thinking 档位：none | low | medium | high（护栏随档位联动）
+
+# ---------- 活跃窗口与换页阈值 ----------
+window:
+  hard_limit_tokens: 35000
+  evict_target_tokens: 15000
+  token_estimator: tiktoken
+  tiktoken_encoding: cl100k_base
+  archive_backups: 5
+
+# ---------- 三层漏斗检索 ----------
+retrieval:
+  noise_gate_max_len: 4
+  sim_threshold: 0.58
+  top_k_recent: 3
+  top_k_far: 2
+  anchor_threshold: 0.62
+  recall_anchor_sim_threshold: 0.45
+  recall_anchor_top_k: 8
+  event_neighbor_window_seconds: 1800
+  event_neighbor_max: 2
+  event_neighbor_min_cosine: 0.35
+  glossary_top_k: 2
+  glossary_fts_enabled: true
+  glossary_fts_min_cosine: 0.30
+  recency_half_life_days: 30
+  access_count_boost: 0.2
+  weight_sim: 0.65
+  weight_recency: 0.20
+  weight_importance: 0.15
+  anchor_phrases:
+    recall:
+      - 上次那事怎么样了
+      - 记得我之前提过吗
+      - 之前说的那个
+    decision:
+      - 拿不准怎么选
+      - 很纠结要不要做
+      - 不知道该选哪个
+
+# ---------- 换页器 ----------
+pager:
+  boundary_buffer_turns: 5
+  boundary_gap_cap_seconds: 1800
+  dedup_threshold: 0.88
+  glossary_upsert_threshold: 0.88
+  glossary_upsert_cross_term_threshold: 0.95
+  purify_max_retries: 1
+  categories: [fact, principle, lesson]
+
+# ---------- 提纯后端（BYOK：显式 openai，不启动 agy 子进程） ----------
+purify_backend:
+  kind: openai                  # OpenAI 兼容 HTTP 通道
+  command: agy                  # 仅 agy_cli 通道使用；openai 通道不会调用（保留非空以满足 Schema）
+  workdir: byok_workspace/agy_workdir
+  timeout_seconds: 330
+  print_timeout: "5m"
+  max_attempts: 3
+  backoff_seconds: [5, 20]
+
+# ---------- 日志 ----------
+logging:
+  level: INFO
+  format: "%(asctime)s %(levelname)s %(name)s %(message)s"
+  file: ""
+
+# ---------- 时区 ----------
+timezone: Asia/Shanghai
+
+# ---------- QQ 网关（默认关闭） ----------
+qq:
+  enabled: false
+  admin_user_ids: []
+  allow_private: true
+  allow_group_ids: []
+  debounce_window: 2.0
+  onebot_ws_url: "ws://127.0.0.1:3001"
+  onebot_access_token: ""
+  reply_delay_base: 0.6
+  reply_delay_per_char: 0.04
+  reply_delay_max: 4.0
+
+# ---------- Mod 后台通道（显式 openai 才开通） ----------
+# 留空 = 继承 purify_backend；即使继承到 openai 也保持关闭。只有显式写 openai 才启用 Mod 后台 / night_digest。
+mod_backend:
+  kind: openai
+  command: ""
+  workdir: ""
+  timeout_seconds: 0
+  print_timeout: ""
+
+# ---------- Mod 宿主（需要 Mod / night_digest 时显式打开） ----------
+mod_host:
+  enabled: false
+  config_dir: config/mods
+  data_dir: byok_workspace/modsdata
+  gate_enabled: false
+  inject_enabled: false
+
+# ---------- C7 记忆双轨 ----------
+# C7 记忆双轨需要 agy CLI；纯 API Key（BYOK）环境下 C7 保持关闭。
+c7_enabled: false
+c7e_enabled: false
+
+# ---------- 可选：后台槽位与远程 Embedding ----------
+# 留空即继承主对话槽位 / 使用本地 fastembed，通常无需填写。
+# 切到远程 Embedding：把 embedding_backend.kind 改为 openai_api 并填 endpoint / api_key / model，
+# 之后必须执行 /reembed（或 app/reembed.py）重算全部向量，否则维度锁会给出可读错误。
+# background_api:
+#   api_key: ""
+#   endpoint: ""
+#   model: ""
+# embedding_backend:
+#   kind: fastembed
+#   endpoint: ""
+#   api_key: ""
+#   model: ""
+#   timeout_seconds: 60
+#   batch_size: 32

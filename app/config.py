@@ -230,6 +230,24 @@ class MediaCfg:
 
 
 @dataclass(frozen=True, slots=True)
+class BackgroundApiCfg:
+    # Empty fields inherit the corresponding main chat settings at assembly time.
+    api_key: str = ""
+    endpoint: str = ""
+    model: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class EmbeddingBackendCfg:
+    kind: str = "fastembed"
+    endpoint: str = ""
+    api_key: str = ""
+    model: str = ""  # Remote only; fastembed uses models.embedding.
+    timeout_seconds: int = 60
+    batch_size: int = 32
+
+
+@dataclass(frozen=True, slots=True)
 class Config:
     paths: PathsCfg
     api_keys: ApiKeysCfg
@@ -254,6 +272,8 @@ class Config:
     # c7e_enabled：确定性状态写入、过期清理与画像显式日结；独立于 v8。
     c7_enabled: bool = False
     c7e_enabled: bool = False
+    background_api: BackgroundApiCfg = field(default_factory=BackgroundApiCfg)
+    embedding_backend: EmbeddingBackendCfg = field(default_factory=EmbeddingBackendCfg)
 
 
 def find_repo_root(start: Path | None = None) -> Path:
@@ -342,8 +362,10 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
             raise ConfigError(f"{path}: must be 'web_search_options' or 'openai_tools'")
         if path == "models.main_chat_prompt_cache" and value not in ("none", "openrouter", "key", "both"):
             raise ConfigError(f"{path}: must be 'none', 'openrouter', 'key' or 'both'")
-        if path == "mod_backend.kind" and value not in ("", "agy_cli"):
-            raise ConfigError(f"{path}: must be '' or 'agy_cli'")
+        if path == "mod_backend.kind" and value not in ("", "agy_cli", "openai"):
+            raise ConfigError(f"{path}: must be '', 'agy_cli' or 'openai'")
+        if path == "embedding_backend.kind" and value not in ("fastembed", "openai_api"):
+            raise ConfigError(f"{path}: must be 'fastembed' or 'openai_api'")
         if path == "fallback.protocol" and value not in ("openai", "google"):
             raise ConfigError(f"{path}: must be 'openai' or 'google'")
         if path == "logging.level":
@@ -376,6 +398,7 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
             "purify_backend.timeout_seconds", "purify_backend.max_attempts",
             "fallback.timeout_seconds", "fallback.max_consecutive_failures",
             "async_worker.drain_interval_seconds",
+            "embedding_backend.timeout_seconds", "embedding_backend.batch_size",
         }:
             minimum = 1
         if path == "retrieval.event_neighbor_window_seconds":
@@ -491,4 +514,11 @@ def load_config(path: str | Path, *, repo_root: str | Path | None = None) -> Con
         )
     if cfg.models.main_chat_protocol == "openai" and not cfg.endpoints.gemini:
         raise ConfigError("endpoints.gemini: required when models.main_chat_protocol is 'openai'")
+    backend = cfg.embedding_backend
+    if backend.kind == "openai_api":
+        for name in ("endpoint", "api_key", "model"):
+            if not getattr(backend, name).strip():
+                raise ConfigError(
+                    f"embedding_backend.{name}: required when embedding_backend.kind is 'openai_api'"
+                )
     return cfg
