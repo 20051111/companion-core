@@ -15,7 +15,7 @@ import pytest
 
 from app.rawlog import RawMessage
 from mods.mood_climate.climate import (
-    ClimateParams, ClimateState, apply_assessment, decay, dynamic_blocks,
+    ClimateParams, ClimateState, apply_assessment, apply_proactive_outcome, decay, dynamic_blocks,
     initial_state, overnight, snapshot,
 )
 from mods.mood_climate.window import select_batch
@@ -615,6 +615,77 @@ def test_woke_up_event_is_isolated_and_model_free(wired_mod):
     env.mod.on_event("unrelated", {})
     assert env.mod.exposed_state() == settled
     assert env.factory.calls == [] and env.queue.jobs == []
+
+
+OUTCOME_REASON = "上一条主动消息发出后长时间未收到新用户回复"
+ENGAGED_REASON = "用户明确回应了上一条主动消息"
+
+
+def _outcome(outcome, **extra):
+    payload = {"outcome": outcome, "at": NOW, "sent_at": NOW - 3600, "reason": OUTCOME_REASON}
+    payload.update(extra)
+    return payload
+
+
+def test_proactive_outcome_pure_function_is_bounded_and_rejects_bad_input(params):
+    state = _state(20, 30)
+    down = apply_proactive_outcome(state, params, direction=-1, reason=REASON, now=NOW)
+    up = apply_proactive_outcome(state, params, direction=1, reason=REASON, now=NOW)
+    assert down.clinginess == 30 - params.positive_step
+    assert up.clinginess == 30 + params.positive_step
+    assert (down.valence, down.cursor, down.last_eval_at, down.reason) == (20, 7, NOW, REASON)
+    for bad in ({"direction": 0}, {"direction": True}, {"reason": ""}, {"reason": "   "},
+                {"reason": "x" * 61}, {"reason": "第一行\n第二行"}, {"now": float("nan")}):
+        with pytest.raises(ValueError):
+            apply_proactive_outcome(state, params, **{"direction": -1, "reason": REASON, "now": NOW, **bad})
+    assert state == _state(20, 30)
+
+
+def test_unanswered_outcome_pulls_clinginess_back_and_persists_real_reason(wired_mod):
+    env = wired_mod
+    before = env.mod._runtime.state
+    env.mod.on_event("on_proactive_outcome", _outcome("unanswered"))
+    after = env.mod._runtime.state
+    assert after is not before and after.clinginess < before.clinginess
+    assert after.reason == OUTCOME_REASON
+    assert (after.valence, after.cursor, after.last_eval_at) == (before.valence, before.cursor,
+                                                                 before.last_eval_at)
+    saved = json.loads(env.state_path.read_text(encoding="utf-8"))
+    assert saved["clinginess"] == after.clinginess and saved["reason"] == OUTCOME_REASON
+    assert env.factory.calls == [] and env.queue.jobs == []
+
+
+def test_engaged_outcome_nudges_clinginess_up(wired_mod):
+    env = wired_mod
+    before = env.mod._runtime.state.clinginess
+    env.mod.on_event("on_proactive_outcome", _outcome("engaged", reason=ENGAGED_REASON))
+    after = env.mod._runtime.state
+    assert after.clinginess > before and after.reason == ENGAGED_REASON
+    assert json.loads(env.state_path.read_text(encoding="utf-8"))["clinginess"] == after.clinginess
+
+
+@pytest.mark.parametrize("payload", [
+    None, "unanswered", [], {}, {"at": NOW}, {"outcome": "unanswered"},
+    {"outcome": "unanswered", "at": "x"}, {"outcome": "unanswered", "at": float("nan")},
+    {"outcome": "ignored", "at": NOW},
+])
+def test_invalid_proactive_outcome_payload_changes_nothing(wired_mod, payload):
+    env = wired_mod
+    before = env.mod._runtime.state
+    env.mod.on_event("on_proactive_outcome", payload)
+    assert env.mod._runtime.state is before
+    assert not env.state_path.exists()
+    assert env.factory.calls == [] and env.queue.jobs == []
+
+
+def test_outcome_reason_is_truncated_or_replaced_by_objective_text(wired_mod):
+    env = wired_mod
+    env.mod.on_event("on_proactive_outcome", _outcome("unanswered", reason="长" * 80))
+    assert env.mod._runtime.state.reason == "长" * 60
+    env.mod.on_event("on_proactive_outcome", _outcome("engaged", reason="第一行\n第二行"))
+    assert env.mod._runtime.state.reason == ENGAGED_REASON
+    env.mod.on_event("on_proactive_outcome", _outcome("unanswered", reason="   "))
+    assert env.mod._runtime.state.reason == OUTCOME_REASON
 
 
 def test_exposed_state_is_deepcopyable_detached_and_machine_consumable(wired_mod):

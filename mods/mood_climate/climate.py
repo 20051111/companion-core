@@ -132,6 +132,33 @@ def apply_assessment(state: ClimateState, params: ClimateParams, assessment: dic
     ), params)
 
 
+def apply_proactive_outcome(state: ClimateState, params: ClimateParams, *, direction: int,
+                            reason: str, now: float) -> ClimateState:
+    """主动搭话结果落定（``engaged`` / ``unanswered``）的单次确定性微调。
+
+    - 先按 ``now`` 结算自然衰减，再只移动粘人度 ``params.positive_step`` 幅度（正负同幅），夹到 [0, 100]；
+    - 心情轴不动；**不推进 cursor、不改 last_eval_at**（绝不吞掉真实消息）；
+    - 衰减之后显式写入 ``reason``，函数末尾不做平稳带归一（否则会清空真实原因）。
+    非法入参抛 ``ValueError``，由调用方捕获。
+    """
+    if type(direction) is not int or direction not in (-1, 1):
+        raise ValueError("方向必须是 -1 或 1 的整数")
+    if not is_unix_time(now):
+        raise ValueError("结算时间必须是有限的 Unix 秒数")
+    if not isinstance(reason, str) or not reason.isprintable() or len(reason) > 60:
+        raise ValueError("原因必须是不超过 60 字的单行短句")
+    reason = reason.strip()
+    if not reason:
+        raise ValueError("原因不能为空")
+
+    decayed = decay(state, params, now)
+    return replace(
+        decayed,
+        clinginess=max(0.0, min(100.0, decayed.clinginess + direction * params.positive_step)),
+        reason=reason,
+    )
+
+
 def snapshot(state: ClimateState, params: ClimateParams) -> dict:
     valence, clinginess = _labels(state, params)
     return {

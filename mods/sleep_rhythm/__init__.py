@@ -430,15 +430,31 @@ def _peer_state(name: str) -> dict:
 
 
 def _clinginess() -> float | None:
-    """``mood_climate`` 粘人度（0–1）；未启用 / 无数值一律 ``None``（只用基准冷却）。
+    """``mood_climate`` 粘人度，归一化为 0–1；未启用 / 无数值一律 ``None``（只用基准冷却）。
+
+    两种上游口径都接受：
+
+    - 旧口径：``clinginess_value`` 已在 ``[0, 1]`` 内 → 原样返回。
+    - 真实口径（0–100 刻度）：以同时暴露的 ``clinginess_base`` 为锚归一化 ——
+      ``0.5 + (value - base) / (2 * base)``（基线 → 0.5，贴近 → > 0.5，收着 → < 0.5）；
+      基线缺失 / 非法 / ``<= 0`` 时退化为 ``value / 100``。
+
+    返回值恒在 ``[0, 1]``（越界值会让 ``engine`` 静默回落基准冷却）。
 
     **只调制冷却容忍时长，永不突破最晚硬上限**（硬上限判定在 ``engine`` 中恒优先）。
     """
     state = _peer_state(CLIMATE_MOD)
     value = _number(state.get("clinginess_value"))
-    if value is None or value > 1.0:
+    if value is None:
         return None
-    return value
+    if value <= 1.0:
+        return value
+    base = _number(state.get("clinginess_base"))
+    if base is not None and base > 0:
+        level = 0.5 + (value - base) / (2 * base)
+    else:
+        level = value / 100.0
+    return min(1.0, max(0.0, level))
 
 
 def _calendar_state() -> dict:
