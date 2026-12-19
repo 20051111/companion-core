@@ -742,7 +742,8 @@ def test_followup_context_hints_never_override_explicit_answer_fields(
     assert (outcome.reminder.date, outcome.reminder.time) == (expected_date, expected_time)
 
 
-def test_followup_without_date_hint_still_asks_and_surfaces_reason(tmp_path):
+def test_followup_without_date_hint_defaults_today_if_future_and_asks_if_passed(tmp_path):
+    """选项 A：明确时段+钟点缺日期词时，当天未过默认今天；当天已过绝不滚明天，追问哪一天。"""
     clock = Clock(datetime(2026, 12, 19, 7, 23, 11))
     engine, store, queue, factory, _ = _build(
         tmp_path,
@@ -754,10 +755,99 @@ def test_followup_without_date_hint_still_asks_and_surfaces_reason(tmp_path):
 
     factory.payload = _parse(subject="曼城比赛", time_rule="2026-12-19T23:00:00", recurrence="once")
     outcome = _turn(engine, queue, "十一点")
-    assert outcome.status == intake.STATUS_ASK
-    assert outcome.reason == schedule.ASK_MISSING_ANCHOR
-    assert outcome.question == "几点？"
-    assert "哪一天" in outcome.feedback and store.list() == ()
+    assert outcome.status == intake.STATUS_CREATED
+    assert (outcome.reminder.date, outcome.reminder.time) == ("2026-12-19", "23:00")
+
+    # 当天已过时刻（09:30 说早上八点）绝不擅自滚明天，必须追问哪一天并透出原因。
+    clock2 = Clock(datetime(2026, 12, 19, 9, 30, 0))
+    engine2, store2, queue2, factory2, _ = _build(
+        tmp_path / "passed",
+        _parse(subject="曼城比赛", time_rule="", recurrence="none", clarification="几点？"),
+        clock=clock2,
+    )
+    assert _turn(engine2, queue2, "记得提醒我早上的曼城比赛",
+                 rule_ids=[vocab.CREATE_RULE_ID]).status == intake.STATUS_ASK
+    factory2.payload = _parse(subject="曼城比赛", time_rule="2026-12-20T08:00:00", recurrence="once")
+    outcome2 = _turn(engine2, queue2, "八点")
+    assert outcome2.status == intake.STATUS_ASK
+    assert outcome2.reason == schedule.ASK_MISSING_ANCHOR
+    assert outcome2.question == "几点？"
+    assert "哪一天" in outcome2.feedback and store2.list() == ()
+
+
+def test_bare_clock_then_evening_or_passed_morning_followup_via_fast_path(tmp_path):
+    """复现真实对话：20:42 说“十一点记得提醒我看球赛呀”→“晚上呀”0ms 落今晚 23:00；→“上午呀”0ms 追问哪天→“明天”落明早 11:00。"""
+    from types import SimpleNamespace
+    from app.host_turn import HostTurnOutcome
+    from mods.routine_keeper.runtime import Runtime
+
+    class FakeHostTurn:
+        def __init__(self):
+            self.pushes = []
+
+        def request_proactive(self, brief, *, scene):
+            future = Future()
+            future.set_result(HostTurnOutcome("ok"))
+            self.pushes.append((scene, brief))
+            return future
+
+    # 子例 1: 20:42 “十一点记得提醒我看球赛呀” -> “晚上呀” -> 0ms 落今晚 23:00
+    clock = Clock(datetime(2026, 12, 19, 20, 42, 11))
+    queue = FakeQueue()
+    factory = FakeFactory(_parse(subject="看球赛", time_rule="2026-12-19T23:00:00", recurrence="once"))
+    ht = FakeHostTurn()
+    rt = Runtime(tmp_path / "eve", clock=clock, submit=queue, factory=factory, host_turn=ht)
+
+    t1 = SimpleNamespace(text="十一点记得提醒我看球赛呀", msg_ids=(1,), now=int(clock.moment.timestamp()))
+    rt.on_turn_start(t1, rule_ids=(vocab.CREATE_RULE_ID,))
+    b1 = rt.dynamic_blocks(t1)
+    assert b1 and "上午还是晚上" in b1[0]
+    rt.on_turn_end(t1, "顺口再确认一下，是上午还是晚上十一点呀？")
+    queue.run_next()
+    rt.tick()
+    assert rt.store.pending is not None and ht.pushes == []
+
+    clock.moment += timedelta(seconds=29)
+    t2 = SimpleNamespace(text="晚上呀", msg_ids=(2,), now=int(clock.moment.timestamp()))
+    rt.on_turn_start(t2)
+    b2 = rt.dynamic_blocks(t2)
+    assert b2 and "已记下提醒：看球赛" in b2[0] and "2026-12-19 23:00" in b2[0]
+    rt.on_turn_end(t2, "好，今晚十一点喊你看球赛～")
+    rt.tick()
+    item, = rt.store.list()
+    assert (item.text, item.date, item.time) == ("看球赛", "2026-12-19", "23:00")
+    assert rt.store.pending is None and ht.pushes == [] and len(queue.submitted) == 1
+
+    # 子例 2: 20:42 “十一点记得提醒我看球赛呀” -> “上午呀”(今天已过) -> 0ms 精化追问哪天 -> “明天” -> 0ms 落明早 11:00
+    clock2 = Clock(datetime(2026, 12, 19, 20, 42, 11))
+    queue2 = FakeQueue()
+    factory2 = FakeFactory(_parse(subject="看球赛", time_rule="2026-12-19T23:00:00", recurrence="once"))
+    ht2 = FakeHostTurn()
+    rt2 = Runtime(tmp_path / "am", clock=clock2, submit=queue2, factory=factory2, host_turn=ht2)
+
+    t1b = SimpleNamespace(text="十一点记得提醒我看球赛呀", msg_ids=(1,), now=int(clock2.moment.timestamp()))
+    rt2.on_turn_start(t1b, rule_ids=(vocab.CREATE_RULE_ID,))
+    rt2.dynamic_blocks(t1b)
+    rt2.on_turn_end(t1b, "上午还是晚上十一点呀？")
+    queue2.run_next()
+    rt2.tick()
+
+    clock2.moment += timedelta(seconds=29)
+    t2b = SimpleNamespace(text="上午呀", msg_ids=(2,), now=int(clock2.moment.timestamp()))
+    rt2.on_turn_start(t2b)
+    b2b = rt2.dynamic_blocks(t2b)
+    assert b2b and "已经过了" in b2b[0] and "哪一天" in b2b[0]
+    assert rt2.store.list() == () and rt2.store.pending is not None
+    rt2.on_turn_end(t2b, "今天上午十一点已经过了，想改到哪天呀？")
+
+    clock2.moment += timedelta(seconds=10)
+    t3b = SimpleNamespace(text="明天", msg_ids=(3,), now=int(clock2.moment.timestamp()))
+    rt2.on_turn_start(t3b)
+    b3b = rt2.dynamic_blocks(t3b)
+    assert b3b and "已记下提醒：看球赛" in b3b[0] and "2026-12-20 11:00" in b3b[0]
+    item2, = rt2.store.list()
+    assert (item2.text, item2.date, item2.time) == ("看球赛", "2026-12-20", "11:00")
+    assert rt2.store.pending is None and len(queue2.submitted) == 1
 
 
 def test_followup_with_create_rule_hit_for_same_subject_still_creates(tmp_path):
