@@ -255,6 +255,7 @@ class MemoryPager:
         media_library: Any | None = None,
         descriptions: Any | None = None,
         host_active: Callable[[], bool] | None = None,
+        suppress_threshold_evict: Callable[[], bool] | None = None,
     ) -> None:
         self._raw_log = raw_log
         self._store = store
@@ -272,6 +273,9 @@ class MemoryPager:
         # Optional injected predicate for "host/gate currently open". ``None`` keeps the pure
         # attribute read on ``config.mod_host`` below; either way the check costs no IO.
         self._host_active = host_active
+        # Optional predicate: when True, automatic per-turn threshold eviction is suppressed
+        # in favor of nightly eviction triggered after night_digest finishes (manual force=True unaffected).
+        self._suppress_threshold_evict = suppress_threshold_evict
         # The timer, manual drain and eviction must not process the same archive concurrently.
         self._paging_lock = RLock()
         self._purify_instruction_sha = hashlib.sha256(purify_instruction.encode("utf-8")).hexdigest()[:12]
@@ -998,6 +1002,17 @@ class MemoryPager:
         with self._paging_lock:
             return self._evict(force=force)
 
+    def evict_up_to(self, max_msg_id: int) -> EvictResult:
+        """Purify and evict completed turns up to ``max_msg_id`` (nightly paging entry).
+
+        Thread-safe for background invocation (e.g. right after ``on_night_digest_done``):
+        honors ``pending_floor`` so unanswered user messages stay in the active window,
+        always cuts on an ``assistant`` boundary, and commits via an isolated SQLite
+        transaction when backed by an on-disk database.
+        """
+        with self._paging_lock:
+            return self._evict_up_to(max_msg_id)
+
     def _cursor_and_pending_floor(self) -> tuple[int, int]:
         """Read the active cursor and the earliest unanswered input id.
 
@@ -1029,8 +1044,15 @@ class MemoryPager:
         )
 
     def _evict(self, *, force: bool) -> EvictResult:
-        if not force and not self.should_evict():
-            return EvictResult(None, 0, (), (), True, "below_threshold", None)
+        if not force:
+            if self._suppress_threshold_evict is not None:
+                try:
+                    if self._suppress_threshold_evict():
+                        return EvictResult(None, 0, (), (), True, "nightly_managed", None)
+                except Exception:
+                    logger.warning("nightly eviction suppression check failed", exc_info=True)
+            if not self.should_evict():
+                return EvictResult(None, 0, (), (), True, "below_threshold", None)
 
         try:
             self.drain_pending()
@@ -1052,7 +1074,43 @@ class MemoryPager:
             # host would otherwise defer paging forever (see ``_pending_floor_may_defer``).
             return EvictResult(None, 0, (), (), True, "pending_floor", None)
 
-        chunk = window[: cut.cut_index]
+        return self._commit_evict(window[: cut.cut_index], cut, separate_conn=False)
+
+    def _evict_up_to(self, max_msg_id: int) -> EvictResult:
+        if isinstance(max_msg_id, bool) or not isinstance(max_msg_id, int) or max_msg_id <= 0:
+            return EvictResult(None, 0, (), (), True, "invalid_boundary", None)
+
+        try:
+            self.drain_pending()
+        except Exception as exc:
+            logger.warning("pending memory drain failed before nightly eviction: %s", exc)
+
+        cursor, pending_floor = self._cursor_and_pending_floor()
+        if max_msg_id <= cursor:
+            return EvictResult(None, 0, (), (), True, "no_boundary", None)
+        window = self._raw_log.active_window(cursor)
+        if not window:
+            return EvictResult(None, 0, (), (), True, "no_boundary", None)
+
+        ceiling = max_msg_id
+        if pending_floor and self._pending_floor_may_defer():
+            ceiling = min(ceiling, pending_floor - 1)
+            if ceiling <= cursor:
+                return EvictResult(None, 0, (), (), True, "pending_floor", None)
+
+        cut_index = 0
+        for index, message in enumerate(window):
+            if message.msg_id > ceiling:
+                break
+            if message.role == "assistant":
+                cut_index = index + 1
+        if cut_index == 0:
+            return EvictResult(None, 0, (), (), True, "no_boundary", None)
+
+        cut = Boundary(cut_index=cut_index, score=1.0, cut_msg_id=window[cut_index - 1].msg_id)
+        return self._commit_evict(window[:cut_index], cut, separate_conn=True)
+
+    def _commit_evict(self, chunk: list[RawMessage], cut: Boundary, *, separate_conn: bool) -> EvictResult:
         try:
             backup_path = self._write_backup(chunk, cut_msg_id=cut.cut_msg_id)
         except (OSError, UnicodeError) as exc:
@@ -1080,16 +1138,33 @@ class MemoryPager:
                 },
             )
 
-        conn = self._store._conn
-        if conn is None:
-            raise PagerError("store is closed")
-        with self._transaction(conn):
-            if outcome.ok and rule is None:
-                inserted, updated, fact_records = self._dispatch_facts(conn, outcome.facts, chunk)
-            conn.execute(
-                "INSERT OR REPLACE INTO system_state (key, value) VALUES ('active_cursor_id', ?)",
-                (str(cut.cut_msg_id),),
-            )
+        store_path = getattr(self._store, "path", None)
+        use_separate = separate_conn and store_path is not None and str(store_path) != ":memory:"
+        inserted: list[str] = []
+        updated: list[str] = []
+        fact_records: list[dict[str, Any]] = []
+        if use_separate:
+            if getattr(self._store, "closed", False):
+                raise PagerError("store is closed")
+            with closing(sqlite3.connect(store_path)) as conn:
+                with self._transaction(conn, begin="BEGIN IMMEDIATE"):
+                    if outcome.ok and rule is None:
+                        inserted, updated, fact_records = self._dispatch_facts(conn, outcome.facts, chunk)
+                    conn.execute(
+                        "INSERT OR REPLACE INTO system_state (key, value) VALUES ('active_cursor_id', ?)",
+                        (str(cut.cut_msg_id),),
+                    )
+        else:
+            conn = self._store._conn
+            if conn is None:
+                raise PagerError("store is closed")
+            with self._transaction(conn):
+                if outcome.ok and rule is None:
+                    inserted, updated, fact_records = self._dispatch_facts(conn, outcome.facts, chunk)
+                conn.execute(
+                    "INSERT OR REPLACE INTO system_state (key, value) VALUES ('active_cursor_id', ?)",
+                    (str(cut.cut_msg_id),),
+                )
 
         if not outcome.ok:
             self._check_pending_alert()

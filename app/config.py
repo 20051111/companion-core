@@ -54,6 +54,14 @@ class ModelsCfg:
     # Wire form used when main_chat_web_search is true: "web_search_options" (default, verified
     # working) or "openai_tools" (tools=[{type: web_search}], silently dropped by some relays).
     main_chat_web_search_form: str = "web_search_options"
+    # Optional explicit thinking token ceiling (0 = use tier default: 1024/4096/8192).
+    main_chat_thinking_budget: int = 0
+    # Bypass thinking on trivial short chitchat turns (keeps B6 guardrails active).
+    main_chat_adaptive_thinking: bool = True
+    # Stream OpenAI-compat main-chat calls while cancellable and close HTTP stream on cancel.
+    main_chat_stream_cancel: bool = True
+    # Explicit prompt caching for OpenAI-compat relays: none | openrouter | key | both.
+    main_chat_prompt_cache: str = "none"
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +71,7 @@ class WindowCfg:
     token_estimator: str
     tiktoken_encoding: str
     archive_backups: int
+    nightly_evict_replaces_threshold: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,6 +340,8 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
             raise ConfigError(f"{path}: must be 'none', 'low', 'medium' or 'high'")
         if path == "models.main_chat_web_search_form" and value not in ("web_search_options", "openai_tools"):
             raise ConfigError(f"{path}: must be 'web_search_options' or 'openai_tools'")
+        if path == "models.main_chat_prompt_cache" and value not in ("none", "openrouter", "key", "both"):
+            raise ConfigError(f"{path}: must be 'none', 'openrouter', 'key' or 'both'")
         if path == "mod_backend.kind" and value not in ("", "agy_cli"):
             raise ConfigError(f"{path}: must be '' or 'agy_cli'")
         if path == "fallback.protocol" and value not in ("openai", "google"):

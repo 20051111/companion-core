@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_HARD_FACT_BLOCK_CHARS = 4096
+_HARD_FACT_BLOCK_CHARS = 1600
 
 
 class ContextBuildError(Exception):
@@ -225,6 +225,7 @@ class BuiltContext:
     recalled_ids: tuple[str, ...]
     cursor: int
     window_msg_ids: tuple[int, ...]
+    raw_user_text: str = ""
 
 
 class ContextBuilder:
@@ -566,9 +567,12 @@ class ContextBuilder:
         glossary_block = (
             "<glossary>\n" + "".join(glossary_lines) + "</glossary>\n" if glossary_lines else ""
         )
-        recent_sessions = format_session_summaries(
-            load_session_summaries(self._memory_dir / "session_summaries.jsonl"), self._timezone_name
-        )
+        window_id_set = {message.msg_id for message in window}
+        summaries = [
+            row for row in load_session_summaries(self._memory_dir / "session_summaries.jsonl")
+            if not (row["first_msg_id"] in window_id_set and row["last_msg_id"] in window_id_set)
+        ]
+        recent_sessions = format_session_summaries(summaries, self._timezone_name)
         if host_request is None:
             prev = self._previous_message(window)
             turn_context = self._turn_context(now, prev)
@@ -603,6 +607,7 @@ class ContextBuilder:
             recalled_ids=tuple(hit.memory.id for hit in hits),
             cursor=cursor,
             window_msg_ids=tuple(message.msg_id for message in window),
+            raw_user_text=final_user_text,
         )
         if self._turn_diagnostics:
             logger.info(json.dumps({

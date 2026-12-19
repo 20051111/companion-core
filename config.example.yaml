@@ -42,6 +42,10 @@ models:
   main_chat_thinking_effort: low # 主对话 Thinking 档位：none（关闭思考，四层防泄露护栏整体旁路，走旧回复链路）| low | medium | high；非 none 时护栏由代码强制生效。仅作请求参数，严禁进提示词 / system_instruction；后台 Worker 始终显式关闭思考
   main_chat_web_search: false # 主对话服务端联网搜索（仅 main_chat_protocol: openai 生效）：true 时按 main_chat_web_search_form 附带联网参数，由中转站代理 Gemini Grounding with Search。按次计费，关闭态请求体与旧版逐字节一致；google 协议忽略本项。开启后必须用「不联网就答不对」的问题实测
   main_chat_web_search_form: web_search_options # 联网参数写法：web_search_options（默认，已实测可用）| openai_tools（tools=[{type: web_search}]，实测被 aihubmix 等中转站静默丢弃：不报错、不搜索、可能照常计费）；仅 main_chat_web_search: true 时生效
+  main_chat_thinking_budget: 0 # 可选主对话思考 token 上限（0 = 使用各档默认值 low:1024 / medium:4096 / high:8192；正整数如 384 可收紧思考长度，Google 协议生效）
+  main_chat_adaptive_thinking: true # 智能思考分流：主对话开启 Thinking 时，对无召回/无硬事实/无媒体的极简短寒暄回合自动降级免思考，B6 四层护栏与静态头仍保持在位
+  main_chat_stream_cancel: true # OpenAI 兼容主对话在可打断回合启用流式传输，用户连发打断时立即关闭底层 HTTP 连接止损未生成的思考与输出 token
+  main_chat_prompt_cache: none # OpenAI 兼容中转显式 Prompt Cache 策略：none（默认关闭）| openrouter（为 system 与 history 尾部挂 cache_control 断点）| key（传稳定 prompt_cache_key）| both；遇 400 自动回退关闭
 
 # ---------- 活跃窗口与换页阈值（生产值） ----------
 # 调试期可整体调低（例：1500 / 600），便于 5~8 轮实测换页与召回。
@@ -51,6 +55,7 @@ window:
   token_estimator: tiktoken     # D1：本地离线估算，禁止为估算发起网络 count_tokens
   tiktoken_encoding: cl100k_base
   archive_backups: 5            # /evict 归档备份在 memory/archive/ 的滚动保留份数（正整数，保留最新 N 份）
+  nightly_evict_replaces_threshold: true # 当 night_digest Mod 已加载时关闭 35k 每轮阈值换页，改为每日夜间反刍完成且全部订阅 Mod 核验后自动提纯并换页（手动 /evict 仍可用）
 
 # ---------- 三层漏斗检索 ----------
 retrieval:

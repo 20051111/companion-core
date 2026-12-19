@@ -1,5 +1,6 @@
 """统一聊天客户端协议（D14）及实现。"""
 
+import hashlib
 import json
 import logging
 import os
@@ -8,6 +9,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -114,6 +116,22 @@ class ChatClient(Protocol):
 _chat_request = threading.local()
 
 
+@contextmanager
+def main_chat_call_context(
+    *, cancel: threading.Event | None = None, thinking_override: str | None = None,
+):
+    """Bind optional per-turn cancel / thinking override to the calling thread."""
+    prev_cancel = getattr(_chat_request, "cancel", None)
+    prev_thinking = getattr(_chat_request, "thinking_override", None)
+    _chat_request.cancel = cancel
+    _chat_request.thinking_override = thinking_override
+    try:
+        yield
+    finally:
+        _chat_request.cancel = prev_cancel
+        _chat_request.thinking_override = prev_thinking
+
+
 def _remaining_chat_seconds() -> float | None:
     deadline = getattr(_chat_request, "deadline", None)
     if deadline is None:
@@ -153,20 +171,121 @@ _THINKING_BUDGETS = {"none": 0, "low": 1024, "medium": 4096, "high": 8192}
 
 # Accepted wire forms for the OpenAI-compatible main-chat web search opt-in.
 _WEB_SEARCH_FORMS = ("web_search_options", "openai_tools")
+_PROMPT_CACHE_MODES = ("none", "openrouter", "key", "both")
+
+
+def _int_or_none(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _extract_openai_usage(usage: Any) -> dict[str, int] | None:
+    if usage is None:
+        return None
+    prompt = _int_or_none(getattr(usage, "prompt_tokens", None))
+    completion = _int_or_none(getattr(usage, "completion_tokens", None))
+    total = _int_or_none(getattr(usage, "total_tokens", None))
+    prompt_details = getattr(usage, "prompt_tokens_details", None)
+    completion_details = getattr(usage, "completion_tokens_details", None)
+    cached = _int_or_none(getattr(prompt_details, "cached_tokens", None))
+    reasoning = _int_or_none(getattr(completion_details, "reasoning_tokens", None))
+    if isinstance(usage, dict):
+        prompt = prompt if prompt is not None else _int_or_none(usage.get("prompt_tokens"))
+        completion = completion if completion is not None else _int_or_none(usage.get("completion_tokens"))
+        total = total if total is not None else _int_or_none(usage.get("total_tokens"))
+        if cached is None and isinstance(usage.get("prompt_tokens_details"), dict):
+            cached = _int_or_none(usage["prompt_tokens_details"].get("cached_tokens"))
+        if reasoning is None and isinstance(usage.get("completion_tokens_details"), dict):
+            reasoning = _int_or_none(usage["completion_tokens_details"].get("reasoning_tokens"))
+    result = {
+        k: v for k, v in (
+            ("prompt_tokens", prompt),
+            ("cached_tokens", cached),
+            ("completion_tokens", completion),
+            ("reasoning_tokens", reasoning),
+            ("total_tokens", total),
+        )
+        if v is not None
+    }
+    return result or None
+
+
+def _extract_gemini_usage(response: Any) -> dict[str, int] | None:
+    meta = getattr(response, "usage_metadata", None)
+    if meta is None:
+        return None
+    result = {
+        k: v for k, v in (
+            ("prompt_tokens", _int_or_none(getattr(meta, "prompt_token_count", None))),
+            ("cached_tokens", _int_or_none(getattr(meta, "cached_content_token_count", None))),
+            ("completion_tokens", _int_or_none(getattr(meta, "candidates_token_count", None))),
+            ("reasoning_tokens", _int_or_none(getattr(meta, "thoughts_token_count", None))),
+            ("total_tokens", _int_or_none(getattr(meta, "total_token_count", None))),
+        )
+        if v is not None
+    }
+    return result or None
+
+
+def _is_bad_request(exc: Exception) -> bool:
+    if getattr(exc, "status_code", None) == 400:
+        return True
+    text = str(exc).lower()
+    return any(token in text for token in ("400", "bad request", "unknown", "unsupported", "unrecognized"))
 
 
 class _MainChatOptions:
     # None means unbound (e.g. a worker); "none" explicitly disables main-chat thinking.
     _main_chat_effort: str | None = None
     _reasoning_debug: bool = False
+    _thinking_budget: int = 0
+    _prompt_cache: str = "none"
+    _stream_cancel: bool = False
+    _last_usage: dict[str, int] | None = None
 
-    def configure_main_chat(self, *, thinking_effort: str, reasoning_debug: bool) -> None:
+    def configure_main_chat(
+        self,
+        *,
+        thinking_effort: str,
+        reasoning_debug: bool,
+        thinking_budget: int = 0,
+        prompt_cache: str = "none",
+        stream_cancel: bool = False,
+    ) -> None:
         if not isinstance(thinking_effort, str) or thinking_effort not in _THINKING_BUDGETS:
             raise ConfigError("models.main_chat_thinking_effort: expected none, low, medium or high")
         if not isinstance(reasoning_debug, bool):
             raise ConfigError("logging.reasoning_debug: expected a boolean")
+        if isinstance(thinking_budget, bool) or not isinstance(thinking_budget, int) or thinking_budget < 0:
+            raise ConfigError("models.main_chat_thinking_budget: expected an integer >= 0")
+        if not isinstance(prompt_cache, str) or prompt_cache not in _PROMPT_CACHE_MODES:
+            raise ConfigError("models.main_chat_prompt_cache: expected none, openrouter, key or both")
+        if not isinstance(stream_cancel, bool):
+            raise ConfigError("models.main_chat_stream_cancel: expected a boolean")
         self._main_chat_effort = thinking_effort
         self._reasoning_debug = reasoning_debug
+        self._thinking_budget = thinking_budget
+        self._prompt_cache = prompt_cache
+        self._stream_cancel = stream_cancel
+
+    @property
+    def last_usage(self) -> dict[str, int] | None:
+        return dict(self._last_usage) if self._last_usage is not None else None
+
+    def _effective_effort(self) -> str | None:
+        if self._main_chat_effort is None:
+            return None
+        override = getattr(_chat_request, "thinking_override", None)
+        if isinstance(override, str) and override in _THINKING_BUDGETS:
+            return override
+        return self._main_chat_effort
+
+    def _effective_thinking_budget(self) -> int:
+        effort = self._effective_effort() or "none"
+        if effort == "none":
+            return 0
+        if self._thinking_budget > 0:
+            return self._thinking_budget
+        return _THINKING_BUDGETS[effort]
 
     def _require_text(self, text: str | None) -> str:
         if not isinstance(text, str):
@@ -272,7 +391,7 @@ class GeminiClient(_MainChatOptions):
                 config=gt.GenerateContentConfig(
                     system_instruction=system_instruction,
                     thinking_config=gt.ThinkingConfig(
-                        thinking_budget=_THINKING_BUDGETS[self._main_chat_effort or "none"],
+                        thinking_budget=self._effective_thinking_budget(),
                         include_thoughts=False,
                     ),
                 ),
@@ -292,6 +411,7 @@ class GeminiClient(_MainChatOptions):
                     break
         except Exception as exc:
             raise LLMError(f"gemini call failed: {exc}") from exc
+        self._last_usage = _extract_gemini_usage(response)
         return self._response_text(response)
 
 
@@ -332,6 +452,7 @@ class OpenAICompatClient(_MainChatOptions):
                 "web_search_form: must be 'web_search_options' or 'openai_tools'"
             )
         self.web_search_form = form
+        self._stream_include_usage = True
 
     @property
     def capabilities(self) -> frozenset[str]:
@@ -351,13 +472,14 @@ class OpenAICompatClient(_MainChatOptions):
         return self._client
 
     def _thinking_kwargs(self) -> dict[str, Any]:
-        if self._main_chat_effort is None:
+        effort = self._effective_effort()
+        if effort is None:
             if self.thinking_effort is not None:
                 return {"reasoning_effort": self.thinking_effort}
             if not self.disable_thinking_kwargs:
                 return {}
-        elif self._main_chat_effort != "none":
-            return {"reasoning_effort": self._main_chat_effort}
+        elif effort != "none":
+            return {"reasoning_effort": effort}
         return {"reasoning_effort": "none", "extra_body": {"thinking": {"type": "disabled"}}}
 
     def _web_search_kwargs(self) -> dict[str, Any]:
@@ -385,33 +507,150 @@ class OpenAICompatClient(_MainChatOptions):
             system_instruction=system_instruction, history=history, user_text=user_text, media=(),
         )
 
-    def chat_rich(
-        self, *, system_instruction: str, history: list[dict], user_text: str,
-        media: tuple[dict, ...],
-    ) -> str:
-        normalized_media = _validate_media(media)
-        messages = [{"role": "system", "content": system_instruction}]
-        messages.extend({"role": message["role"], "content": message["text"]} for message in history)
+    @staticmethod
+    def _build_messages(
+        system_instruction: str, history: list[dict], user_text: str,
+        normalized_media: tuple[dict, ...], *, cache_breakpoints: bool,
+    ) -> list[dict[str, Any]]:
+        if cache_breakpoints:
+            sys_content: Any = [{
+                "type": "text", "text": system_instruction, "cache_control": {"type": "ephemeral"},
+            }]
+        else:
+            sys_content = system_instruction
+        messages: list[dict[str, Any]] = [{"role": "system", "content": sys_content}]
+        for idx, message in enumerate(history):
+            text = message["text"]
+            if cache_breakpoints and idx == len(history) - 1 and isinstance(text, str):
+                msg_content: Any = [{
+                    "type": "text", "text": text, "cache_control": {"type": "ephemeral"},
+                }]
+            else:
+                msg_content = text
+            messages.append({"role": message["role"], "content": msg_content})
         if normalized_media:
             content: str | list[dict[str, Any]] = [{"type": "text", "text": user_text}]
             content.extend(_openai_media_element(item) for item in normalized_media)
         else:
             content = user_text
         messages.append({"role": "user", "content": content})
+        return messages
+
+    def _merge_request_kwargs(
+        self, system_instruction: str, options: dict[str, Any], *, cache_key: bool,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {}
+        extra_body: dict[str, Any] = {}
+        for part in (self._thinking_kwargs(), self._web_search_kwargs(), options):
+            for key, value in part.items():
+                if key == "extra_body" and isinstance(value, dict):
+                    extra_body.update(value)
+                else:
+                    kwargs[key] = value
+        if cache_key:
+            digest = hashlib.sha256(system_instruction.encode("utf-8", errors="replace")).hexdigest()[:16]
+            extra_body["prompt_cache_key"] = f"companion-{digest}"
+        if extra_body:
+            kwargs["extra_body"] = extra_body
+        return kwargs
+
+    def _consume_stream(self, stream: Any, cancel: threading.Event) -> str:
+        visible: list[str] = []
+        reasoning_parts: list[str] = []
+        usage = None
         try:
+            for chunk in stream:
+                if cancel.is_set():
+                    raise LLMError("openai-compat call cancelled", kind="cancelled")
+                chunk_usage = getattr(chunk, "usage", None)
+                if chunk_usage is not None:
+                    usage = chunk_usage
+                choices = getattr(chunk, "choices", None)
+                if not choices:
+                    continue
+                delta = getattr(choices[0], "delta", None)
+                if delta is None:
+                    continue
+                piece = getattr(delta, "content", None)
+                if isinstance(piece, str):
+                    visible.append(piece)
+                if self._reasoning_debug:
+                    thought = getattr(delta, "reasoning_content", None)
+                    if isinstance(thought, str):
+                        reasoning_parts.append(thought)
+        finally:
+            closer = getattr(stream, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
+        if cancel.is_set():
+            raise LLMError("openai-compat call cancelled", kind="cancelled")
+        self._last_usage = _extract_openai_usage(usage)
+        if self._reasoning_debug and reasoning_parts:
+            logger.debug("OpenAI reasoning_content: %s", "".join(reasoning_parts))
+        return self._require_text("".join(visible) if visible else None)
+
+    def chat_rich(
+        self, *, system_instruction: str, history: list[dict], user_text: str,
+        media: tuple[dict, ...],
+    ) -> str:
+        normalized_media = _validate_media(media)
+        cancel = getattr(_chat_request, "cancel", None)
+        use_stream = bool(self._stream_cancel and cancel is not None)
+        cache_mode = self._prompt_cache if self._main_chat_effort is not None else "none"
+
+        def invoke(mode: str, *, include_usage: bool) -> Any:
             sdk = self._get_client()
             remaining = _remaining_chat_seconds()
-            options = {}
+            options: dict[str, Any] = {}
             if remaining is not None:
                 if hasattr(sdk, "with_options"):
                     sdk = sdk.with_options(max_retries=0)
                 options["timeout"] = remaining
-            response = sdk.chat.completions.create(
-                model=self.model, messages=messages, **self._thinking_kwargs(), **self._web_search_kwargs(),
-                **options,
+            messages = self._build_messages(
+                system_instruction, history, user_text, normalized_media,
+                cache_breakpoints=mode in ("openrouter", "both"),
             )
+            kwargs = self._merge_request_kwargs(
+                system_instruction, options, cache_key=mode in ("key", "both"),
+            )
+            if use_stream:
+                kwargs["stream"] = True
+                if include_usage:
+                    kwargs["stream_options"] = {"include_usage": True}
+            return sdk.chat.completions.create(model=self.model, messages=messages, **kwargs)
+
+        try:
+            try:
+                response = invoke(cache_mode, include_usage=self._stream_include_usage)
+            except Exception as exc:
+                if use_stream and self._stream_include_usage and (isinstance(exc, TypeError) or _is_bad_request(exc)):
+                    self._stream_include_usage = False
+                    try:
+                        response = invoke(cache_mode, include_usage=False)
+                    except Exception as exc2:
+                        if cache_mode != "none" and _is_bad_request(exc2):
+                            logger.warning("Prompt cache mode %s rejected by endpoint; disabling", cache_mode)
+                            self._prompt_cache = "none"
+                            response = invoke("none", include_usage=False)
+                        else:
+                            raise
+                elif cache_mode != "none" and _is_bad_request(exc):
+                    logger.warning("Prompt cache mode %s rejected by endpoint; disabling", cache_mode)
+                    self._prompt_cache = "none"
+                    response = invoke("none", include_usage=self._stream_include_usage)
+                else:
+                    raise
+            if use_stream:
+                assert cancel is not None
+                return self._consume_stream(response, cancel)
+        except LLMError:
+            raise
         except Exception as exc:
             raise LLMError(f"openai-compat call failed: {exc}") from exc
+        self._last_usage = _extract_openai_usage(getattr(response, "usage", None))
         message = response.choices[0].message
         if self._reasoning_debug:
             reasoning = getattr(message, "reasoning_content", None)
