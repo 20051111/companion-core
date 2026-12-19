@@ -29,7 +29,10 @@ _CJK_INNER_SPACES = re.compile(r"(?<=[\u4e00-\u9fff])[ \u3000]+(?=[\u4e00-\u9fff
 
 _THINK_CLOSE = re.compile(r"</think\s*>", re.IGNORECASE)
 # Recognize malformed bubble markup too: it must not trigger the legacy fallback.
-_BUBBLE_TAG = re.compile(r"<(?:(?P<open>bubble>)|(?P<close>/bubble>)|\s*/?\s*bubble\b)", re.IGNORECASE)
+_BUBBLE_TAG = re.compile(
+    r"<(?:(?P<open>bubble>)|(?P<close>/bubble>)|[\s,，、.:：;；]*/?[\s,，、.:：;；]*bubble\b)",
+    re.IGNORECASE,
+)
 _META_BUBBLE = re.compile(
     r"(?a:\b(?:turn_context|system_instruction)\b)|生成回复|待回复|让我看看历史|<\s*/?\s*think\b",
     re.IGNORECASE,

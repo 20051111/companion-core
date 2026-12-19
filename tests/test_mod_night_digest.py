@@ -854,3 +854,24 @@ def test_real_host_disabled_declaration_is_not_imported_and_changes_nothing(real
     assert host.active_window() == () and host.last_recalled() == () and host.system_state("k") is None
     assert caplog.records == []
     assert not (tmp_path / "modsdata").exists()
+
+
+def test_status_after_restart_does_not_contradict_persisted_digest(wired_mod):
+    """验收报告 4.4：重启恢复持久化状态后，/night_digest status 不得同时显示最近反刍时间与“尚未执行夜间反刍”。"""
+    env = wired_mod
+    assert env.mod.register_digest_card("calendar", "只提取明确日程。", _slot_schema())
+    env.view.messages = _turn(1, 2, NOW)
+    env.factory.payload = {"impression": IMPRESSION, "calendar": {"items": ["周日复诊"]}}
+
+    _run_manual(env)
+    before = env.mod._command("status")
+    assert "游标：0 → 2" in before and "尚未执行夜间反刍" not in before
+
+    # 模拟进程重启：仅从磁盘重新加载 state，内存 last_summary 应与持久化记录一致。
+    env.mod.on_process_stop()
+    env.mod.on_process_start()
+    after = env.mod._command("status")
+    assert "游标：0 → 2" in after
+    assert "尚未执行夜间反刍" not in after
+    assert "calendar" in after
+    assert "尚未执行夜间反刍" not in env.mod.exposed_state()["last_summary"]

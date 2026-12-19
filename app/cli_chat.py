@@ -363,9 +363,13 @@ def format_evict(result: EvictResult) -> str:
         if result.backup_path is not None:
             return f"evict: {result.reason}; backup: {result.backup_path}"
         return f"evict: {result.reason}"
+    extra = ""
+    if result.hard_fact_count or result.profile_count:
+        extra = f"hard_facts: {result.hard_fact_count}; profiles: {result.profile_count}; "
     return (
         f"evict: {result.reason}; evicted_count: {result.evicted_count}; "
-        f"inserted: {len(result.inserted_ids)}; updated: {len(result.updated_ids)}; backup: {result.backup_path}"
+        f"inserted: {len(result.inserted_ids)}; updated: {len(result.updated_ids)}; "
+        f"{extra}backup: {result.backup_path}"
     )
 
 

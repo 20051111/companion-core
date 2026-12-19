@@ -254,7 +254,14 @@ class Runtime:
             if pre.reason == schedule.ASK_AMBIGUOUS_TIME and intake._has_date_or_cycle_anchor(normalized):
                 return 'ambiguous_time'
             return ''
-        if vocab.CREATE_RULE_ID in direct and self.store.pending is None:
+        pending = self.store.pending
+        if pending is not None:
+            pre = schedule.parse_time_expression(text, now=now)
+            if (pre.reason == schedule.ASK_AMBIGUOUS_TIME
+                    and not intake._extract_context_hints(pending.text, pending.question)[1]):
+                return 'ambiguous_time'
+            return ''
+        if vocab.CREATE_RULE_ID in direct:
             pre = schedule.parse_time_expression(text, now=now)
             if pre.reason == schedule.ASK_MISSING_TIME:
                 return 'missing_time'

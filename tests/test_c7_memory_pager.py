@@ -225,3 +225,24 @@ def test_default_and_openai_keep_legacy_material_and_storage(rig, backend, enabl
     record, = _archive(result)['facts']
     assert 'route' not in record and record['inserted_id'] == identifier
     assert rig.user.read_bytes() == b'[Current_Context]\n'
+
+
+def test_evict_result_and_format_evict_report_c7_hard_fact_and_profile_counts(rig):
+    """验收报告 4.5：v8 仅写入硬事实与画像时，EvictResult 与 /evict 回显必须呈现其计数。"""
+    from app.cli_chat import format_evict
+
+    pager, _ = rig.build([HARD, PROFILE])
+    result = pager.evict(force=True)
+    assert result.reason == 'ok'
+    assert result.inserted_ids == () and result.updated_ids == ()
+    assert result.hard_fact_count == 1 and result.profile_count == 1
+    rendered = format_evict(result)
+    assert 'inserted: 0; updated: 0; hard_facts: 1; profiles: 1; backup:' in rendered
+
+    # 无硬事实/画像时（含关闭 C7 的旧路径）回显格式保持与基线一致。
+    legacy = {key: value for key, value in EVENT.items() if key != 'route'}
+    pager_legacy, _ = rig.build([legacy], enable=False)
+    legacy_result = pager_legacy.evict(force=True)
+    assert legacy_result.hard_fact_count == 0 and legacy_result.profile_count == 0
+    legacy_rendered = format_evict(legacy_result)
+    assert 'hard_facts:' not in legacy_rendered and 'profiles:' not in legacy_rendered
