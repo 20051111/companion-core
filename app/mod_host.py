@@ -638,6 +638,7 @@ class ModHost:
         self._daily_settlement = None
         self._delivering: set[str] = set()
         self._depth = 0
+        self._post_event_listeners: list[Callable[[str, dict], None]] = []
         self._command_state = ModCommandState(self._state_cache.lock)
         self._rule_state = ModRuleState(self._state_cache.lock)
         self._mods: dict[str, ModDeclaration] = {}
@@ -1543,6 +1544,15 @@ class ModHost:
             return {}
         return self._state_cache.read(name)
 
+    def has_loaded(self, name: str) -> bool:
+        """Return whether ``name`` is currently loaded in an enabled host (no IO)."""
+        return bool(self._config.mod_host.enabled and isinstance(name, str) and name in self._modules)
+
+    def bind_post_event_listener(self, listener: Callable[[str, dict], None]) -> None:
+        """Register a host-side listener invoked *after* all mod subscribers handle an event."""
+        if callable(listener) and listener not in self._post_event_listeners:
+            self._post_event_listeners.append(listener)
+
     def publish(self, publisher: str, name: str, payload: dict) -> None:
         """Deliver an event, in declaration order, to every other loaded mod defining on_event.
 
@@ -1574,6 +1584,11 @@ class ModHost:
                 handler = getattr(module, "on_event", None)
                 if callable(handler):
                     call(f"mods.{mod_name}.on_event", handler, name, payload)
+            for listener in tuple(self._post_event_listeners):
+                try:
+                    listener(name, payload)
+                except Exception:
+                    logger.warning("mod_host: post-event listener failed for %s", _label(name), exc_info=True)
         finally:
             self._depth -= 1
             self._delivering.discard(name)

@@ -209,10 +209,19 @@ def build_core(
     # switch. Background workers (purify / fallback / mod backends) keep their explicit
     # thinking-off contract, so they are never configured here.
     if (configure_main_chat := getattr(client, "configure_main_chat", None)) is not None:
-        configure_main_chat(
-            thinking_effort=cfg.models.main_chat_thinking_effort,
-            reasoning_debug=cfg.logging.reasoning_debug,
-        )
+        try:
+            configure_main_chat(
+                thinking_effort=cfg.models.main_chat_thinking_effort,
+                reasoning_debug=cfg.logging.reasoning_debug,
+                thinking_budget=getattr(cfg.models, "main_chat_thinking_budget", 0),
+                prompt_cache=getattr(cfg.models, "main_chat_prompt_cache", "none"),
+                stream_cancel=getattr(cfg.models, "main_chat_stream_cancel", False),
+            )
+        except TypeError:
+            configure_main_chat(
+                thinking_effort=cfg.models.main_chat_thinking_effort,
+                reasoning_debug=cfg.logging.reasoning_debug,
+            )
     # C7: the v8 three-route contract is opt-in and agy-only. The closed state keeps the
     # legacy construction call verbatim (same keywords, same tail, no schema keyword at all).
     purify_v8 = v8_enabled(cfg)
@@ -294,13 +303,39 @@ def build_core(
         # The closed state forwards no extra keyword at all, so the pager construction call
         # stays exactly what it was before C3.
         descriptions_kwargs = {"descriptions": media_descriptions} if media_descriptions is not None else {}
+        hooks_on = cfg.mod_host.enabled
+        nightly_replaces = bool(
+            hooks_on and getattr(cfg.window, "nightly_evict_replaces_threshold", True)
+        )
+        pager_extra: dict = dict(descriptions_kwargs)
+        if nightly_replaces:
+            pager_extra["suppress_threshold_evict"] = lambda: mod_host.has_loaded("night_digest")
         pager = MemoryPager(
             raw_log=raw_log, store=store, embedder=embedder, client=purify_client,
             config=cfg, clock=_now, purify_instruction=purify_instruction,
             alert_callback=_alert, probe=None, media_library=media_library,
-            **descriptions_kwargs,
+            **pager_extra,
         )
-        hooks_on = cfg.mod_host.enabled
+        if nightly_replaces:
+            def _on_mod_event_done(name: str, payload: dict) -> None:
+                if name != "on_night_digest_done":
+                    return
+                end_id = payload.get("end_id") if isinstance(payload, dict) else None
+                if isinstance(end_id, bool) or not isinstance(end_id, int) or end_id <= 0:
+                    return
+                try:
+                    result = pager.evict_up_to(end_id)
+                except Exception:
+                    logger.warning("nightly paging failed after night_digest", exc_info=True)
+                    return
+                if not result.skipped:
+                    logger.info(
+                        "nightly paging done: evicted=%d reason=%s cursor=%s",
+                        result.evicted_count, result.reason,
+                        result.cut.cut_msg_id if result.cut else None,
+                    )
+
+            mod_host.bind_post_event_listener(_on_mod_event_done)
         gate = mod_host.gate_decision if hooks_on and cfg.mod_host.gate_enabled else None
         inject = mod_host.collect_dynamic_blocks if hooks_on and cfg.mod_host.inject_enabled else None
         core = CompanionCore(

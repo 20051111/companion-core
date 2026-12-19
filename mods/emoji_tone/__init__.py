@@ -47,9 +47,9 @@ TIERS: tuple[str, ...] = ("rare", "moderate", "lively")
 # (lively + 60-char style + 32 blacklisted items of 16 chars) stays far below this.
 MAX_BLOCK_CHARS = 2000
 
-_GUARDRAIL = "固定护栏：话题严肃、沉重，或在安抚情绪低落的对方时，这条回复不用任何 emoji，也别用表情冲淡气氛。"
-_ANTI_SPAM = "不是每条都要带；宁缺毋滥，别连续几条都发，也别像客服或微商那样靠表情撑场面。"
-_WINDING = "现在临近离线休息，整体放轻：只用安静的小表情，不要亢奋、夸张的大表情。"
+_GUARDRAIL = "严肃、沉重或安抚情绪时不用任何 emoji。"
+_ANTI_SPAM = "不是每条都要带，别连发，别像客服或微商。"
+_WINDING = "睡前放轻：只用安静小表情，不要亢奋。"
 
 _WARM_MOODS = frozenset({"warm", "偏暖", "暖"})
 _GLOOMY_MOODS = frozenset({"gloomy", "偏闷", "闷"})
@@ -98,12 +98,11 @@ def render_block(params: Params, tier: str, *, winding_down: bool = False) -> st
     # Peer adjustments never raise the per-reply ceiling above the user's setting.
     ceiling = min(params.max_per_reply, TIERS.index(tier) + 1)
     pace = {
-        "rare": "极少点缀：大多数回复只用文字，偶尔在确实顺手的地方带一个",
-        "moderate": "适中：想带就带，但别每句都挂",
-        "lively": "偏活泼：可以比平时多带一点，想表达情绪时顺手就用",
+        "rare": "极少点缀",
+        "moderate": "适中",
+        "lively": "偏活泼",
     }[tier]
-    parts = [f"<emoji_tone>\nemoji 使用提示（本轮）：{pace}，单条回复最多 {ceiling} 个。",
-             f"风格：{params.style}。"]
+    parts = [f"<emoji_tone>\nemoji 使用提示：{pace}，单条回复最多 {ceiling} 个，风格：{params.style}。"]
     if params.blacklist:
         parts.append(f"这些 emoji 不要用：{''.join(params.blacklist)}。")
     if winding_down:

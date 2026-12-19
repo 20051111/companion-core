@@ -1,5 +1,6 @@
 """Protocol-independent conversation flow and local diagnostics."""
 
+import json
 import logging
 import re
 import threading
@@ -11,7 +12,7 @@ from app.capabilities import MEDIA_STRIPPED_NOTICE, declared_capabilities, negot
 from app.config import Config, OutputCfg
 from app.context_builder import BuiltContext, ContextBuildError, ContextBuilder
 from app.host_turn import HostTurnRequest
-from app.llm import ChatClient, LLMError, chat_with_deadline
+from app.llm import ChatClient, LLMError, chat_with_deadline, main_chat_call_context
 from app.memory_pager import EvictResult, MemoryPager, PagerError, estimate_tokens
 from app.media import MediaLibrary, is_local_media_ref
 from app.rawlog import RawLog, RawLogError, RawMessage
@@ -37,6 +38,12 @@ _META_BUBBLE = re.compile(
     r"(?a:\b(?:turn_context|system_instruction)\b)|生成回复|待回复|让我看看历史|<\s*/?\s*think\b",
     re.IGNORECASE,
 )
+_TRIVIAL_REASONING_CUES = re.compile(
+    r"[?？]|吗|呢|啥|哪|几|什么|为什么|为啥|怎么|如何|帮我|帮忙|记得|上次|之前|"
+    r"建议|分析|查一下|搜一下|算一下|翻译|总结|解释|对比|计划|安排|日程|提醒|https?://",
+    re.IGNORECASE,
+)
+_TRIVIAL_MAX_CORE_CHARS = 12
 
 # Rich-media stripping (output.strip_rich_media). Markdown images keep their alt text; HTML
 # media tags go away whole. Plain links, other HTML tags and Markdown tables are never matched.
@@ -219,6 +226,7 @@ class CompanionCore:
         # ``none`` keeps the legacy reply path byte-for-byte; the two output debug switches
         # can never bypass the guards while this flag is true.
         self._guarded = getattr(getattr(config, "models", None), "main_chat_thinking_effort", "none") != "none"
+        self._last_turn_retried = False
 
     @property
     def media_library(self) -> MediaLibrary | None:
@@ -338,6 +346,7 @@ class CompanionCore:
         ``quiet`` keeps every guard in place but silences their logs, for callers that report
         the terminal failure themselves.
         """
+        self._last_turn_retried = False
         reply = call()
         if not self._guarded or not isinstance(reply, str):
             # Non-string replies keep their existing RawLog error path.
@@ -347,6 +356,7 @@ class CompanionCore:
             return safe
         if not quiet:
             logger.warning("Guarded reply was fully polluted; retrying the turn once")
+        self._last_turn_retried = True
         state = (self._consecutive_main_failures, self.fallback_active)
         try:
             retried = call()
@@ -358,6 +368,59 @@ class CompanionCore:
                 logger.error("Guarded reply still polluted after one retry; nothing will be sent")
             raise CoreError("reply rejected by output guard")
         return safe
+
+    def _should_bypass_thinking(
+        self, ctx: BuiltContext, *, raw_text: str = "", is_rich: bool = False, is_host: bool = False,
+    ) -> bool:
+        """Skip thinking on trivial short chitchat turns while keeping B6 guardrails active."""
+        if not self._guarded or is_rich or is_host:
+            return False
+        models_cfg = getattr(self.config, "models", None)
+        if getattr(models_cfg, "main_chat_adaptive_thinking", False) is not True:
+            return False
+        if ctx.recalled_ids:
+            return False
+        user_text = ctx.user_text
+        if "<hard_facts>" in user_text or "【代读结果" in user_text:
+            return False
+        text = raw_text if raw_text else getattr(ctx, "raw_user_text", "")
+        if not isinstance(text, str) or not text.strip():
+            return False
+        if _TRIVIAL_REASONING_CUES.search(text):
+            return False
+        core_chars = sum(1 for ch in text if ch.isalnum())
+        return 0 < core_chars <= _TRIVIAL_MAX_CORE_CHARS
+
+    def _log_turn_usage(
+        self, ctx: BuiltContext, *, thinking_bypassed: bool, is_host: bool = False,
+    ) -> None:
+        logging_cfg = getattr(self.config, "logging", None)
+        if getattr(logging_cfg, "turn_diagnostics", False) is not True:
+            return
+        usage = getattr(self.client, "last_usage", None)
+        if isinstance(usage, dict):
+            prompt_tok = usage.get("prompt_tokens")
+            cached_tok = usage.get("cached_tokens")
+            hit_ratio = (
+                round(cached_tok / prompt_tok, 4)
+                if isinstance(prompt_tok, int) and prompt_tok > 0 and isinstance(cached_tok, int)
+                else None
+            )
+        else:
+            usage = None
+            hit_ratio = None
+        logger.info(json.dumps({
+            "event": "turn_usage",
+            "host_turn": is_host,
+            "thinking_bypassed": thinking_bypassed,
+            "b6_retried": self._last_turn_retried,
+            "system_chars": len(ctx.system_instruction),
+            "history_msgs": len(ctx.history),
+            "history_chars": sum(len(m.get("text", "")) for m in ctx.history),
+            "dynamic_tail_chars": len(ctx.user_text),
+            "usage": usage,
+            "cache_hit_ratio": hit_ratio,
+        }, ensure_ascii=False))
 
     def _finalize_reply(self, reply: str, *, log_rejection: bool = True) -> str:
         """Clean a reply that reaches storage, guarding it first when markup is present."""
@@ -374,7 +437,10 @@ class CompanionCore:
         try:
             self.ingest_user(text, media)
             prompt = self.context_builder.build(text)
-            reply = self._guarded_call(lambda: self._chat(prompt))
+            bypass = self._should_bypass_thinking(prompt, raw_text=text)
+            with main_chat_call_context(thinking_override="none" if bypass else None):
+                reply = self._guarded_call(lambda: self._chat(prompt))
+            self._log_turn_usage(prompt, thinking_bypassed=bypass)
             # Leave invalid return types to RawLog so its existing error path stays intact.
             if isinstance(reply, str):
                 reply = self._finalize_reply(reply)
@@ -443,13 +509,19 @@ class CompanionCore:
         return ctx
 
     def generate(self, ctx: BuiltContext, *, cancel: threading.Event | None = None) -> str:
-        """仅在发起模型调用前检查取消，已发起的请求由调用方决定是否丢弃结果。"""
+        """发起主模型调用；启用流式取消时会在 cancel 置位后主动中止底层请求。"""
         if cancel is not None and cancel.is_set():
             raise CoreError("turn cancelled")
+        is_rich = bool(self._rich_request)
+        bypass = self._should_bypass_thinking(ctx, is_rich=is_rich)
         try:
-            if self._rich_request:
-                return self._guarded_call(lambda: self._chat_rich(ctx))
-            return self._guarded_call(lambda: self._chat(ctx))
+            with main_chat_call_context(cancel=cancel, thinking_override="none" if bypass else None):
+                if is_rich:
+                    reply = self._guarded_call(lambda: self._chat_rich(ctx))
+                else:
+                    reply = self._guarded_call(lambda: self._chat(ctx))
+            self._log_turn_usage(ctx, thinking_bypassed=bypass)
+            return reply
         except LLMError as exc:
             raise CoreError(str(exc)) from exc
 
