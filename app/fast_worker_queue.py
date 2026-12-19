@@ -52,6 +52,7 @@ __all__ = [
     "FastWorkerTimeoutError",
     "current_task_deadline",
     "get_fast_worker_queue",
+    "shutdown_shared_queue",
 ]
 
 logger = logging.getLogger(__name__)
@@ -348,10 +349,19 @@ def get_fast_worker_queue() -> FastWorkerQueue:
         return _SHARED_QUEUE
 
 
-def _reset_shared_queue_for_tests() -> None:
-    """Drop the shared instance after shutting it down (test helper, not public API)."""
+def shutdown_shared_queue() -> None:
+    """Detach and drain the shared queue after stopping the active workspace's producers.
+
+    Wait outside the shared lock so callbacks can finish. Start the next workspace only
+    after this returns. If no queue exists, do nothing.
+    """
     global _SHARED_QUEUE
     with _SHARED_LOCK:
         queue, _SHARED_QUEUE = _SHARED_QUEUE, None
     if queue is not None:
         queue.shutdown(wait=True)
+
+
+def _reset_shared_queue_for_tests() -> None:
+    """Compatibility helper for tests that reset the process-wide queue."""
+    shutdown_shared_queue()

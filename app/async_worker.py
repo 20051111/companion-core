@@ -163,6 +163,13 @@ class AsyncWorker:
         with self._submit_lock:
             self._stop_event.set()
 
+    def join(self) -> None:
+        """Wait for a started worker to exit without requesting shutdown."""
+        with self._start_lock:
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
+
     def _submit(self, callback: Callable, **kwargs):
         # Serialize acceptance with stop(), not execution or completion.
         with self._submit_lock:

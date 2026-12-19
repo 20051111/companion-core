@@ -192,6 +192,18 @@ def _append_summary(path: str | Path, record: dict) -> bool:
                 logger.warning("清理近况摘要临时文件失败：%s", temporary, exc_info=True)
 
 
+_digest_threads: set[threading.Thread] = set()
+_digest_threads_lock = threading.Lock()
+
+
+def wait_for_digest_threads() -> None:
+    """After stopping digest producers, join model calls that outlived their timeout."""
+    with _digest_threads_lock:
+        pending = tuple(_digest_threads)
+    for thread in pending:
+        thread.join()
+
+
 def _chat_with_timeout(client: ChatClient, *, timeout: float, **kwargs) -> str:
     result = ""
     error = None
@@ -202,9 +214,14 @@ def _chat_with_timeout(client: ChatClient, *, timeout: float, **kwargs) -> str:
             result = client.chat(**kwargs)
         except Exception as exc:
             error = exc
+        finally:
+            with _digest_threads_lock:
+                _digest_threads.discard(threading.current_thread())
 
     worker = threading.Thread(target=chat, name="session-digest", daemon=True)
-    worker.start()
+    with _digest_threads_lock:
+        worker.start()
+        _digest_threads.add(worker)
     worker.join(timeout)
     if worker.is_alive():
         raise TimeoutError(f"近况摘要模型调用超过 {timeout} 秒")
@@ -332,16 +349,26 @@ def format_digest(summaries: list[dict], timezone_name: str) -> str:
 DIGEST_IDLE_POLL_SECONDS = 60
 
 
+class IdleDigestStop(threading.Event):
+    """Signal shutdown with set(), then join() to wait for the polling thread."""
+
+    def __init__(self, thread: threading.Thread) -> None:
+        super().__init__()
+        self._thread = thread
+
+    def join(self, timeout: float | None = None) -> None:
+        self._thread.join(timeout)
+
+
 def start_idle_digest(
     core, *, is_busy: Callable[[], bool] | None = None, clock: Callable[[], int] | None = None,
     poll_seconds: float = DIGEST_IDLE_POLL_SECONDS, client=None,
-) -> threading.Event:
+) -> IdleDigestStop:
     """Start a daemon thread that digests once the log has been idle for SESSION_GAP_SECONDS.
 
     The thread never raises and stops when disabled or when ``stop_event.set()`` is called.
     Idleness is measured from the last raw-log message, never from process start.
     """
-    stop_event = threading.Event()
     now = clock if clock is not None else (lambda: int(time.time()))
     busy = is_busy if is_busy is not None else (lambda: False)
 
@@ -363,5 +390,7 @@ def start_idle_digest(
             except Exception:
                 logger.warning("空闲近况摘要失败", exc_info=True)
 
-    threading.Thread(target=loop, name="session-digest-idle", daemon=True).start()
+    thread = threading.Thread(target=loop, name="session-digest-idle", daemon=True)
+    stop_event = IdleDigestStop(thread)
+    thread.start()
     return stop_event
