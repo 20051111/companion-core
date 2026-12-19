@@ -117,11 +117,37 @@ def _same_subject(left: object, right: object) -> bool:
     return len(shorter) >= 3 and len(shorter) * 5 >= len(longer) * 3 and shorter in longer
 
 
+_TIME_WORDS_FOR_SUBJECT = tuple(sorted(
+    {word for word, _, _ in schedule._DAY_WORDS} | set(schedule._MERIDIEM_ALL),
+    key=len,
+    reverse=True,
+))
+
+
+def _strip_subject_time_words(text: str) -> str:
+    stripped = text
+    for word in _TIME_WORDS_FOR_SUBJECT:
+        stripped = stripped.replace(word, "")
+    return stripped or text
+
+
 def _subject_in_original(subject: object, original: object) -> bool:
     """补答解析出的事项必须确实来自原托付，而非另一项新请求。"""
     name = _SUBJECT_FILLER.sub("", _normalize_subject(subject))
     source = _SUBJECT_FILLER.sub("", _normalize_subject(original))
-    return bool(name and (name in source or _same_subject(name, source)))
+    if not name or not source:
+        return False
+    if name in source or _same_subject(name, source):
+        return True
+    core_name = _strip_subject_time_words(name)
+    core_source = _strip_subject_time_words(source)
+    if core_name in core_source or _same_subject(core_name, core_source):
+        return True
+    return (
+        len(core_source) >= 2
+        and core_source in core_name
+        and len(core_source) * 5 >= len(core_name) * 3
+    )
 
 
 def _same_schedule(item: object, spec: object) -> bool:
@@ -324,25 +350,33 @@ def _scan_day_words(text: str) -> tuple[list[int], list[str]]:
     return offsets, meridiems
 
 
-def _extract_context_hints(*texts: object) -> tuple[int | None, str]:
-    """从原托付和待澄清问题中提取无冲突的相对日期偏移与时段词。"""
-    offsets: set[int] = set()
-    meridiems: list[str] = []
-    for text in texts:
-        if not isinstance(text, str) or not text:
-            continue
-        found_offsets, found_meridiems = _scan_day_words(text)
-        offsets.update(found_offsets)
-        meridiems.extend(found_meridiems)
+def _single_text_hints(text: object) -> tuple[int | None, str]:
+    if not isinstance(text, str) or not text:
+        return None, ""
+    found_offsets, found_meridiems = _scan_day_words(text)
     offset: int | None = None
-    if len(offsets) == 1:
-        only = next(iter(offsets))
+    unique_offsets = set(found_offsets)
+    if len(unique_offsets) == 1:
+        only = next(iter(unique_offsets))
         if only in _NEUTRAL_DAY_WORDS:
             offset = only
     meridiem = ""
-    groups = {_meridiem_group(word) for word in meridiems if _meridiem_group(word)}
+    groups = {_meridiem_group(word) for word in found_meridiems if _meridiem_group(word)}
     if len(groups) == 1:
-        meridiem = meridiems[0]
+        meridiem = found_meridiems[0]
+    return offset, meridiem
+
+
+def _extract_context_hints(*texts: object) -> tuple[int | None, str]:
+    """按优先级依次从原托付和待澄清问题中提取无冲突的相对日期偏移与时段词。"""
+    offset: int | None = None
+    meridiem = ""
+    for text in texts:
+        text_offset, text_meridiem = _single_text_hints(text)
+        if offset is None and text_offset is not None:
+            offset = text_offset
+        if not meridiem and text_meridiem:
+            meridiem = text_meridiem
     return offset, meridiem
 
 
@@ -369,12 +403,16 @@ def _enriched_followup_candidate(answer: str, original: str, question: str) -> s
         bool(meridiem)
         and match.group("meridiem") is None
         and not any(word in body for word in schedule._MERIDIEM_ALL)
+        and not any(word in body and hint is not None for word, _, hint in schedule._DAY_WORDS)
         and not colon_form
         and (hour is None or 0 < hour <= 12)
     )
     meridiem_prefix = meridiem if need_meridiem else ""
-    prefix = day_prefix + meridiem_prefix
-    return f"{prefix}{body}" if prefix else ""
+    if not day_prefix and not meridiem_prefix:
+        return ""
+    if meridiem_prefix:
+        body = body[:match.start()] + meridiem_prefix + body[match.start():]
+    return f"{day_prefix}{body}"
 
 
 def _target_question(reason: str) -> str:
@@ -476,7 +514,8 @@ class Intake:
             logger.warning("routine_keeper: pending clarification unreadable (%s)", type(exc).__name__)
             return None
         created = schedule.coerce_now(created)
-        if created > moment or moment - created > timedelta(minutes=self._clarification_minutes):
+        if (created - moment > timedelta(minutes=1)
+                or moment - created > timedelta(minutes=self._clarification_minutes)):
             self._clear_pending()
             return None
         return pending
@@ -541,6 +580,8 @@ class Intake:
     def _ask(self, request: object, question: str, reason: str,
              reminder_id: object = None) -> IntakeOutcome:
         """持久化待澄清信息；有效追问不被无关或仍未解决的后续解析覆盖。"""
+        logger.info("routine_keeper: entrustment needs clarification (reason=%s, followup=%s)",
+                    reason, bool(getattr(request, "followup", False)))
         if request is not None:
             current = self._matching_pending(request)
             if current is None:
@@ -638,10 +679,15 @@ class Intake:
         )
         if client is None or not callable(getattr(client, "chat", None)):
             raise RuntimeError("routine_keeper: parse client unavailable")
+        answer = request.text
+        original = ""
+        if request.followup and request.original and request.original != request.text:
+            answer = request.text.split("\n", 1)[1] if "\n" in request.text else request.text
+            original = request.original
         system, user = analysis.build_parse_prompt(
-            request.text, now=request.anchor, timezone_name=self._timezone,
+            answer, now=request.anchor, timezone_name=self._timezone,
             known_reminders=self._known(), rule_ids=request.rule_ids,
-            pending_question=request.question,
+            pending_question=request.question, original_text=original,
         )
         return client.chat(system_instruction=system, history=[], user_text=user)
 
@@ -748,9 +794,15 @@ class Intake:
         current = self._live_pending(self._now())
         if current is not None:
             # 只有属于原托付、沿用原锚点且不带新管理意图的补答才能落卡。
+            matching = self._matching_pending(request) is not None
             management = any(rule in MANAGEMENT_RULE_IDS for rule in request.rule_ids)
-            if (self._matching_pending(request) is None or management
-                    or not _subject_in_original(parsed.subject, request.original)):
+            subject_ok = _subject_in_original(parsed.subject, request.original)
+            if not matching or management or not subject_ok:
+                logger.info(
+                    "routine_keeper: create held by pending clarification "
+                    "(matching=%s, management=%s, subject_ok=%s)",
+                    matching, management, subject_ok,
+                )
                 return self._pending_hold()
         return self._create_validated(parsed, request)
 

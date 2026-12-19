@@ -815,3 +815,207 @@ def test_runtime_dedups_repeated_clarification_push_and_reports_expiry(tmp_path)
     blocks = rt.dynamic_blocks()
     assert blocks and "已超时未确认" in blocks[0] and "曼城比赛" in blocks[0]
     assert rt.dynamic_blocks() == ()
+
+
+def test_runtime_busy_waiting_replay_followup_creates_reminder(tmp_path):
+    """复现场景 B：B1 仍在解析时补答“明天十一点”进 _waiting，poll 重放后应落卡并抑制旧追问。"""
+    from types import SimpleNamespace
+    from app.host_turn import HostTurnOutcome
+    from mods.routine_keeper.runtime import Runtime
+
+    clock = Clock(datetime(2026, 12, 19, 17, 10, 0))
+    queue = FakeQueue()
+    factory = FakeFactory(_parse(
+        subject="测试比赛", time_rule="", recurrence="none",
+        clarification="请问今晚几点提醒你测试比赛？",
+    ))
+    pushes = []
+
+    class FakeHostTurn:
+        def request_proactive(self, brief, *, scene):
+            future = Future()
+            future.set_result(HostTurnOutcome("ok"))
+            pushes.append((scene, brief))
+            return future
+
+    rt = Runtime(tmp_path, clock=clock, submit=queue, factory=factory, host_turn=FakeHostTurn())
+    first = SimpleNamespace(
+        text="记得提醒我晚上的测试比赛", msg_ids=(1,), now=int(clock.moment.timestamp()),
+    )
+    rt.on_turn_start(first, rule_ids=(vocab.CREATE_RULE_ID,))
+    assert rt.intake.busy is True
+
+    # B1 尚未返回时用户发出补答，应进入 _waiting 队列而非丢失。
+    clock.moment += timedelta(seconds=10)
+    reply = SimpleNamespace(text="明天十一点", msg_ids=(2,), now=int(clock.moment.timestamp()))
+    queued = rt.on_turn_start(reply)
+    assert queued.status == intake.STATUS_QUEUED and queued.reason == "busy"
+    assert len(rt._waiting) == 1
+
+    # B1 解析返回待澄清，tick() 回收后立刻重放 _waiting 提交补答解析，且暂不推送过时旧追问。
+    clock.moment += timedelta(seconds=8)
+    queue.run_next()
+    rt.tick()
+    assert rt.store.pending is not None
+    assert rt.intake.busy is True
+    assert len(rt._waiting) == 0
+    assert pushes == []
+
+    # 补答解析收到清晰分栏的 prompt 并落卡 2026-12-20 23:00。
+    clock.moment += timedelta(seconds=18)
+    factory.payload = _parse(
+        subject="测试比赛", time_rule="2026-12-20T23:00:00", recurrence="once",
+    )
+    queue.run_next()
+    rt.tick()
+
+    item, = rt.store.list()
+    assert (item.text, item.date, item.time) == ("测试比赛", "2026-12-20", "23:00")
+    assert rt.store.pending is None
+    assert len(pushes) == 1 and "已记下提醒：测试比赛" in pushes[0][1]
+    sent_prompt = factory.client.calls[-1][1]
+    assert "原始托付（待澄清）：记得提醒我晚上的测试比赛" in sent_prompt
+    assert "上一轮待澄清问题：请问今晚几点提醒你测试比赛？" in sent_prompt
+    assert "用户本轮补充回答" in sent_prompt and sent_prompt.strip().endswith("明天十一点")
+
+
+def test_runtime_busy_waiting_replay_conflict_surfaces_reason_once(tmp_path):
+    """_waiting 重放后若模型与确定性锚点冲突，应带出未存上原因且不重复拼接旧追问。"""
+    from types import SimpleNamespace
+    from app.host_turn import HostTurnOutcome
+    from mods.routine_keeper.runtime import Runtime
+
+    clock = Clock(datetime(2026, 12, 19, 17, 10, 0))
+    queue = FakeQueue()
+    factory = FakeFactory(_parse(
+        subject="测试比赛", time_rule="", recurrence="none",
+        clarification="请问今晚几点提醒你测试比赛？",
+    ))
+    pushes = []
+
+    class FakeHostTurn:
+        def request_proactive(self, brief, *, scene):
+            future = Future()
+            future.set_result(HostTurnOutcome("ok"))
+            pushes.append((scene, brief))
+            return future
+
+    rt = Runtime(tmp_path, clock=clock, submit=queue, factory=factory, host_turn=FakeHostTurn())
+    rt.on_turn_start(SimpleNamespace(text="记得提醒我晚上的测试比赛", msg_ids=(1,),
+                                     now=int(clock.moment.timestamp())),
+                     rule_ids=(vocab.CREATE_RULE_ID,))
+    clock.moment += timedelta(seconds=10)
+    rt.on_turn_start(SimpleNamespace(text="明天十一点", msg_ids=(2,),
+                                     now=int(clock.moment.timestamp())))
+    queue.run_next()
+    rt.tick()
+    assert pushes == []
+
+    # 模拟模型返回 11:00 与确定性锚点 23:00 冲突。
+    factory.payload = _parse(
+        subject="测试比赛", time_rule="2026-12-20T11:00:00", recurrence="once",
+    )
+    queue.run_next()
+    rt.tick()
+
+    assert rt.store.list() == () and rt.store.pending is not None
+    assert len(pushes) == 1
+    assert "本次未存上" in pushes[0][1]
+    assert pushes[0][1].count("请问今晚几点提醒你测试比赛？") == 1
+
+
+def test_runtime_dedups_repeated_clarification_across_none_and_model_ask(tmp_path):
+    """已有待澄清时收到闲聊，无论模型返回 operation=none 还是旧追问，都不重复刷屏。"""
+    from types import SimpleNamespace
+    from app.host_turn import HostTurnOutcome
+    from mods.routine_keeper.runtime import Runtime
+
+    clock = Clock(datetime(2026, 12, 19, 17, 10, 0))
+    queue = FakeQueue()
+    factory = FakeFactory(_parse(
+        subject="测试比赛", time_rule="", recurrence="none",
+        clarification="请问今晚几点提醒你测试比赛？",
+    ))
+    pushes = []
+
+    class FakeHostTurn:
+        def request_proactive(self, brief, *, scene):
+            future = Future()
+            future.set_result(HostTurnOutcome("ok"))
+            pushes.append((scene, brief))
+            return future
+
+    rt = Runtime(tmp_path, clock=clock, submit=queue, factory=factory, host_turn=FakeHostTurn())
+    rt.on_turn_start(SimpleNamespace(text="记得提醒我晚上的测试比赛", msg_ids=(1,)),
+                     rule_ids=(vocab.CREATE_RULE_ID,))
+    queue.run_next()
+    rt.tick()
+    assert len(pushes) == 1
+
+    factory.payload = _parse(operation="none", subject="", time_rule="", recurrence="none")
+    rt.on_turn_start(SimpleNamespace(text="你自己查一下吧", msg_ids=(2,)))
+    queue.run_next()
+    rt.tick()
+    assert len(pushes) == 1
+
+
+@pytest.mark.parametrize("question,answer,expected_date,expected_time", [
+    ("请问今晚几点提醒你测试比赛？", "明天的十一点", "2026-12-20", "23:00"),
+    ("请问今晚几点提醒你测试比赛？", "明天差不多十一点", "2026-12-20", "23:00"),
+    ("请问今晚几点提醒你测试比赛？", "那就十一点吧", "2026-12-19", "23:00"),
+    ("请问今晚几点提醒你测试比赛？", "那就明天十一点吧", "2026-12-20", "23:00"),
+    ("请问今晚几点提醒你测试比赛？", "记得提醒我明天十一点", "2026-12-20", "23:00"),
+    ("请问今晚几点提醒你测试比赛？", "明早11点", "2026-12-20", "11:00"),
+    ("请问是今天上午还是晚上几点提醒你测试比赛？", "明天十一点", "2026-12-20", "23:00"),
+])
+def test_followup_enriched_candidate_handles_fillers_and_noisy_question(
+    tmp_path, question, answer, expected_date, expected_time
+):
+    clock = Clock(datetime(2026, 12, 19, 17, 10, 0))
+    engine, store, queue, factory, _ = _build(
+        tmp_path,
+        _parse(subject="测试比赛", time_rule="", recurrence="none", clarification=question),
+        clock=clock,
+    )
+    assert _turn(engine, queue, "记得提醒我晚上的测试比赛",
+                 rule_ids=[vocab.CREATE_RULE_ID]).status == intake.STATUS_ASK
+
+    factory.payload = _parse(
+        subject="测试比赛", time_rule=f"{expected_date}T{expected_time}:00", recurrence="once",
+    )
+    outcome = _turn(engine, queue, answer)
+    assert outcome.status == intake.STATUS_CREATED
+    assert (outcome.reminder.date, outcome.reminder.time) == (expected_date, expected_time)
+    assert store.pending is None
+
+
+@pytest.mark.parametrize("subject,should_create", [
+    ("测试比赛", True),
+    ("看测试比赛", True),
+    ("明天测试比赛", True),
+    ("关火", False),
+    ("起床", False),
+])
+def test_followup_subject_matching_tolerates_leading_verb_or_time_word(
+    tmp_path, subject, should_create
+):
+    clock = Clock(datetime(2026, 12, 19, 17, 10, 0))
+    engine, store, queue, factory, _ = _build(
+        tmp_path,
+        _parse(subject="测试比赛", time_rule="", recurrence="none",
+               clarification="请问今晚几点提醒你测试比赛？"),
+        clock=clock,
+    )
+    assert _turn(engine, queue, "记得提醒我晚上的测试比赛",
+                 rule_ids=[vocab.CREATE_RULE_ID]).status == intake.STATUS_ASK
+
+    factory.payload = _parse(
+        subject=subject, time_rule="2026-12-20T23:00:00", recurrence="once",
+    )
+    outcome = _turn(engine, queue, "明天十一点")
+    if should_create:
+        assert outcome.status == intake.STATUS_CREATED
+        assert store.pending is None
+    else:
+        assert outcome.status == intake.STATUS_ASK
+        assert store.list() == () and store.pending is not None

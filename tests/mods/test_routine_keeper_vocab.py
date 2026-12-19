@@ -412,3 +412,18 @@ def test_check_prompt_preserves_bilateral_roles_and_completion_semantics():
 def test_missing_parse_clock_is_explicit_not_read_from_wall_clock():
     _, prompt = analysis.build_parse_prompt("等下提醒我", now=None)
     assert "未提供；不要猜测绝对日期" in prompt
+
+
+def test_parse_prompt_separates_original_question_and_followup_answer():
+    system, prompt = analysis.build_parse_prompt(
+        "明天十一点",
+        now=datetime(2026, 12, 19, 17, 10, 0),
+        timezone_name="Asia/Shanghai",
+        pending_question="请问今晚几点提醒你测试比赛？",
+        original_text="记得提醒我晚上的测试比赛",
+    )
+    assert "原始托付（待澄清）：记得提醒我晚上的测试比赛" in prompt
+    assert "上一轮待澄清问题：请问今晚几点提醒你测试比赛？" in prompt
+    assert "用户本轮补充回答" in prompt
+    assert prompt.strip().endswith("明天十一点")
+    assert "原始托付" in system and "优先覆盖" in system
