@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from app.config import Config, ConfigError
+from app.config import BackgroundApiCfg, Config, ConfigError
 from app.prompts import PURIFY_JSON_SCHEMA
 
 logger = logging.getLogger(__name__)
@@ -657,6 +657,81 @@ class OpenAICompatClient(_MainChatOptions):
             if reasoning:
                 logger.debug("OpenAI reasoning_content: %s", reasoning)
         return self._require_text(getattr(message, "content", None))
+
+
+_GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+
+
+def background_openai_kwargs(config: Config) -> dict[str, Any]:
+    """Resolve worker-only OpenAICompatClient arguments, independent of main-chat options."""
+    slot = getattr(config, "background_api", BackgroundApiCfg())
+    key, endpoint, model = slot.api_key.strip(), slot.endpoint.strip(), slot.model.strip()
+    # A legacy GLM key selects its own slot as a unit. Never mix it with a partially
+    # specified background_api: missing fields in the new slot inherit from main chat.
+    if not (key or endpoint or model) and config.api_keys.glm.strip():
+        return dict(
+            api_key=config.api_keys.glm, model=config.models.fast_worker_a,
+            base_url=config.endpoints.glm, provider="glm", disable_thinking_kwargs=True,
+        )
+    endpoint = endpoint or config.endpoints.gemini.strip()
+    if not endpoint and config.models.main_chat_protocol == "google":
+        endpoint = _GEMINI_OPENAI_BASE_URL
+    return dict(
+        api_key=key or config.api_keys.gemini, model=model or config.models.main_chat,
+        base_url=endpoint, provider="background" if key else "gemini", disable_thinking_kwargs=True,
+    )
+
+
+class _StructuredBackgroundClient(OpenAICompatClient):
+    """Mirror the agy task-card wire contract using a portable JSON prompt."""
+
+    def __init__(self, *, json_schema: dict, result_key: str, tail: str, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        schema = validate_agy_schema(json_schema)
+        slot = schema.get("properties", {}).get(result_key)
+        if not isinstance(slot, dict):
+            raise ConfigError("background task: result_key must be declared in schema properties")
+        declared = slot.get("type")
+        types = {"string": str, "array": list, "object": dict}
+        names = [declared] if isinstance(declared, str) else declared
+        self._expected = (list,) if result_key == "facts" else tuple(types[t] for t in names if t in types)
+        self._result_key = result_key
+        self._tail = tail
+        # Freeze the validated card, including the host snapshot for dynamic Mod jobs.
+        self._schema_text = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+
+    def chat(self, *, system_instruction: str, history: list[dict], user_text: str) -> str:
+        if self._tail:
+            user_text += "\n\n" + self._tail
+        # A task may describe the slot's contents as plain text (e.g. digest). Make
+        # the JSON envelope explicit even for relays without response_format support.
+        system_instruction += (
+            "\n\n以上格式要求适用于结果字段的内容。最终只输出符合以下 JSON Schema 的 JSON 对象，"
+            "不要代码围栏或解释：\n" + self._schema_text
+        )
+        raw = super().chat(system_instruction=system_instruction, history=history, user_text=user_text)
+        try:
+            payload = json.loads(raw)
+        except ValueError as exc:
+            raise LLMError("background task returned invalid JSON", kind="bad_output") from exc
+        value = payload.get(self._result_key) if isinstance(payload, dict) else None
+        if not isinstance(value, self._expected):
+            raise LLMError("background task returned an invalid result slot", kind="bad_output")
+        return json.dumps(value, ensure_ascii=False)
+
+
+def build_background_openai_client(
+    config: Config, *, json_schema: dict | None = None, tail: str = "", result_key: str = "facts",
+    validated_schema: dict | None = None, client_factory: Callable[..., Any] | None = None,
+) -> OpenAICompatClient:
+    """Use raw text for legacy purify, or return the JSON-encoded slot for a task card."""
+    kwargs = background_openai_kwargs(config)
+    if client_factory is not None:
+        kwargs["client_factory"] = client_factory
+    schema = validated_schema if validated_schema is not None else json_schema
+    if schema is None:
+        return OpenAICompatClient(**kwargs)
+    return _StructuredBackgroundClient(json_schema=schema, result_key=result_key, tail=tail, **kwargs)
 
 
 def build_fallback_client(config: Config) -> ChatClient | None:

@@ -36,7 +36,7 @@ from app.commands import ModCommandRegistry
 from app.config import Config, ConfigError
 from app.deterministic_state import DeterministicState, c7e_enabled
 from app.host_turn import HOST_TURN_FAILED, HOST_TURN_REJECTED, HostTurnOutcome
-from app.llm import AgyCliClient, ChatClient
+from app.llm import AgyCliClient, ChatClient, build_background_openai_client
 from app.media import MediaLibrary
 from app.media_service import MediaCapabilityError, MediaService
 from app.mod_command_state import ModCommandState
@@ -728,7 +728,10 @@ class ModHost:
             logger.warning("mod_host: background client unavailable for %s (%s)", _label(name), reason)
 
     def background_task_client(self, name: str, *, json_schema: object, result_key: object, tail: object = "") -> ChatClient | None:
-        """Build a fresh agy client for one dynamic task card; never raises.
+        """Build a fresh background client for one dynamic task card; never raises.
+
+        The backend follows :meth:`background_client` (agy by default, OpenAI-compatible only for
+        an explicit ``mod_backend.kind: openai``).
 
         Unlike :meth:`background_client`, the card is validated strictly (explicit object root,
         declared result slot, mandatory ``app.agy_schema`` validation with the slot re-checked on
@@ -756,11 +759,27 @@ class ModHost:
 
         return factory
 
+    def _mod_openai_backend(self) -> bool:
+        """Whether the Mod background channel runs on an explicitly configured OpenAI backend.
+
+        Only the raw ``mod_backend.kind`` counts: an empty value keeps inheriting
+        ``purify_backend`` exactly as before, so an inherited ``openai`` still yields ``None``
+        plus the existing warning and never opens this channel by itself.
+        """
+        mod = getattr(self._config, "mod_backend", None)
+        kind = getattr(mod, "kind", "")
+        return isinstance(kind, str) and kind == "openai"
+
     def background_client(
         self, name: str, *, json_schema: dict, result_key: str, tail: str = "",
         validated_schema: dict | None = None,
     ) -> ChatClient | None:
-        """Build a fresh agy client for a mod background task, if configured.
+        """Build a fresh background client for a mod background task, if configured.
+
+        The default channel stays agy. An explicit ``mod_backend.kind: openai`` switches the
+        static and the dynamic channel to the worker-only OpenAI-compatible client (thinking
+        disabled explicitly, same result-slot contract: ``chat`` returns the JSON text of the
+        slot).
 
         ``validated_schema`` is the optional host-validated snapshot of ``json_schema`` (see
         :meth:`background_task_client`); it is re-validated by the client on every call and is the
@@ -771,29 +790,38 @@ class ModHost:
                 return None
             if validated_schema is not None and not self._mod_jobs_enabled():
                 return None
-            backend, models = self._mod_backend(), self._config.models
-            command, workdir, model, effort = backend.command, backend.workdir, models.fast_worker_a, models.fast_worker_a_effort
-            if backend.kind != "agy_cli":
-                reason = "backend"
-            elif not all(isinstance(value, str) and value.strip() for value in (command, workdir, model, effort)):
-                reason = "config"
-            elif not isinstance(json_schema, dict) or not isinstance(result_key, str) or not result_key.strip():
-                reason = "schema"
+            if self._mod_openai_backend():
+                if not isinstance(json_schema, dict) or not isinstance(result_key, str) or not result_key.strip():
+                    reason = "schema"
+                else:
+                    return build_background_openai_client(
+                        self._config, json_schema=json_schema, result_key=result_key,
+                        tail=tail if isinstance(tail, str) else "", validated_schema=validated_schema,
+                    )
             else:
-                options = {}
-                if validated_schema is not None:
-                    # Probe before construction: an internal TypeError must never trigger a retry.
-                    signature = inspect.signature(AgyCliClient)
-                    try:
-                        signature.bind_partial(validated_schema=validated_schema)
-                    except TypeError:
-                        # Legacy clients have only one schema input; give them the bounded snapshot.
-                        json_schema = validated_schema
-                    else:
-                        options["validated_schema"] = validated_schema
-                return AgyCliClient(command=command, workdir=workdir, model=model, effort=effort,
-                                    timeout_seconds=backend.timeout_seconds, print_timeout=backend.print_timeout,
-                                    json_schema=json_schema, tail=tail, result_key=result_key, **options)
+                backend, models = self._mod_backend(), self._config.models
+                command, workdir, model, effort = backend.command, backend.workdir, models.fast_worker_a, models.fast_worker_a_effort
+                if backend.kind != "agy_cli":
+                    reason = "backend"
+                elif not all(isinstance(value, str) and value.strip() for value in (command, workdir, model, effort)):
+                    reason = "config"
+                elif not isinstance(json_schema, dict) or not isinstance(result_key, str) or not result_key.strip():
+                    reason = "schema"
+                else:
+                    options = {}
+                    if validated_schema is not None:
+                        # Probe before construction: an internal TypeError must never trigger a retry.
+                        signature = inspect.signature(AgyCliClient)
+                        try:
+                            signature.bind_partial(validated_schema=validated_schema)
+                        except TypeError:
+                            # Legacy clients have only one schema input; give them the bounded snapshot.
+                            json_schema = validated_schema
+                        else:
+                            options["validated_schema"] = validated_schema
+                    return AgyCliClient(command=command, workdir=workdir, model=model, effort=effort,
+                                        timeout_seconds=backend.timeout_seconds, print_timeout=backend.print_timeout,
+                                        json_schema=json_schema, tail=tail, result_key=result_key, **options)
         except Exception:
             reason = "construct"
         self._warn_background(name, reason)

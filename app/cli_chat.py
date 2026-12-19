@@ -34,7 +34,10 @@ from app.core import CompanionCore, CoreError, split_bubbles
 from app.deterministic_state import c7e_enabled
 from app.embedder import Embedder, FastEmbedEmbedder
 from app.hard_facts import HardFact, HardFactStore
-from app.llm import AgyCliClient, ChatClient, GeminiClient, LLMError, OpenAICompatClient, build_fallback_client
+from app.llm import (
+    AgyCliClient, ChatClient, GeminiClient, LLMError, OpenAICompatClient,
+    background_openai_kwargs, build_fallback_client,
+)
 from app.media import MediaLibrary
 from app.media_descriptions import MediaDescriptionLog
 from app.memory_pager import EvictResult, MemoryPager, PURIFY_DRAIN_INTERVAL_SECONDS
@@ -242,11 +245,7 @@ def build_core(
                 tail=PURIFY_AGY_TAIL,
             )
     else:  # Explicitly configured "openai" backend, not a fallback.
-        purify_client = OpenAICompatClient(
-            api_key=cfg.api_keys.glm, model=cfg.models.fast_worker_a,
-            base_url=cfg.endpoints.glm, provider="glm",
-            disable_thinking_kwargs=cfg.models.disable_thinking_kwargs,
-        )
+        purify_client = OpenAICompatClient(**background_openai_kwargs(cfg))
     fallback_client = build_fallback_client(cfg)
     if embedder is None:
         embedder = FastEmbedEmbedder(cfg.models.embedding)

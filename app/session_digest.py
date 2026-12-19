@@ -15,7 +15,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from app.config import Config, ConfigError
-from app.llm import AgyCliClient, ChatClient, LLMError, _agy_failure_kind
+from app.llm import AgyCliClient, ChatClient, LLMError, _agy_failure_kind, build_background_openai_client
 from app.rawlog import RawMessage
 
 logger = logging.getLogger(__name__)
@@ -112,6 +112,10 @@ def clean_digest_text(raw: str) -> str:
 
 def build_digest_client(config: Config) -> ChatClient:
     backend = config.purify_backend
+    if getattr(backend, "kind", "agy_cli") == "openai":
+        return build_background_openai_client(
+            config, json_schema=DIGEST_JSON_SCHEMA, tail=DIGEST_AGY_TAIL, result_key="digest",
+        )
     values = (backend.command, backend.workdir, config.models.fast_worker_a, config.models.fast_worker_a_effort)
     if not all(isinstance(value, str) and value.strip() for value in values):
         raise ConfigError(
