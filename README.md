@@ -229,4 +229,7 @@ v0.2 完成了宿主接口层（`app/mod_host.py`），将非核心玩法能力�
 
 ## License
 
-[MIT](LICENSE)
+**引擎仓（本仓）自 v0.3.1 起以 [GNU AGPL-3.0](LICENSE) 开源**（2026-12-20 用户拍板，由 MIT 切换；历史版本标签仍为 MIT 授权）。
+
+- 版权：Copyright (c) 2026 Companion-Core contributors。
+- 官方独立聊天客户端（Web / PWA + 玻璃盒面板 + 一键安装包）为**闭源免费自用**成品，单独发布于 `companion-core-client`，**不含本仓源码**；本仓 AGPL 授权不影响用户自行部署与二次开发本仓代码的合法权利。

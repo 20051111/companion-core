@@ -48,7 +48,7 @@
 companion-core/
 ├── README.md                   # 项目说明与快速开始
 ├── ARCHITECTURE.md             # 本工程规约与版本路线图
-├── LICENSE                     # MIT
+├── LICENSE                     # AGPL-3.0（v0.3.1 起；此前为 MIT）
 ├── config.example.yaml         # 唯一入库的配置模板
 ├── config.yaml                 # 本地配置（API Key、模型路由、窗口阈值与检索参数，被 .gitignore 忽略）
 ├── templates/                  # [v0.3] 脱敏人设模板：`SOUL.example.md` / `USER.example.md`（**只抽结构骨架 + 编写准则，零私人内容**；真实 `memory/SOUL.md`·`USER.md` 永不入库）
@@ -335,7 +335,7 @@ CREATE TABLE memories (
 - 复用 v0.3.1 `web/` 前端 + **Tauri 2.0 + Sidecar** 打包 Python 后端，双击即用；**BYOK**（密钥落本地用户配置，**不入库 / 不进安装包 / 不进快照**）；零服务器成本验证付费意愿。
 
 ### 宣发与求职交付（**非施工轨道；规格见 `PLAN.md` §14**）
-- 60–75 秒双视角宣传片（聊天界面 + 后台双通道检索 / KV Cache 日志）；40 秒纯工程动图进 GitHub `README.md`（≤ 5 MB）；**companion-core 维持 MIT**；素材一律脱敏夹具（禁真实 Key / 对话原文 / 人名坐标 / `memory/` 截图）。
+- 60–75 秒双视角宣传片（聊天界面 + 后台双通道检索 / KV Cache 日志）；40 秒纯工程动图进 GitHub `README.md`（≤ 5 MB）；**companion-core 自 v0.3.1 起 AGPL-3.0**（2026-12-20 用户拍板）；素材一律脱敏夹具（禁真实 Key / 对话原文 / 人名坐标 / `memory/` 截图）。
 
 ### v0.4 追加：操控与设备感知（**旁路架构，内核零改动；规格见 `PLAN.md` §12.6**）
 - **电脑控制**：本地受控守护进程 / MCP，经 **Tailscale 组网**（仍守 MCP 五口径：tools 字段、默认关、deny 列表、`max_tool_rounds`、不进 `raw_logs` 正文）。
@@ -345,7 +345,7 @@ CREATE TABLE memories (
 
 ### 远期：小范围托管与 Open Core（**规格见 `PLAN.md` §15.3**）
 - **另开私有仓库**（不回流主仓库）：多租户目录隔离、外部 Embedding API 接入、原生移动端推送壳。
-- **开源边界**：主仓库维持 **MIT**，**不引入多租户复杂度**（单用户 / 单目录假设不变）。
+- **开源边界**：主仓库自 v0.3.1 起 **AGPL-3.0**（2026-12-20 用户拍板），**不引入多租户复杂度**（单用户 / 单目录假设不变）。
 - **远期方向**：方言语音、适老化陪伴（依托大厂平台或外部资金，当前不排期）。
 
 ### ~~v0.5~~：受控数字生活环境（Headless Docker + MCP）—— **已作废**
