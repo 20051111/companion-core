@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from _thread import RLock
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from . import intake, schedule, vocab
 from .engine import ReminderEngine
@@ -32,11 +32,35 @@ def _message(outcome):
     return outcome.feedback
 
 
+def _classify_question_kind(text: str) -> str:
+    """判断追问文案属于“缺钟点”还是“缺上午/晚上”，用于避免前后台重复发问。"""
+    if not isinstance(text, str) or not text:
+        return ''
+    has_am = any(w in text for w in ('上午', '早上', '清晨', '凌晨', '早'))
+    has_pm = any(w in text for w in ('下午', '晚上', '傍晚', '夜里', '晚'))
+    if has_am and has_pm:
+        return 'ambiguous_time'
+    if any(w in text for w in ('几点', '具体时间', '具体钟点', '什么时候', '啥时候')):
+        return 'missing_time'
+    return ''
+
+
+def _reply_asked_kind(reply: object, expected_hint: str) -> str:
+    if not isinstance(reply, str) or not reply.strip() or not expected_hint:
+        return ''
+    has_q = any(ch in reply for ch in ('？', '?', '呀', '吗', '呢'))
+    if not has_q:
+        return ''
+    kind = _classify_question_kind(reply)
+    return kind if kind == expected_hint else ''
+
+
 class Runtime:
     """一个宿主实例共用一个清单和锁。可先绑定句柄再 start，也可直接传数据目录。"""
 
     def __init__(self, data_dir=None, params=None, *, clock=None, view=None, peer=None,
-                 rules=None, host_turn=None, submit=None, factory=None, client_factory=None):
+                 rules=None, host_turn=None, submit=None, factory=None, client_factory=None,
+                 fast_followup: bool = True):
         self.lock = RLock()
         self.clock = clock or datetime.now
         self._params_override = params
@@ -44,6 +68,7 @@ class Runtime:
         self.view, self.peer, self.host_turn = view, peer, host_turn
         self.submit = submit
         self.factory = factory if factory is not None else client_factory
+        self._fast_followup = bool(fast_followup)
         self.store = self.engine = self.intake = None
         self.rules = None
         self._registered = set()
@@ -53,6 +78,8 @@ class Runtime:
         self._fallback = []
         self._last_asked_key = None
         self._queued = False
+        self._pending_hint = ''
+        self._recent_reply_asked = None
         if rules is not None:
             self.bind_rules(rules)
         if data_dir is not None:
@@ -84,6 +111,7 @@ class Runtime:
             self.intake = intake.Intake(
                 self.store, clock=self.clock, submit=self.submit, client_factory=self.factory, lock=self.lock,
                 clarification_minutes=self.params.clarification_minutes, refresh_rules=self.refresh_rule,
+                fast_followup=self._fast_followup,
             )
             self.engine = ReminderEngine(
                 self.store, host_turn=self.host_turn, view=self.view, rules=self.rules, peer=self.peer,
@@ -107,6 +135,8 @@ class Runtime:
             self._notes.clear()
             self._fallback.clear()
             self._last_asked_key = None
+            self._pending_hint = ''
+            self._recent_reply_asked = None
 
     close = stop
     on_process_start = start
@@ -216,6 +246,22 @@ class Runtime:
                 reason='pending_expired',
             ))
 
+    def _precheck_hint(self, text, direct, now, *, busy_followup: bool = False):
+        """0ms 只读时间缺口预检，指导主模型本轮自然接话，不替用户猜时段、不与后台重复提问。"""
+        normalized = schedule._normalize(text)
+        if busy_followup:
+            pre = schedule.parse_time_expression(text, now=now)
+            if pre.reason == schedule.ASK_AMBIGUOUS_TIME and intake._has_date_or_cycle_anchor(normalized):
+                return 'ambiguous_time'
+            return ''
+        if vocab.CREATE_RULE_ID in direct and self.store.pending is None:
+            pre = schedule.parse_time_expression(text, now=now)
+            if pre.reason == schedule.ASK_MISSING_TIME:
+                return 'missing_time'
+            if pre.reason == schedule.ASK_AMBIGUOUS_TIME:
+                return 'ambiguous_time'
+        return ''
+
     def on_turn_start(self, turn, rule_ids=()):
         with self.lock:
             if not self.active:
@@ -226,6 +272,7 @@ class Runtime:
                 return None
             self._recent_turns.append(key)
             self._queued = False
+            self._pending_hint = ''
             self.poll()
             text = _field(turn, 'text', '')
             if not isinstance(text, str) or not text.strip():
@@ -241,10 +288,20 @@ class Runtime:
                     self._notes.append(outcome)
                     return outcome
                 self._waiting.append((text, direct, now))
-                self._queued = bool(direct or self.store.pending)
+                normalized = schedule._normalize(text)
+                has_time_cue = bool(
+                    schedule._CLOCK_RE.search(normalized)
+                    or intake._has_date_or_cycle_anchor(normalized)
+                    or any(word in normalized for word in schedule._MERIDIEM_ALL)
+                )
+                self._queued = bool(direct or self.store.pending or has_time_cue)
+                if self._queued:
+                    self._pending_hint = self._precheck_hint(text, direct, now, busy_followup=True)
                 return intake.IntakeOutcome(intake.STATUS_QUEUED, reason='busy')
             outcome = self._receive(text, direct, now)
             self._queued = outcome.status == intake.STATUS_QUEUED
+            if self._queued:
+                self._pending_hint = self._precheck_hint(text, direct, now, busy_followup=False)
             return outcome
 
     def _receive(self, text, direct, now):
@@ -254,6 +311,7 @@ class Runtime:
             logger.warning('routine_keeper: intake failed (%s)', type(exc).__name__)
             outcome = intake.IntakeOutcome(intake.STATUS_FAILED, reason='intake_failed')
         if _message(outcome):
+            self._discard_questions()
             self._append_note(outcome)
         return outcome
 
@@ -313,7 +371,12 @@ class Runtime:
 
     def on_turn_end(self, turn=None, reply=None):
         with self.lock:
+            hint = self._pending_hint
             self._queued = False
+            self._pending_hint = ''
+            asked = _reply_asked_kind(reply, hint)
+            if asked:
+                self._recent_reply_asked = (asked, self.now())
             return self.poll()
 
     def dynamic_blocks(self, turn=None):
@@ -324,11 +387,38 @@ class Runtime:
             ready = self._take_notes(self._fallback) + self._take_notes(self._notes)
             lines = [_message(note) for note in ready]
             if self._queued and self.intake.busy:
-                lines.append('本轮托付尚在解析，未确认生效，不要声称已设置、更改或完成。')
+                if self._pending_hint == 'missing_time':
+                    lines.append(
+                        '本轮托付尚在后台解析，未确认生效；对方未说明具体钟点：'
+                        '请顺口自然问一句具体几点（不要声称已设置，不要抱怨系统没存上）。'
+                    )
+                elif self._pending_hint == 'ambiguous_time':
+                    lines.append(
+                        '本轮时间尚在后台解析，未确认生效；未说明上午还是晚上：'
+                        '请顺口自然确认一下是上午还是晚上（不要擅自替对方定成上午或晚上，不要声称已设置）。'
+                    )
+                else:
+                    lines.append(
+                        '本轮托付尚在后台解析，未确认生效：自然简短应一句即可，不要声称已设置、更改或完成，'
+                        '不要抱怨还没存上或让用户别指望你，也不要替后台追问具体时间（解析完成后会自动跟进）。'
+                    )
             if not lines:
                 return ()
             text = '提醒托付反馈（只据以下事实自然回应）：\n' + '\n'.join(lines)
             return tuple(text[i:i + 2000] for i in range(0, min(len(text), 8000), 2000))
+
+    def _already_asked_in_main_turn(self, note) -> bool:
+        if note.status != intake.STATUS_ASK or note.reason in ('time_conflict', schedule.ASK_EXPIRED):
+            return False
+        recent = self._recent_reply_asked
+        if recent is None:
+            return False
+        asked_kind, asked_at = recent
+        if self.now() - asked_at > timedelta(seconds=90):
+            self._recent_reply_asked = None
+            return False
+        note_kind = _classify_question_kind(note.question)
+        return bool(note_kind and note_kind == asked_kind)
 
     def _flush_notes(self):
         # 若解析晚于动态区构建，不要求用户再发一条消息才能收到确认或追问。
@@ -344,6 +434,10 @@ class Runtime:
                 if note.status == intake.STATUS_ASK and pending is not None:
                     ask_key = (pending.created_at, _message(note))
                     if ask_key == self._last_asked_key:
+                        continue
+                    if self._already_asked_in_main_turn(note):
+                        self._last_asked_key = ask_key
+                        self._recent_reply_asked = None
                         continue
                     asked_keys.append(ask_key)
                 notes.append(note)
@@ -376,7 +470,7 @@ class Runtime:
 
         try:
             receipt = source.host_turn.request_proactive(
-                '仅就用户刚才的提醒托付简短反馈，不另开话题，不虚构经历。\n' + text,
+                '仅就用户刚才的提醒托付自然简短跟进一句，不另开话题，不虚构经历，不要质疑或抱怨记录结果。\n' + text,
                 scene='routine_keeper_feedback',
             )
             receipt.add_done_callback(received)

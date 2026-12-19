@@ -133,8 +133,9 @@ def _strip_subject_time_words(text: str) -> str:
 
 def _subject_in_original(subject: object, original: object) -> bool:
     """补答解析出的事项必须确实来自原托付，而非另一项新请求。"""
+    raw_original = _split_supplement(original)[0] if isinstance(original, str) else original
     name = _SUBJECT_FILLER.sub("", _normalize_subject(subject))
-    source = _SUBJECT_FILLER.sub("", _normalize_subject(original))
+    source = _SUBJECT_FILLER.sub("", _normalize_subject(raw_original))
     if not name or not source:
         return False
     if name in source or _same_subject(name, source):
@@ -380,30 +381,103 @@ def _extract_context_hints(*texts: object) -> tuple[int | None, str]:
     return offset, meridiem
 
 
-def _has_date_or_cycle_anchor(body: str) -> bool:
-    if any(word in body for word, _, _ in schedule._DAY_WORDS):
-        return True
+_SUPPLEMENT_RE = re.compile(r"（补充：([^（）]+)）\Z")
+
+
+def _split_supplement(text: str) -> tuple[str, str]:
+    match = _SUPPLEMENT_RE.search(text)
+    if match is None:
+        return text, ""
+    return text[:match.start()], match.group(1).strip()
+
+
+def _has_non_dayword_anchor(body: str) -> bool:
     return any(regex.search(body) is not None for regex in (
         schedule._WEEKLY_RE, schedule._DAILY_RE, schedule._WORKDAY_RE, schedule._WEEKEND_RE,
         schedule._YMD_RE, schedule._ISO_RE, schedule._MD_RE, schedule._WEEKDAY_RE,
     ))
 
 
-def _enriched_followup_candidate(answer: str, original: str, question: str) -> str:
-    """追问补答缺日期或时段词时，用原托付/待澄清问题里的无冲突线索补齐。"""
+def _has_date_or_cycle_anchor(body: str) -> bool:
+    if any(word in body for word, _, _ in schedule._DAY_WORDS):
+        return True
+    return _has_non_dayword_anchor(body)
+
+
+def _has_explicit_meridiem(body: str) -> bool:
+    return (
+        any(word in body for word in schedule._MERIDIEM_ALL)
+        or any(word in body and hint is not None for word, _, hint in schedule._DAY_WORDS)
+    )
+
+
+def _is_cross_day_ambiguous_answer(answer: str, original: str, question: str) -> bool:
+    """补答换了新日期且给出 12 小时制钟点，但未说明上午/下午/晚上。"""
     body = schedule._normalize(answer)
     match = schedule._CLOCK_RE.search(body)
+    if match is None or match.group("colon") is not None or match.group("meridiem") is not None:
+        return False
+    if _has_explicit_meridiem(body):
+        return False
+    hour = schedule._number(match.group("hour"))
+    if hour is not None and not (0 < hour <= 12):
+        return False
+    if not _has_date_or_cycle_anchor(body):
+        return False
+    base_original, _ = _split_supplement(original)
+    offset, _ = _extract_context_hints(base_original, question)
+    ans_offsets, _ = _scan_day_words(body)
+    if len(set(ans_offsets)) == 1 and offset is not None and ans_offsets[0] == offset and not _has_non_dayword_anchor(body):
+        return False
+    return True
+
+
+def _enriched_followup_candidate(answer: str, original: str, question: str) -> str:
+    """追问补答缺日期或时段词时，用原托付/待澄清问题里的无冲突线索补齐。
+
+    - 同日补钟点（未换日期）才继承原托付的时段词；
+    - 跨日改口（如“明天九点”）未写时段词时不继承前一日的“晚上”，交由上层追问早/晚；
+    - 若原托付已带“（补充：明天九点）”且本轮只补“早上/晚上”，将时段词插回该钟点前。
+    """
+    body = schedule._normalize(answer)
+    match = schedule._CLOCK_RE.search(body)
+    base_original, supplement = _split_supplement(original)
     if match is None:
-        return ""
-    offset, meridiem = _extract_context_hints(original, question)
-    day_prefix = _NEUTRAL_DAY_WORDS[offset] if (offset is not None and not _has_date_or_cycle_anchor(body)) else ""
+        # 用户只补充了时段词（如“早上”“上午”“晚上”），合并到此前补充的日期+钟点上。
+        _, ans_meridiems = _scan_day_words(body)
+        groups = {_meridiem_group(word) for word in ans_meridiems if _meridiem_group(word)}
+        if len(groups) != 1:
+            return ""
+        chosen_meridiem = ans_meridiems[0]
+        target = schedule._normalize(supplement or base_original)
+        target_match = schedule._CLOCK_RE.search(target)
+        if target_match is None or target_match.group("meridiem") is not None or target_match.group("colon") is not None:
+            return ""
+        offset, _ = _extract_context_hints(supplement or base_original, question)
+        day_prefix = _NEUTRAL_DAY_WORDS[offset] if (offset is not None and not _has_date_or_cycle_anchor(target)) else ""
+        enriched = target[:target_match.start()] + chosen_meridiem + target[target_match.start():]
+        return f"{day_prefix}{enriched}"
+
+    offset, meridiem = _extract_context_hints(base_original, question)
+    has_anchor = _has_date_or_cycle_anchor(body)
+    day_prefix = _NEUTRAL_DAY_WORDS[offset] if (offset is not None and not has_anchor) else ""
+    ans_offsets, _ = _scan_day_words(body)
+    same_day_anchor = (
+        not has_anchor
+        or (
+            len(set(ans_offsets)) == 1
+            and offset is not None
+            and ans_offsets[0] == offset
+            and not _has_non_dayword_anchor(body)
+        )
+    )
     hour = schedule._number(match.group("hour"))
     colon_form = match.group("colon") is not None
     need_meridiem = (
-        bool(meridiem)
+        same_day_anchor
+        and bool(meridiem)
         and match.group("meridiem") is None
-        and not any(word in body for word in schedule._MERIDIEM_ALL)
-        and not any(word in body and hint is not None for word, _, hint in schedule._DAY_WORDS)
+        and not _has_explicit_meridiem(body)
         and not colon_form
         and (hour is None or 0 < hour <= 12)
     )
@@ -413,6 +487,44 @@ def _enriched_followup_candidate(answer: str, original: str, question: str) -> s
     if meridiem_prefix:
         body = body[:match.start()] + meridiem_prefix + body[match.start():]
     return f"{day_prefix}{body}"
+
+
+_PURE_TIME_REJECT = re.compile(
+    r"(?:算了|不用|不要|取消|删除|删掉|暂停|停止|别|改|换|查|看|随便|忘|完|没|不)"
+)
+_PURE_TIME_FILLER = re.compile(
+    r"(?:那就|大概|大约|差不多|左右|提醒|一下|就|吧|呀|啊|哦|呢|好|行|嗯|的|在|到|我|了|定|先|再)"
+)
+
+
+def _is_pure_time_followup(text: object) -> bool:
+    """严格判定是否纯时间/纯时段短补答；宁可回退模型绝不吞掉含新事项或拒答意图的句子。"""
+    if not isinstance(text, str):
+        return False
+    body = schedule._normalize(text)
+    if not body or len(body) > 24 or _PURE_TIME_REJECT.search(body) is not None:
+        return False
+    has_time_part = bool(
+        schedule._CLOCK_RE.search(body)
+        or _has_date_or_cycle_anchor(body)
+        or _has_explicit_meridiem(body)
+    )
+    if not has_time_part:
+        return False
+    rest = body
+    for regex in (
+        schedule._YMD_RE, schedule._ISO_RE, schedule._MD_RE,
+        schedule._WEEKLY_RE, schedule._DAILY_RE, schedule._WORKDAY_RE,
+        schedule._WEEKEND_RE, schedule._WEEKDAY_RE, schedule._CLOCK_RE,
+    ):
+        rest = regex.sub("", rest)
+    for word, _, _ in schedule._DAY_WORDS:
+        rest = rest.replace(word, "")
+    for word in sorted(schedule._MERIDIEM_ALL, key=len, reverse=True):
+        rest = rest.replace(word, "")
+    rest = _PURE_TIME_FILLER.sub("", rest)
+    rest = re.sub(r"[，。！？、,.!?;；:：~～\s\-]+", "", rest)
+    return rest == ""
 
 
 def _target_question(reason: str) -> str:
@@ -436,7 +548,8 @@ class Intake:
                  client_factory: object = None, refresh_rules: object = None,
                  timezone_name: str = "", clarification_minutes: int = 15,
                  priority: str = "high", submit_timeout: object = None,
-                 parse_timeout_seconds: float = 180.0, lock=None) -> None:
+                 parse_timeout_seconds: float = 180.0, lock=None,
+                 fast_followup: bool = False) -> None:
         self._lock = lock if lock is not None else RLock()
         self._store = store
         self._clock = clock
@@ -448,6 +561,8 @@ class Intake:
         self._priority = priority if priority in ("high", "normal", "low") else "high"
         self._submit_timeout = submit_timeout
         self._parse_timeout = parse_timeout_seconds if type(parse_timeout_seconds) in (int, float) else 180.0
+        self._fast_followup = bool(fast_followup)
+        self._pending_subjects: dict[tuple[str, str], str] = {}
         self._inflight: tuple[object, ParseRequest, datetime] | None = None
 
     # ---------------------------------------------------------------- 只读状态
@@ -523,11 +638,24 @@ class Intake:
     # ---------------------------------------------------------------- 副作用（全部隔离）
 
     def _clear_pending(self) -> None:
+        self._pending_subjects.clear()
         try:
             if self._store.pending is not None:
                 self._store.set_pending(None)
         except Exception as exc:
             logger.warning("routine_keeper: pending clarification not cleared (%s)", type(exc).__name__)
+
+    def _remember_pending_subject(self, created_at: str, original_text: str, parsed: object) -> None:
+        if parsed is None or getattr(parsed, "operation", "") != "create":
+            return
+        subject = getattr(parsed, "subject", "")
+        if isinstance(subject, str) and subject.strip():
+            base_original, _ = _split_supplement(original_text)
+            self._pending_subjects[(created_at, base_original)] = subject.strip()
+
+    def _cached_pending_subject(self, pending: PendingClarification) -> str:
+        base_original, _ = _split_supplement(pending.text)
+        return self._pending_subjects.get((pending.created_at, base_original), "")
 
     def _notify(self, reminder_id: object) -> None:
         callback = self._refresh_rules
@@ -577,13 +705,60 @@ class Intake:
             return None
         return current
 
+    def _refine_pending_if_cross_day(
+        self, request: object, current: PendingClarification, question: str, reason: str,
+        parsed: object = None,
+    ) -> PendingClarification | None:
+        """同事项跨日改口仅缺上午/晚上时，保留新日期与钟点并精化追问，便于用户直接回“早上/晚上”。"""
+        if not getattr(request, "followup", False):
+            return None
+        if reason not in (schedule.ASK_AMBIGUOUS_TIME, "model_clarification"):
+            return None
+        text = getattr(request, "text", "")
+        original = getattr(request, "original", "")
+        if not original or "\n" not in text:
+            return None
+        answer = text.split("\n", 1)[1].strip()
+        if not answer or not _is_cross_day_ambiguous_answer(answer, original, current.question):
+            return None
+        if parsed is not None:
+            if getattr(parsed, "operation", "") != "create":
+                return None
+            subject = getattr(parsed, "subject", "")
+            if subject and not _subject_in_original(subject, original):
+                return None
+        base_original, _ = _split_supplement(current.text)
+        refined_text = f"{base_original}（补充：{answer}）"
+        refined_question = (
+            question if (reason == "model_clarification" and question)
+            else f"{answer}是指上午还是下午/晚上？"
+        )
+        refined = PendingClarification(
+            text=refined_text,
+            question=refined_question,
+            created_at=current.created_at,
+            reminder_id=current.reminder_id,
+        )
+        try:
+            self._store.set_pending(refined)
+        except Exception as exc:
+            logger.warning("routine_keeper: refined clarification not persisted (%s)", type(exc).__name__)
+            return None
+        self._remember_pending_subject(refined.created_at, refined.text, parsed)
+        return refined
+
     def _ask(self, request: object, question: str, reason: str,
-             reminder_id: object = None) -> IntakeOutcome:
+             reminder_id: object = None, *, parsed: object = None) -> IntakeOutcome:
         """持久化待澄清信息；有效追问不被无关或仍未解决的后续解析覆盖。"""
         logger.info("routine_keeper: entrustment needs clarification (reason=%s, followup=%s)",
                     reason, bool(getattr(request, "followup", False)))
         if request is not None:
             current = self._matching_pending(request)
+            if current is not None:
+                refined = self._refine_pending_if_cross_day(request, current, question, reason, parsed=parsed)
+                if refined is not None:
+                    return IntakeOutcome(STATUS_ASK, feedback=refined.question,
+                                         question=refined.question, reason=reason, pending=True)
             if current is None:
                 current = self._live_pending(self._now())
             if current is not None:
@@ -597,18 +772,51 @@ class Intake:
         if request is not None:
             original = getattr(request, "original", "") or getattr(request, "text", "")
             anchor = getattr(request, "anchor", None) or self._now()
+            created_at = anchor.isoformat(timespec="seconds")
             try:
                 self._store.set_pending(PendingClarification(
                     text=original,
                     question=question,
-                    created_at=anchor.isoformat(timespec="seconds"),
+                    created_at=created_at,
                     reminder_id=reminder_id if isinstance(reminder_id, str) else None,
                 ))
                 persisted = True
+                self._remember_pending_subject(created_at, original, parsed)
             except Exception as exc:
                 logger.warning("routine_keeper: clarification not persisted (%s)", type(exc).__name__)
         return IntakeOutcome(STATUS_ASK, feedback=question, question=question, reason=reason,
                              pending=persisted)
+
+    def _try_fast_followup(self, text: str, pending: PendingClarification,
+                           request: ParseRequest, moment: datetime) -> IntakeOutcome | None:
+        """纯时间/纯时段短补答 0ms 确定性快路径：命中则同步落卡或精化追问，否则回退后台模型。"""
+        if (not self._fast_followup or pending.reminder_id is not None
+                or request.rule_ids or not _is_pure_time_followup(text)):
+            return None
+        subject = self._cached_pending_subject(pending)
+        if not subject:
+            return None
+        anchor_specs, _ = self._anchor_specs(request)
+        if len(anchor_specs) == 1:
+            spec = anchor_specs[0]
+            if spec.kind != schedule.KIND_ONCE:
+                return None
+            recheck = schedule.build_spec(
+                schedule.KIND_ONCE, now=moment, hour=spec.hour, minute=spec.minute, date=spec.date,
+            )
+            if not recheck.ok:
+                return None
+            spec = recheck.spec
+            duplicate = self._find_duplicate(subject, spec)
+            if duplicate is not None:
+                self._clear_pending()
+                return self._existing_outcome(duplicate)
+            logger.info("routine_keeper: fast-path followup created reminder synchronously")
+            return self._store_new(subject, spec, (), moment)
+        if not anchor_specs and _is_cross_day_ambiguous_answer(text, pending.text, pending.question):
+            logger.info("routine_keeper: fast-path followup refined cross-day ambiguous clarification")
+            return self._ask(request, reason_question(schedule.ASK_AMBIGUOUS_TIME), schedule.ASK_AMBIGUOUS_TIME)
+        return None
 
     # ---------------------------------------------------------------- 受理入口
 
@@ -642,6 +850,9 @@ class Intake:
                 rule_ids=hits, followup=True, reminder_id=pending.reminder_id,
                 question=pending.question,
             )
+            fast_outcome = self._try_fast_followup(text, pending, request, moment)
+            if fast_outcome is not None:
+                return fast_outcome
         else:
             request = ParseRequest(text=text, original=text, anchor=moment, rule_ids=hits)
         return self._submit_parse(request, moment)
@@ -740,7 +951,7 @@ class Intake:
                 return self._pending_hold()
             return IntakeOutcome(STATUS_IGNORED, reason="no_intent")
         if parsed.needs_clarification:
-            return self._ask(request, parsed.clarification, "model_clarification")
+            return self._ask(request, parsed.clarification, "model_clarification", parsed=parsed)
         if parsed.operation == "create":
             return self._create(parsed, request)
         if parsed.operation == "modify":
@@ -813,7 +1024,7 @@ class Intake:
             return self._ask(request, reason_question(fields.reason), fields.reason)
         anchor_specs, reason = self._anchor_specs(request)
         if not anchor_specs:
-            return self._ask(request, reason_question(reason), reason or schedule.ASK_UNKNOWN)
+            return self._ask(request, reason_question(reason), reason or schedule.ASK_UNKNOWN, parsed=parsed)
         if len(anchor_specs) > 1:
             return self._ask(request, QUESTION_TIME_CONFLICT, "time_conflict")
         if not specs_match(fields.spec, anchor_specs[0]):
