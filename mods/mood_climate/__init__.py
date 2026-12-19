@@ -35,8 +35,10 @@ from .climate import (
     ClimateParams,
     ClimateState,
     apply_assessment,
+    apply_proactive_outcome,
     decay,
     dynamic_blocks as _climate_blocks,
+    is_unix_time,
     overnight,
     snapshot,
 )
@@ -59,6 +61,19 @@ USAGE = "/mood status | eval | set <心情> <粘人度> [reason] | overnight"
 #: ``/mood set`` 允许的姿态标签（映射为相对基线的偏移方向）。
 _MOOD_LABELS = {"暖": 1, "平": 0, "闷": -1}
 _CLINGINESS_LABELS = {"贴近": 1, "常态": 0, "收着": -1}
+
+#: ``mind_spark`` 广播的主动结果事件名与合法结果值。
+_PROACTIVE_OUTCOME_EVENT = "on_proactive_outcome"
+_PROACTIVE_OUTCOMES = ("engaged", "unanswered")
+
+#: 事件缺 ``reason`` / 原因非法时的固定客观文案（不编造任何线下经历）。
+_PROACTIVE_FALLBACK_REASON = {
+    "engaged": "用户明确回应了上一条主动消息",
+    "unanswered": "上一条主动消息发出后长时间未收到新用户回复",
+}
+
+#: 事件原因长度上限（与 ``apply_assessment`` / 存储层口径一致）。
+_PROACTIVE_REASON_MAX_CHARS = 60
 
 #: 排队中的评估任务最长保留时间；超时视为队列已丢弃，允许重新提交（防永久卡死）。
 _PENDING_TTL_SECONDS = 1800
@@ -454,20 +469,50 @@ def scheduled_jobs() -> tuple[tuple[float, object], ...]:
         return ()
 
 
+def _proactive_reason(outcome: str, payload: dict) -> str:
+    """取事件里的客观原因；非法 / 缺失时用固定客观文案，长度截断到 60 字。"""
+    reason = payload.get("reason")
+    if not isinstance(reason, str) or not reason.isprintable():
+        return _PROACTIVE_FALLBACK_REASON[outcome]
+    reason = reason.strip()[:_PROACTIVE_REASON_MAX_CHARS]
+    return reason or _PROACTIVE_FALLBACK_REASON[outcome]
+
+
 def on_event(name: object, payload: object) -> None:
-    """只消费 ``sleep_rhythm`` 的 ``on_woke_up``（隔夜沉淀，纯规则）；其它事件忽略。"""
-    if name != "on_woke_up":
+    """消费 ``sleep_rhythm`` 的 ``on_woke_up``（隔夜沉淀）与 ``mind_spark`` 的
+    ``on_proactive_outcome``（主动结果落定 → 粘人度确定性微调）；其它事件忽略。"""
+    if name == "on_woke_up":
+        try:
+            runtime = _runtime
+            if runtime is None:
+                return
+            now = _now()
+            stamp = time.localtime(now)
+            runtime.settled_day = (stamp.tm_year, stamp.tm_yday)
+            runtime.settle(now)
+        except Exception:
+            logger.warning("mood_climate: on_woke_up settle failed")
+        return
+    if name != _PROACTIVE_OUTCOME_EVENT:
         return
     try:
         runtime = _runtime
-        if runtime is None:
+        if runtime is None or not isinstance(payload, dict):
             return
-        now = _now()
-        stamp = time.localtime(now)
-        runtime.settled_day = (stamp.tm_year, stamp.tm_yday)
-        runtime.settle(now)
+        outcome = payload.get("outcome")
+        at = payload.get("at")
+        if outcome not in _PROACTIVE_OUTCOMES or not is_unix_time(at):
+            return  # 非法 payload → 静默忽略：零状态变更、零异常
+        updated = apply_proactive_outcome(
+            runtime.state,
+            runtime.climate,
+            direction=1 if outcome == "engaged" else -1,
+            reason=_proactive_reason(outcome, payload),
+            now=at,
+        )
+        runtime.commit(updated)  # 落盘失败 → commit 内记 1 条 WARNING 且不动内存态
     except Exception:
-        logger.warning("mood_climate: on_woke_up settle failed")
+        logger.warning("mood_climate: on_proactive_outcome handling failed")
 
 
 # ---------------------------------------------------------------------- 管理员命令

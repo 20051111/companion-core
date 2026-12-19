@@ -1461,3 +1461,67 @@ def test_all_data_stays_under_modsdata_sleep_rhythm(active, host):
         "modsdata/sleep_rhythm/params.yaml",
         "modsdata/sleep_rhythm/state.json",
     }
+
+
+# =========================================================================== ⑭ 粘人度刻度归一化（0–100 → 0–1）
+
+
+def _clinginess_from(host, state):
+    """用现有 ``_FakePeer`` / ``host.bind_peer`` 驱动模块级 ``_clinginess()``。"""
+    host.bind_peer(_FakePeer(states={host.CLIMATE_MOD: dict(state)}))
+    return host._clinginess()
+
+
+def test_clinginess_normalizes_the_real_zero_to_hundred_scale(host):
+    close = _clinginess_from(host, {"clinginess_value": 90, "clinginess_base": 50})
+    assert close is not None and 0.0 < close <= 1.0
+    assert close > 0.5, "贴近（高于基线）必须归一化到 0.5 以上"
+
+    baseline = _clinginess_from(host, {"clinginess_value": 50, "clinginess_base": 50})
+    assert baseline == pytest.approx(0.5)
+
+    reserved = _clinginess_from(host, {"clinginess_value": 20, "clinginess_base": 50})
+    assert reserved is not None and 0.0 <= reserved < 0.5, "收着（低于基线）必须归一化到 0.5 以下"
+
+
+def test_clinginess_falls_back_to_percent_when_base_missing_or_invalid(host):
+    assert _clinginess_from(host, {"clinginess_value": 50}) == pytest.approx(0.5)
+    assert _clinginess_from(host, {"clinginess_value": 50, "clinginess_base": 0}) == pytest.approx(0.5)
+    assert _clinginess_from(host, {"clinginess_value": 50, "clinginess_base": "x"}) == pytest.approx(0.5)
+    assert _clinginess_from(host, {"clinginess_value": 80}) == pytest.approx(0.8)
+
+
+def test_clinginess_keeps_legacy_zero_to_one_input(host):
+    legacy = _clinginess_from(host, {"clinginess_value": 1.0})
+    assert legacy is not None and 0.0 <= legacy <= 1.0
+    assert legacy == pytest.approx(1.0)
+    assert _clinginess_from(host, {"clinginess_value": 0.0}) == pytest.approx(0.0)
+
+
+def test_clinginess_never_leaves_the_unit_range(host):
+    for value in (0, 1, 2, 50, 100, 150):
+        level = _clinginess_from(host, {"clinginess_value": value, "clinginess_base": 50})
+        assert level is not None and 0.0 <= level <= 1.0, value
+    for value in (0, 100, 150):
+        level = _clinginess_from(host, {"clinginess_value": value})
+        assert level is not None and 0.0 <= level <= 1.0, value
+
+
+def test_clinginess_rejects_illegal_values(host):
+    assert _clinginess_from(host, {"clinginess_value": "x"}) is None
+    assert _clinginess_from(host, {"clinginess_value": True}) is None
+    assert _clinginess_from(host, {"clinginess_value": -1}) is None
+    assert _clinginess_from(host, {"clinginess_value": float("nan")}) is None
+    assert _clinginess_from(host, {}) is None
+    host.bind_peer(None)
+    assert host._clinginess() is None
+
+
+def test_clinginess_modulation_reaches_the_engine_cooldown(host):
+    """真实 0–100 口径下冷却调制真正生效；硬上限判定仍恒优先（engine 侧不变）。"""
+    base = sr_engine.effective_cooldown_minutes(PARAMS)
+    close = _clinginess_from(host, {"clinginess_value": 90, "clinginess_base": 50})
+    reserved = _clinginess_from(host, {"clinginess_value": 20, "clinginess_base": 50})
+    assert sr_engine.effective_cooldown_minutes(PARAMS, clinginess=close) > base
+    assert sr_engine.effective_cooldown_minutes(PARAMS, clinginess=reserved) < base
+    assert sr_engine.effective_cooldown_minutes(PARAMS) == base
