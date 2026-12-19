@@ -334,7 +334,7 @@ def _resolve_hour(meridiem: str | None, hour: int, colon_form: bool) -> int | No
     return hour
 
 
-def _parse_clock(text: str, meridiem_hint: str | None = None) -> tuple[int, int] | ParseResult:
+def _parse_clock(text: str, meridiem_hint: str | None = None) -> tuple[int, int, bool] | ParseResult:
     match = _CLOCK_RE.search(text)
     if match is None:
         return _need_ask(ASK_MISSING_TIME, "no clock expression")
@@ -354,13 +354,14 @@ def _parse_clock(text: str, meridiem_hint: str | None = None) -> tuple[int, int]
         minute_raw = _number(dian)
     if minute_raw is None:
         return _need_ask(ASK_INVALID_TIME, "unparsable minute")
+    explicit_meridiem = match.group("meridiem") is not None
     meridiem = match.group("meridiem") or meridiem_hint
     hour = _resolve_hour(meridiem, hour_raw, colon_form)
     if hour is None:
         return _need_ask(ASK_AMBIGUOUS_TIME, "meridiem missing or conflicting")
     if not (0 <= hour <= 23 and 0 <= minute_raw <= 59):
         return _need_ask(ASK_INVALID_TIME, "hour/minute out of range")
-    return hour, minute_raw
+    return hour, minute_raw, explicit_meridiem
 
 
 def _parse_relative(text: str, moment: datetime) -> ParseResult | None:
@@ -491,7 +492,7 @@ def parse_time_expression(text: object, now: object = None) -> ParseResult:
     clock = _parse_clock(body, meridiem_hint)
     if isinstance(clock, ParseResult):
         return clock
-    hour, minute = clock
+    hour, minute, explicit_meridiem = clock
 
     if cycle_kind is not None:
         if cycle_kind == KIND_WEEKLY:
@@ -530,6 +531,13 @@ def parse_time_expression(text: object, now: object = None) -> ParseResult:
             return _need_ask(ASK_EXPIRED, "weekday target already passed")
         return _ok(TimeSpec(kind=KIND_ONCE, hour=hour, minute=minute, date=target, weekdays=()))
 
+    if explicit_meridiem:
+        # 明确中文时段词 + 钟点（如“晚上十一点”“下午三点”）缺日期词时：
+        # 当天该时刻仍在未来则默认按今天落盘；若今天已过绝不擅自滚到明天，交回追问哪一天。
+        today = moment.date()
+        fire_at = datetime.combine(today, _time(hour, minute))
+        if fire_at > moment:
+            return _ok(TimeSpec(kind=KIND_ONCE, hour=hour, minute=minute, date=today, weekdays=()))
     return _need_ask(ASK_MISSING_ANCHOR, "no date, weekday or cycle marker")
 
 

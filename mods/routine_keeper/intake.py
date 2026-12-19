@@ -796,7 +796,7 @@ class Intake:
         subject = self._cached_pending_subject(pending)
         if not subject:
             return None
-        anchor_specs, _ = self._anchor_specs(request)
+        anchor_specs, reason = self._anchor_specs(request)
         if len(anchor_specs) == 1:
             spec = anchor_specs[0]
             if spec.kind != schedule.KIND_ONCE:
@@ -816,6 +816,30 @@ class Intake:
         if not anchor_specs and _is_cross_day_ambiguous_answer(text, pending.text, pending.question):
             logger.info("routine_keeper: fast-path followup refined cross-day ambiguous clarification")
             return self._ask(request, reason_question(schedule.ASK_AMBIGUOUS_TIME), schedule.ASK_AMBIGUOUS_TIME)
+        if not anchor_specs and reason == schedule.ASK_MISSING_ANCHOR:
+            # 用户已补全时段（如 20:42 说“十一点”后补“上午呀”），但今天该时刻已过：0ms 精化追问哪一天。
+            body = schedule._normalize(text)
+            if schedule._CLOCK_RE.search(body) is None and _has_explicit_meridiem(body):
+                enriched = _enriched_followup_candidate(text, pending.text, pending.question)
+                clock_match = schedule._CLOCK_RE.search(enriched) if enriched else None
+                if clock_match is not None:
+                    spoken = clock_match.group(0)
+                    base_original, _ = _split_supplement(pending.text)
+                    refined = PendingClarification(
+                        text=f"{base_original}（补充：{spoken}）",
+                        question=f"今天{spoken}已经过了，想让我哪一天提醒？",
+                        created_at=pending.created_at,
+                        reminder_id=pending.reminder_id,
+                    )
+                    try:
+                        self._store.set_pending(refined)
+                        logger.info("routine_keeper: fast-path followup refined passed-today clarification")
+                        return IntakeOutcome(
+                            STATUS_ASK, feedback=refined.question, question=refined.question,
+                            reason=schedule.ASK_MISSING_ANCHOR, pending=True,
+                        )
+                    except Exception as exc:
+                        logger.warning("routine_keeper: refined clarification not persisted (%s)", type(exc).__name__)
         return None
 
     # ---------------------------------------------------------------- 受理入口
@@ -964,7 +988,10 @@ class Intake:
         answer = ""
         if request.followup and request.original and request.original != request.text:
             answer = request.text.split("\n", 1)[1] if "\n" in request.text else request.text
-            candidates = [answer, f"{request.original}\n{answer}", f"{answer}\n{request.original}"]
+            candidates = [answer, f"{request.original}，{answer}", f"{answer}，{request.original}"]
+            _, supplement = _split_supplement(request.original)
+            if supplement:
+                candidates.extend([f"{supplement}，{answer}", f"{answer}，{supplement}"])
         resolved: list[object] = []
         first_reason = ""
         for text in candidates:
@@ -1021,21 +1048,21 @@ class Intake:
         moment = self._now()
         fields = spec_from_fields(parsed.time_rule, parsed.recurrence, now=moment)
         if not fields.ok:
-            return self._ask(request, reason_question(fields.reason), fields.reason)
+            return self._ask(request, reason_question(fields.reason), fields.reason, parsed=parsed)
         anchor_specs, reason = self._anchor_specs(request)
         if not anchor_specs:
             return self._ask(request, reason_question(reason), reason or schedule.ASK_UNKNOWN, parsed=parsed)
         if len(anchor_specs) > 1:
-            return self._ask(request, QUESTION_TIME_CONFLICT, "time_conflict")
+            return self._ask(request, QUESTION_TIME_CONFLICT, "time_conflict", parsed=parsed)
         if not specs_match(fields.spec, anchor_specs[0]):
-            return self._ask(request, QUESTION_TIME_CONFLICT, "time_conflict")
+            return self._ask(request, QUESTION_TIME_CONFLICT, "time_conflict", parsed=parsed)
         spec = anchor_specs[0]
         if spec.kind == schedule.KIND_ONCE:
             # 以真实当前时刻再校验一次：原文锚点可能早于现在（追问顺延）。
             recheck = schedule.build_spec(schedule.KIND_ONCE, now=moment, hour=spec.hour,
                                           minute=spec.minute, date=spec.date)
             if not recheck.ok:
-                return self._ask(request, reason_question(recheck.reason), recheck.reason)
+                return self._ask(request, reason_question(recheck.reason), recheck.reason, parsed=parsed)
             spec = recheck.spec
         duplicate = self._find_duplicate(parsed.subject, spec)
         if duplicate is not None:
@@ -1148,7 +1175,17 @@ class Intake:
         anchor = schedule.parse_time_expression(request.text, now=request.anchor)
         if anchor.ok:
             if not specs_match(built.spec, anchor.spec):
-                return None, "time_conflict"
+                # 修改已有提醒且原文只说时段+钟点（未给新日期/周期词，如“把运动提醒改到晚上九点”），
+                # 沿用原条目的周期或日期，仅核对钟点一致。
+                implicit_clock_only = (
+                    not recurrence
+                    and anchor.spec.kind == schedule.KIND_ONCE
+                    and not _has_date_or_cycle_anchor(schedule._normalize(request.text))
+                    and built.spec.hour == anchor.spec.hour
+                    and built.spec.minute == anchor.spec.minute
+                )
+                if not implicit_clock_only:
+                    return None, "time_conflict"
         elif anchor.reason in _STRICT_REASONS:
             return None, anchor.reason
         return built, ""

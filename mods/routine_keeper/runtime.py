@@ -408,7 +408,13 @@ class Runtime:
             return tuple(text[i:i + 2000] for i in range(0, min(len(text), 8000), 2000))
 
     def _already_asked_in_main_turn(self, note) -> bool:
-        if note.status != intake.STATUS_ASK or note.reason in ('time_conflict', schedule.ASK_EXPIRED):
+        if note.status != intake.STATUS_ASK:
+            return False
+        # 补答触发的新确定性失败（含“本次未存上”）或冲突/过期/缺日期，绝不可被旧追问去重吞掉。
+        if note.reason in ('time_conflict', schedule.ASK_EXPIRED, schedule.ASK_MISSING_ANCHOR,
+                           schedule.ASK_INVALID_DATE, schedule.ASK_CONFLICT):
+            return False
+        if note.feedback and note.feedback != note.question:
             return False
         recent = self._recent_reply_asked
         if recent is None:
