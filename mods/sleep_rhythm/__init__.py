@@ -233,8 +233,24 @@ def bind_commands(register: object) -> None:
 # --------------------------------------------------------------------------- 生命周期
 
 
+def _restore_plan(state: object, params: object) -> object:
+    """用已持久化状态重建本周期计划；未采样 / 任何失败一律返回 ``None``（由首次 tick 决定是否采样）。"""
+    try:
+        return _module("schedule").plan_from_state(state, params)
+    except Exception as exc:
+        _warn("sleep_rhythm: plan restore skipped (error=%s); first tick will resolve it",
+              _type_name(exc))
+        return None
+
+
 def on_process_start() -> None:
     """定位仓库根，加载 ``modsdata/sleep_rhythm/params.yaml``（缺失即自生成模板）与 ``state.json``。
+
+    加载后**立即用已持久化状态重建本周期计划**（``schedule.plan_from_state``，纯计算、零 IO）：
+    否则 ``_plan`` 会一直为 ``None`` 直到首次 tick / 首次回合，导致重启后立刻执行 ``/sleep status``
+    与 ``exposed_state()`` 把「计划未恢复」误报成「本周期计划：尚未采样」（并缺失 ``rest_day`` /
+    ``hard_limit`` / ``wind_down_start``）。重建只沿用已采样计划，**绝不重抽**；未采样 / 时间戳非法
+    时 ``plan_from_state`` 返回 ``None``，语义与首次启动一致。
 
     任何失败 → 记 1 条脱敏 WARNING，本 mod 保持**未激活**（全部钩子返回安全默认值）。
     """
@@ -263,6 +279,7 @@ def on_process_start() -> None:
         _state_path = state_path
         _params = params
         _state = state
+        _plan = _restore_plan(state, params)
     except Exception as exc:
         _params = None
         _state = None

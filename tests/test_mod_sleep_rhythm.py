@@ -601,6 +601,31 @@ def test_restart_does_not_resample_the_plan(active, host):
     assert saved["planned_bedtime"] == plan.planned_bedtime
 
 
+def test_restart_restores_the_plan_before_any_tick(active, host):
+    """重启后**不跑 tick** 也必须能从 state.json 重建计划（否则 status / exposed_state 误报「尚未采样」）。"""
+    assert host.gate_signal(_turn(BASE_TS)) is None
+    plan = sr_host._plan
+    assert plan is not None
+
+    host.on_process_stop()
+    host.on_process_start()
+
+    assert sr_host._plan is not None, "重启后应立即用已持久化状态重建本周期计划"
+    assert sr_host._plan.cycle_id == plan.cycle_id
+    assert sr_host._plan.planned_bedtime == plan.planned_bedtime
+    assert sr_host._plan.planned_wake == plan.planned_wake
+    assert sr_host._plan.rest_day == plan.rest_day
+
+    text = host._command("status")
+    assert "本周期计划：尚未采样" not in text
+    assert f"周期 {plan.cycle_id}" in text
+
+    state = host.exposed_state()
+    assert state["rest_day"] == plan.rest_day
+    assert state["hard_limit"] == plan.hard_limit
+    assert state["wind_down_start"] == plan.wind_down_start
+
+
 # =========================================================================== ⑤ 弹性作息底座
 
 
