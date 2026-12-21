@@ -109,9 +109,21 @@ class Retriever:
             if getattr(memory, "archived_at", None) is None
         ]
 
-    def search(self, query_text: str, *, mark_accessed: bool = True) -> list[Hit]:
+    def search(
+        self, query_text: str, *, mark_accessed: bool = True, trace: dict | None = None,
+    ) -> list[Hit]:
+        """Retrieve hits; ``trace`` (optional, caller-owned dict) receives diagnostic flags only.
+
+        The trace dict is local to the caller: nothing is stored on ``self``, because search is
+        called concurrently from the coordinator thread and worker threads. Only observation keys
+        are written; hits, ordering, thresholds and mark_accessed are untouched.
+        """
         cfg = self._cfg
         if _is_noise(query_text, cfg.noise_gate_max_len):
+            if trace is not None:
+                trace["recall_hit"] = False
+                trace["decision_hit"] = False
+                trace["glossary_fts_count"] = 0
             return []
 
         now = self._clock()
@@ -119,6 +131,9 @@ class Retriever:
         candidates = [(m, cosine(user_vec, m.embedding)) for m in self._candidate_memories()]
         recall_hit = any(cosine(user_vec, v) >= cfg.anchor_threshold for v in self._recall_vecs)
         decision_hit = any(cosine(user_vec, v) >= cfg.anchor_threshold for v in self._decision_vecs)
+        if trace is not None:
+            trace["recall_hit"] = recall_hit
+            trace["decision_hit"] = decision_hit
 
         if recall_hit:
             threshold = cfg.recall_anchor_sim_threshold
@@ -173,8 +188,10 @@ class Retriever:
         if hits and cfg.event_neighbor_max:
             hits.extend(self._event_neighbors(hits, candidates))
 
+        fts_count = 0
         if cfg.glossary_top_k:
             fts_ids = self._store.fts_match_ids(query_text) if self._glossary_fts_enabled else set()
+            fts_count = len(fts_ids)
             glossary = [
                 Hit(
                     memory,
@@ -193,6 +210,8 @@ class Retriever:
             ]
             glossary.sort(key=lambda hit: (-hit.score, hit.memory.id))
             hits.extend(glossary[:cfg.glossary_top_k])
+        if trace is not None:
+            trace["glossary_fts_count"] = fts_count
         if hits and mark_accessed:
             self._store.mark_accessed([hit.memory.id for hit in hits], accessed_at=now)
         logger.debug("Retrieved %d memories (recall=%s, decision=%s)", len(hits), recall_hit, decision_hit)

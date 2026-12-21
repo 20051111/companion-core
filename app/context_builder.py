@@ -550,7 +550,13 @@ class ContextBuilder:
                 ]
             history, query, guidance = self._host_history(window, host_request)
             injected_blocks = (guidance,)
-        hits = self._retriever.search(query, mark_accessed=mark_accessed)
+        # Trace is a per-call local dict, only built when diagnostics are on; with diagnostics off
+        # the call is byte-identical to before (no extra kwarg reaches any retriever stub).
+        trace: dict | None = {} if self._turn_diagnostics else None
+        if trace is None:
+            hits = self._retriever.search(query, mark_accessed=mark_accessed)
+        else:
+            hits = self._retriever.search(query, mark_accessed=mark_accessed, trace=trace)
 
         recalled_lines = []
         glossary_lines = []
@@ -617,5 +623,13 @@ class ContextBuilder:
                 "cursor": cursor,
                 "recalled_ids": list(context.recalled_ids),
                 "gap_seconds": now - prev.ts if prev is not None else None,
+                "recalled_channels": {
+                    channel: sum(1 for hit in hits if hit.channel == channel)
+                    for channel in ("recent", "far", "decision", "neighbor", "glossary")
+                },
+                "session_summary_count": len(summaries),
+                "recall_hit": (trace or {}).get("recall_hit", False),
+                "decision_hit": (trace or {}).get("decision_hit", False),
+                "glossary_fts_count": (trace or {}).get("glossary_fts_count", 0),
             }))
         return context

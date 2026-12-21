@@ -129,7 +129,9 @@ def is_meta_bubble(text: str) -> bool:
     return _META_BUBBLE.search(text) is not None
 
 
-def parse_guarded_reply(text: str, output_cfg: OutputCfg, *, log: bool = True) -> str | None:
+def parse_guarded_reply(
+    text: str, output_cfg: OutputCfg, *, log: bool = True, stats: dict | None = None,
+) -> str | None:
     """Return safe reply text, or None when the turn was polluted and must be retried.
 
     Only call in guarded mode; neither output debug switch can bypass these checks.
@@ -139,10 +141,20 @@ def parse_guarded_reply(text: str, output_cfg: OutputCfg, *, log: bool = True) -
     empty tags, or every bubble carrying internal-narration markers). In guarded mode that
     is treated as pollution: the caller re-asks the turn once and sends nothing if it recurs.
     ``log=False`` keeps the legacy-splitting fallback silent for callers that report once.
+
+    ``stats`` is an optional caller-owned observation dict (A-13). When given, only three
+    observation keys are written: ``l1_tagged`` / ``l1_fallback`` / ``think_truncated``.
+    The return value, the ``None`` semantics and the logging switch are unchanged.
     """
+    truncations = 0
     tail_start = 0
     for close in _THINK_CLOSE.finditer(text):
         tail_start = close.end()
+        truncations += 1
+    if stats is not None:
+        stats["l1_tagged"] = False
+        stats["l1_fallback"] = False
+        stats["think_truncated"] = truncations
     if tail_start:
         text = text[tail_start:]
         if not text.strip():
@@ -164,8 +176,13 @@ def parse_guarded_reply(text: str, output_cfg: OutputCfg, *, log: bool = True) -
     if bodies:
         # Padding keeps literal boundary pipes from merging into the separator.
         text = " ||| ".join(bodies)
-    elif log:
-        logger.warning("Guarded reply has no bubble tags; using legacy bubble splitting")
+        if stats is not None:
+            stats["l1_tagged"] = True
+    else:
+        if stats is not None:
+            stats["l1_fallback"] = True
+        if log:
+            logger.warning("Guarded reply has no bubble tags; using legacy bubble splitting")
 
     cleaned = sanitize_reply(text, output_cfg)
     bubbles = split_bubbles(cleaned)
@@ -227,6 +244,12 @@ class CompanionCore:
         # can never bypass the guards while this flag is true.
         self._guarded = getattr(getattr(config, "models", None), "main_chat_thinking_effort", "none") != "none"
         self._last_turn_retried = False
+        # A-13 per-turn observation only: never read by any decision path.
+        self._b6_l1_tagged = 0
+        self._b6_l1_fallback = 0
+        self._b6_think_truncated = 0
+        self._turn_started: float | None = None
+        self._turn_rich_items = 0
 
     @property
     def media_library(self) -> MediaLibrary | None:
@@ -258,6 +281,28 @@ class CompanionCore:
         return self._consecutive_main_failures >= cfg.max_consecutive_failures or (
             started is not None and self._monotonic() - started > cfg.timeout_seconds
         )
+
+    def _begin_turn_diagnostics(self, rich_items: int = 0) -> None:
+        """Reset the A-13 per-turn observation counters (no logs, no behaviour change)."""
+        self._b6_l1_tagged = 0
+        self._b6_l1_fallback = 0
+        self._b6_think_truncated = 0
+        self._turn_rich_items = max(0, int(rich_items))
+        logging_cfg = getattr(self.config, "logging", None)
+        # The stopwatch is only armed while diagnostics are on, so a closed configuration
+        # never calls the injected monotonic clock at all.
+        self._turn_started = (
+            self._monotonic() if getattr(logging_cfg, "turn_diagnostics", False) is True else None
+        )
+
+    def _guarded_parse(self, text: str, *, log: bool) -> str | None:
+        """Parse a guarded reply while accumulating this turn's observation counters."""
+        stats: dict[str, Any] = {}
+        safe = parse_guarded_reply(text, self.config.output, log=log, stats=stats)
+        self._b6_l1_tagged += int(bool(stats.get("l1_tagged")))
+        self._b6_l1_fallback += int(bool(stats.get("l1_fallback")))
+        self._b6_think_truncated += int(stats.get("think_truncated") or 0)
+        return safe
 
     def _chat(self, ctx: BuiltContext) -> str:
         request = dict(
@@ -351,7 +396,7 @@ class CompanionCore:
         if not self._guarded or not isinstance(reply, str):
             # Non-string replies keep their existing RawLog error path.
             return reply
-        safe = parse_guarded_reply(reply, self.config.output, log=not quiet)
+        safe = self._guarded_parse(reply, log=not quiet)
         if safe is not None:
             return safe
         if not quiet:
@@ -362,7 +407,7 @@ class CompanionCore:
             retried = call()
         finally:
             self._consecutive_main_failures, self.fallback_active = state
-        safe = parse_guarded_reply(retried, self.config.output, log=not quiet)
+        safe = self._guarded_parse(retried, log=not quiet)
         if safe is None:
             if not quiet:
                 logger.error("Guarded reply still polluted after one retry; nothing will be sent")
@@ -409,6 +454,10 @@ class CompanionCore:
         else:
             usage = None
             hit_ratio = None
+        started = self._turn_started
+        elapsed_ms = (
+            None if started is None else max(0, int(round((self._monotonic() - started) * 1000)))
+        )
         logger.info(json.dumps({
             "event": "turn_usage",
             "host_turn": is_host,
@@ -420,12 +469,19 @@ class CompanionCore:
             "dynamic_tail_chars": len(ctx.user_text),
             "usage": usage,
             "cache_hit_ratio": hit_ratio,
+            "elapsed_ms": elapsed_ms,
+            "rich_items": self._turn_rich_items,
+            "web_search": bool(getattr(self.client, "web_search", False)),
+            "b6_l1_tagged": self._b6_l1_tagged,
+            "b6_l1_fallback": self._b6_l1_fallback,
+            "b6_reasoning_seen": bool(getattr(self.client, "last_reasoning_seen", False)),
+            "b6_think_truncated": self._b6_think_truncated,
         }, ensure_ascii=False))
 
     def _finalize_reply(self, reply: str, *, log_rejection: bool = True) -> str:
         """Clean a reply that reaches storage, guarding it first when markup is present."""
         if self._guarded and (_BUBBLE_TAG.search(reply) or _THINK_CLOSE.search(reply)):
-            safe = parse_guarded_reply(reply, self.config.output, log=log_rejection)
+            safe = self._guarded_parse(reply, log=log_rejection)
             if safe is None:
                 if log_rejection:
                     logger.error("Guarded reply was polluted at commit time; nothing will be stored")
@@ -434,6 +490,9 @@ class CompanionCore:
         return sanitize_reply(reply, self.config.output)
 
     def handle_turn(self, text: str, media: list | None = None) -> list[str]:
+        self._begin_turn_diagnostics(
+            (len(media) if isinstance(media, list) else 0) + len(self._rich_request)
+        )
         try:
             self.ingest_user(text, media)
             prompt = self.context_builder.build(text)
@@ -513,6 +572,7 @@ class CompanionCore:
         if cancel is not None and cancel.is_set():
             raise CoreError("turn cancelled")
         is_rich = bool(self._rich_request)
+        self._begin_turn_diagnostics(len(self._rich_request))
         bypass = self._should_bypass_thinking(ctx, is_rich=is_rich)
         try:
             with main_chat_call_context(cancel=cancel, thinking_override="none" if bypass else None):
@@ -564,6 +624,7 @@ class CompanionCore:
         """只生成宿主回合；协调器在日志锁内复查取消后再提交。"""
         if cancel is not None and cancel.is_set():
             return None
+        self._begin_turn_diagnostics(0)
         if not isinstance(request, HostTurnRequest) or not (request.brief or request.pending_ids):
             raise CoreError("host turn requires a brief or pending message IDs")
         try:
@@ -582,6 +643,7 @@ class CompanionCore:
             raise
         if cancel is not None and cancel.is_set():
             return None
+        self._log_turn_usage(ctx, thinking_bypassed=False, is_host=True)
         return ctx, reply
 
     def _host_chat(self, ctx: BuiltContext) -> str:

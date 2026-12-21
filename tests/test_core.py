@@ -23,6 +23,7 @@ from app.context_builder import ContextBuilder
 from app.core import CompanionCore, CoreError, configure, handle_turn, sanitize_reply, split_bubbles
 
 from app.embedder import FakeEmbedder
+from app.host_turn import HostTurnRequest
 from app.llm import FakeClient, GeminiClient, LLMError, OpenAICompatClient
 from app.memory_pager import MemoryPager, estimate_tokens
 from app.rawlog import RawLog, RawLogError, RawMessage
@@ -1709,7 +1710,106 @@ def test_build_core_wires_turn_diagnostics(tmp_path, example_yaml_path, caplog, 
                 assert json.loads(records[-1].getMessage()) == {
                     "window_first": None, "window_last": None, "window_count": 0,
                     "cursor": ctx.cursor, "recalled_ids": list(ctx.recalled_ids), "gap_seconds": None,
+                    "recalled_channels": {"recent": 0, "far": 0, "decision": 0, "neighbor": 0, "glossary": 0},
+                    "session_summary_count": 0,
+                    "recall_hit": False, "decision_hit": False, "glossary_fts_count": 0,
                 }
+
+
+def _turn_usage_records(caplog):
+    return [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.name == "app.core" and record.levelno == logging.INFO
+        and record.getMessage().startswith('{"event": "turn_usage"')
+    ]
+
+
+def _enable_turn_diagnostics(core):
+    core.config = replace(
+        core.config, logging=replace(core.config.logging, turn_diagnostics=True),
+    )
+
+
+@pytest.mark.parametrize(("web_search", "media", "expected_rich_items"), [
+    pytest.param(False, None, 0, id="plain-turn"),
+    pytest.param(True, ["fixture.png", "fixture.wav"], 2, id="rich-turn-with-web-search"),
+])
+def test_turn_usage_logs_elapsed_rich_web_and_b6_observation(
+    make_core, caplog, web_search, media, expected_rich_items,
+):
+    ticks = iter((100.0, 100.1254))
+    core = make_core(
+        replies=("<bubble>可见回复</bubble>",), thinking_effort="low",
+        monotonic=lambda: next(ticks),
+    )
+    _enable_turn_diagnostics(core)
+    core.client.web_search = web_search
+    core.client.last_reasoning_seen = True
+    caplog.set_level(logging.INFO, logger="app.core")
+
+    assert core.handle_turn("hi", media=media) == ["可见回复"]
+
+    [usage] = _turn_usage_records(caplog)
+    assert usage["event"] == "turn_usage"
+    assert usage["elapsed_ms"] == 125
+    assert usage["rich_items"] == expected_rich_items
+    assert usage["web_search"] is web_search
+    assert usage["b6_l1_tagged"] == 1
+    assert usage["b6_l1_fallback"] == 0
+    assert usage["b6_reasoning_seen"] is True
+    assert usage["b6_think_truncated"] == 0
+    assert usage["b6_retried"] is False
+    assert usage["host_turn"] is False
+    for key in ("elapsed_ms", "rich_items", "b6_l1_tagged", "b6_l1_fallback", "b6_think_truncated"):
+        assert type(usage[key]) is int
+    for key in ("web_search", "b6_reasoning_seen", "b6_retried", "host_turn"):
+        assert type(usage[key]) is bool
+    assert usage["elapsed_ms"] >= 0
+
+
+@pytest.mark.parametrize(("raw_reply", "expected_bubbles", "tagged", "fallback", "truncated"), [
+    pytest.param("无标签 ||| 回退", ["无标签", "回退"], 0, 1, 0, id="legacy-fallback"),
+    pytest.param("<bubble>甲</bubble><bubble>乙</bubble>", ["甲", "乙"], 1, 0, 0, id="tagged"),
+    pytest.param(
+        "推理</think>残余</think><bubble>可见</bubble>", ["可见"], 1, 0, 2,
+        id="think-truncated-twice",
+    ),
+])
+def test_turn_usage_logs_b6_l1_and_l3_counts(
+    make_core, caplog, raw_reply, expected_bubbles, tagged, fallback, truncated,
+):
+    core = make_core(replies=(raw_reply,), thinking_effort="low", monotonic=lambda: 0.0)
+    _enable_turn_diagnostics(core)
+    caplog.set_level(logging.INFO, logger="app.core")
+
+    assert core.handle_turn("hi") == expected_bubbles
+
+    [usage] = _turn_usage_records(caplog)
+    assert (usage["b6_l1_tagged"], usage["b6_l1_fallback"]) == (tagged, fallback)
+    assert usage["b6_think_truncated"] == truncated
+    assert usage["b6_reasoning_seen"] is False
+    assert usage["b6_retried"] is False
+
+
+def test_turn_usage_logs_one_host_entry_and_marks_regular_turn(make_core, caplog):
+    core = make_core(
+        replies=("<bubble>宿主回复</bubble>", "<bubble>普通回复</bubble>"),
+        thinking_effort="low", monotonic=lambda: 1.0,
+    )
+    _enable_turn_diagnostics(core)
+    caplog.set_level(logging.INFO, logger="app.core")
+    request = HostTurnRequest(brief="主动问候")
+
+    ctx, reply = core._generate_host_turn(request)
+    core._commit_host_turn(ctx, reply, scene=request.scene)
+    assert core.handle_turn("普通输入") == ["普通回复"]
+
+    host_usage, ordinary_usage = _turn_usage_records(caplog)
+    assert host_usage["host_turn"] is True
+    assert ordinary_usage["host_turn"] is False
+    assert host_usage["rich_items"] == ordinary_usage["rich_items"] == 0
+    assert host_usage["b6_l1_tagged"] == ordinary_usage["b6_l1_tagged"] == 1
 
 
 def test_prepare_last_msg_id_matches_log_truncated_at_that_id(make_core):
@@ -2112,16 +2212,22 @@ def test_handle_turn_ignores_pending_rich_request(make_core):
 # ---------- B6：护栏随 Thinking 联动（方案 A） ----------
 
 
-def test_b6_none_effort_keeps_legacy_bytes_even_with_debug_switches_on(make_core):
+def test_b6_none_effort_keeps_legacy_bytes_even_with_debug_switches_on(make_core, caplog):
+    def unexpected_clock():
+        pytest.fail("Disabled turn diagnostics must not read the monotonic clock")
+
     raw = "草稿<bubble>你好</bubble>"
-    core = make_core(replies=(raw,), thinking_effort="none")
+    core = make_core(replies=(raw,), thinking_effort="none", monotonic=unexpected_clock)
     core.config = replace(core.config, output=replace(core.config.output, bubble_whitelist=True, meta_guard=True))
     core.pager = SimpleNamespace(evict=lambda: None)
+    caplog.set_level(logging.INFO, logger="app.core")
 
+    assert core.config.logging.turn_diagnostics is False
     assert core._guarded is False
     assert core.handle_turn("hi") == [raw]
     assert _read_jsonl(core.raw_log)[-1]["text"] == raw
     assert "<output_contract>" not in core.context_builder.system_instruction
+    assert _turn_usage_records(caplog) == []
 
 
 def test_b6_guarded_mode_enforces_guard_even_when_switches_are_off(make_core):
@@ -2135,12 +2241,14 @@ def test_b6_guarded_mode_enforces_guard_even_when_switches_are_off(make_core):
     assert "<output_contract>" in core.context_builder.system_instruction
 
 
-def test_b6_guarded_retry_once_keeps_one_user_row_and_fallback_state(make_core):
+def test_b6_guarded_retry_once_keeps_one_user_row_and_fallback_state(make_core, caplog):
     core = make_core(
         replies=("<bubble>turn_context 内部核查</bubble>", "<bubble>干净的回复</bubble>"),
         thinking_effort="low",
     )
+    _enable_turn_diagnostics(core)
     core.pager = SimpleNamespace(evict=lambda: None)
+    caplog.set_level(logging.INFO, logger="app.core")
 
     assert core.handle_turn("hi") == ["干净的回复"]
     rows = _read_jsonl(core.raw_log)
@@ -2148,6 +2256,10 @@ def test_b6_guarded_retry_once_keeps_one_user_row_and_fallback_state(make_core):
     assert rows[-1]["text"] == "干净的回复"
     assert core.client.calls == 2
     assert core._consecutive_main_failures == 0 and core.fallback_active == 0
+    [usage] = _turn_usage_records(caplog)
+    assert usage["b6_retried"] is True
+    assert usage["b6_l1_tagged"] == 2
+    assert usage["b6_l1_fallback"] == 0
 
 
 def test_b6_guarded_polluted_twice_stores_nothing(make_core, caplog):

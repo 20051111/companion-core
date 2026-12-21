@@ -650,6 +650,16 @@ def test_turn_diagnostics_logs_one_json_record_without_changing_prompt(
     assert log_spy.mock_calls == []
     assert not caplog.records
     builder = ContextBuilder(**args, turn_diagnostics=True)
+    # Expected diagnostics are derived from observable facts rather than hard-coded guesses: the same
+    # retriever, the same query and mark_accessed=False reproduce both the hits and the trace flags.
+    probe_hits = builder._retriever.search(QUERY, mark_accessed=False)
+    trace = {}
+    builder._retriever.search(QUERY, mark_accessed=False, trace=trace)
+    expected_channels = {
+        channel: sum(1 for hit in probe_hits if hit.channel == channel)
+        for channel in ("recent", "far", "decision", "neighbor", "glossary")
+    }
+    summary_rows = load_session_summaries(builder_args["memory_dir"] / "session_summaries.jsonl")
     for turn in (1, 2):
         enabled = builder.build(QUERY, mark_accessed=False, last_msg_id=3)
         assert enabled == disabled  # The full prompt and metadata are unchanged.
@@ -659,6 +669,11 @@ def test_turn_diagnostics_logs_one_json_record_without_changing_prompt(
         assert record.name == "app.context_builder" and record.levelno == logging.INFO
         message = record.getMessage()
         assert len(message.splitlines()) == 1
+        window_ids = set(enabled.window_msg_ids)
+        expected_summary_count = len([
+            row for row in summary_rows
+            if not (row["first_msg_id"] in window_ids and row["last_msg_id"] in window_ids)
+        ])
         assert json.loads(message) == {
             "window_first": expected_window[0] if expected_window else None,
             "window_last": expected_window[-1] if expected_window else None,
@@ -666,6 +681,11 @@ def test_turn_diagnostics_logs_one_json_record_without_changing_prompt(
             "cursor": cursor,
             "recalled_ids": list(enabled.recalled_ids),
             "gap_seconds": gap_seconds,
+            "recalled_channels": expected_channels,
+            "session_summary_count": expected_summary_count,
+            "recall_hit": trace["recall_hit"],
+            "decision_hit": trace["decision_hit"],
+            "glossary_fts_count": trace["glossary_fts_count"],
         }
         for ctx in (enabled, disabled):
             assert '"window_count"' not in ctx.user_text + ctx.system_instruction
@@ -1061,3 +1081,37 @@ def test_media_placeholder_is_off_by_default_and_comes_from_one_shared_constant(
     # The placeholder text has exactly one definition: context_builder imports it, never repeats it.
     assert context_builder.HISTORY_MEDIA_PLACEHOLDER is HISTORY_MEDIA_PLACEHOLDER
     assert "历史消息附件未随上下文重发" not in Path(context_builder.__file__).read_text(encoding="utf-8")
+
+
+def test_turn_diagnostics_trace_contract(builder_args, store, embedder, caplog):
+    # The optional trace outlet must be absent when diagnostics are off and complete when they are on.
+    add_matching_memory(store, embedder)
+    real_search = builder_args["retriever"].search
+    calls = []
+    traces = []
+
+    def spy(text, **kwargs):
+        calls.append(dict(kwargs))
+        result = real_search(text, **kwargs)
+        if "trace" in kwargs:
+            traces.append(kwargs["trace"])
+        return result
+
+    args = builder_args | {"retriever": SimpleNamespace(search=spy)}
+    caplog.set_level(logging.INFO, logger="app.context_builder")
+
+    off = ContextBuilder(**args).build(QUERY, mark_accessed=False)
+    assert calls == [{"mark_accessed": False}]  # No trace kwarg at all with diagnostics off.
+    assert not caplog.records
+
+    on = ContextBuilder(**args, turn_diagnostics=True).build(QUERY, mark_accessed=False)
+
+    assert on == off  # The trace outlet changes no prompt and no metadata.
+    assert set(calls[1]) == {"mark_accessed", "trace"}
+    (trace,) = traces
+    assert set(trace) == {"recall_hit", "decision_hit", "glossary_fts_count"}
+    payload = json.loads(caplog.records[-1].getMessage())
+    assert isinstance(trace["recall_hit"], bool) and isinstance(trace["decision_hit"], bool)
+    assert payload["recall_hit"] == trace["recall_hit"]
+    assert payload["decision_hit"] == trace["decision_hit"]
+    assert payload["glossary_fts_count"] == trace["glossary_fts_count"]

@@ -453,10 +453,26 @@ class OpenAICompatClient(_MainChatOptions):
             )
         self.web_search_form = form
         self._stream_include_usage = True
+        # Read-only observation for A-13 diagnostics: whether this turn's response carried any
+        # non-empty reasoning_content. Never affects the request body, the return value or errors.
+        self._last_reasoning_seen = False
 
     @property
     def capabilities(self) -> frozenset[str]:
         return self._capabilities
+
+    @property
+    def last_reasoning_seen(self) -> bool:
+        """Whether the most recent turn's response carried non-empty ``reasoning_content``."""
+        return self._last_reasoning_seen
+
+    def _note_reasoning(self, value: Any) -> None:
+        """Flag a non-empty reasoning payload; observation only, no logging and no output change."""
+        if value is None:
+            return
+        if isinstance(value, str) and not value:
+            return
+        self._last_reasoning_seen = True
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -574,10 +590,10 @@ class OpenAICompatClient(_MainChatOptions):
                 piece = getattr(delta, "content", None)
                 if isinstance(piece, str):
                     visible.append(piece)
-                if self._reasoning_debug:
-                    thought = getattr(delta, "reasoning_content", None)
-                    if isinstance(thought, str):
-                        reasoning_parts.append(thought)
+                thought = getattr(delta, "reasoning_content", None)
+                self._note_reasoning(thought)
+                if self._reasoning_debug and isinstance(thought, str):
+                    reasoning_parts.append(thought)
         finally:
             closer = getattr(stream, "close", None)
             if callable(closer):
@@ -597,6 +613,7 @@ class OpenAICompatClient(_MainChatOptions):
         media: tuple[dict, ...],
     ) -> str:
         normalized_media = _validate_media(media)
+        self._last_reasoning_seen = False
         cancel = getattr(_chat_request, "cancel", None)
         use_stream = bool(self._stream_cancel and cancel is not None)
         cache_mode = self._prompt_cache if self._main_chat_effort is not None else "none"
@@ -652,10 +669,10 @@ class OpenAICompatClient(_MainChatOptions):
             raise LLMError(f"openai-compat call failed: {exc}") from exc
         self._last_usage = _extract_openai_usage(getattr(response, "usage", None))
         message = response.choices[0].message
-        if self._reasoning_debug:
-            reasoning = getattr(message, "reasoning_content", None)
-            if reasoning:
-                logger.debug("OpenAI reasoning_content: %s", reasoning)
+        reasoning = getattr(message, "reasoning_content", None)
+        self._note_reasoning(reasoning)
+        if self._reasoning_debug and reasoning:
+            logger.debug("OpenAI reasoning_content: %s", reasoning)
         return self._require_text(getattr(message, "content", None))
 
 
