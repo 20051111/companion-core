@@ -1399,3 +1399,218 @@ def test_runtime_progressive_clarification_surfaces_new_question_and_creates(tmp
     assert (item.text, item.repeat, item.time) == ("喝水", "daily", "08:00")
     assert rt.store.pending is None
     assert pushes and "已记下周期习惯：喝水" in pushes[-1][1]
+
+
+# ───────────────────── A-17（窄口径）· A-22 硬禁令 ─────────────────────
+
+
+class _RecordingHostTurn:
+    """只记录主动补发；成功确认与追问必须仍走这里。"""
+
+    def __init__(self):
+        self.pushes: list[tuple[str, str]] = []
+
+    def request_proactive(self, brief, *, scene):
+        from app.host_turn import HostTurnOutcome
+
+        future: Future = Future()
+        future.set_result(HostTurnOutcome("ok"))
+        self.pushes.append((scene, brief))
+        return future
+
+
+def test_late_failed_receipt_never_pushes_proactively_and_defers_to_next_turn(tmp_path):
+    """A-17：迟到 FAILED 回执经 tick 后不得主动补发，改由下一轮 dynamic_blocks 注入。"""
+    from types import SimpleNamespace
+    from mods.routine_keeper.runtime import Runtime
+
+    clock = Clock(datetime(2026, 12, 19, 17, 10, 0))
+    queue = FakeQueue()
+    factory = FakeFactory(RuntimeError("background parse exploded"))
+    ht = _RecordingHostTurn()
+    rt = Runtime(tmp_path, clock=clock, submit=queue, factory=factory, host_turn=ht)
+
+    t1 = SimpleNamespace(text="明早八点提醒我喝水", msg_ids=(1,), now=int(clock.moment.timestamp()))
+    rt.on_turn_start(t1, rule_ids=(vocab.CREATE_RULE_ID,))
+    assert rt.intake.busy is True
+    # 本轮动态区已构建完毕，回执属于“迟到”。
+    assert rt.dynamic_blocks(t1)
+    rt.on_turn_end(t1, "好呀")
+
+    queue.run_next()  # 后台解析抛错 → STATUS_FAILED
+    rt.tick()
+
+    assert ht.pushes == []  # 宿主回合绝不伪造 user 行：失败回执不主动补发
+    assert rt.store.list() == ()
+
+    blocks = rt.dynamic_blocks()
+    text = "".join(blocks)
+    assert blocks and "处理失败" in text and "未确认生效" in text
+    assert "还没确认生效" in text
+
+
+def test_late_unavailable_receipt_never_pushes_proactively_and_defers_to_next_turn(tmp_path):
+    """A-17：迟到 UNAVAILABLE 回执同样只压 _fallback，不产生主动补发。"""
+    from types import SimpleNamespace
+    from mods.routine_keeper.runtime import Runtime
+
+    clock = Clock(datetime(2026, 12, 19, 17, 10, 0))
+    queue = FakeQueue(reject=True)  # 队列拒收 → STATUS_UNAVAILABLE
+    factory = FakeFactory(_parse())
+    ht = _RecordingHostTurn()
+    rt = Runtime(tmp_path, clock=clock, submit=queue, factory=factory, host_turn=ht)
+
+    t1 = SimpleNamespace(text="明早八点提醒我喝水", msg_ids=(1,), now=int(clock.moment.timestamp()))
+    outcome = rt.on_turn_start(t1, rule_ids=(vocab.CREATE_RULE_ID,))
+    assert outcome.status == intake.STATUS_UNAVAILABLE
+
+    rt.tick()
+    assert ht.pushes == []
+    assert rt.store.list() == ()
+
+    blocks = rt.dynamic_blocks()
+    text = "".join(blocks)
+    assert blocks and "不可用" in text and "未生效" in text and "还没确认生效" in text
+
+
+def test_failure_receipt_in_same_batch_still_lets_success_confirmation_push_once(tmp_path):
+    """A-17：同批含成功确认时，恰好 1 次 proactive 且内容不变；失败文案留给下一轮动态区。"""
+    from types import SimpleNamespace
+    from mods.routine_keeper.runtime import Runtime
+
+    clock = Clock(datetime(2026, 12, 19, 17, 10, 0))
+    queue = FakeQueue()
+    factory = FakeFactory(_parse(subject="关火", time_rule="2026-12-20T23:00:00", recurrence="once"))
+    ht = _RecordingHostTurn()
+    rt = Runtime(tmp_path, clock=clock, submit=queue, factory=factory, host_turn=ht)
+
+    # 第 1 轮：队列拒收 → 失败类回执进入同一批 notes。
+    queue.reject = True
+    rt.on_turn_start(SimpleNamespace(text="明早八点提醒我喝水", msg_ids=(1,),
+                                     now=int(clock.moment.timestamp())),
+                     rule_ids=(vocab.CREATE_RULE_ID,))
+    # 第 2 轮：队列恢复 → 正常提交并成功建卡。
+    queue.reject = False
+    rt.on_turn_start(SimpleNamespace(text="明晚十一点提醒我关火", msg_ids=(2,),
+                                     now=int(clock.moment.timestamp())),
+                     rule_ids=(vocab.CREATE_RULE_ID,))
+    queue.run_next()
+    rt.tick()
+
+    item, = rt.store.list()
+    assert (item.text, item.date, item.time) == ("关火", "2026-12-20", "23:00")
+    assert len(ht.pushes) == 1
+    assert "已记下提醒：关火" in ht.pushes[0][1]
+    assert "不可用" not in ht.pushes[0][1]
+
+    text = "".join(rt.dynamic_blocks())
+    assert "不可用" in text and "还没确认生效" in text
+
+
+def test_failure_receipt_in_same_batch_still_lets_clarification_ask_push_once(tmp_path):
+    """A-17：同批含 STATUS_ASK 追问时，恰好 1 次 proactive 且追问内容不变。"""
+    from types import SimpleNamespace
+    from mods.routine_keeper.runtime import Runtime
+
+    clock = Clock(datetime(2026, 12, 19, 17, 10, 0))
+    queue = FakeQueue()
+    factory = FakeFactory(_parse(subject="喝水", time_rule="", recurrence="none",
+                                 clarification="请问几点提醒你喝水？"))
+    ht = _RecordingHostTurn()
+    rt = Runtime(tmp_path, clock=clock, submit=queue, factory=factory, host_turn=ht)
+
+    queue.reject = True
+    rt.on_turn_start(SimpleNamespace(text="明早八点提醒我喝水", msg_ids=(1,),
+                                     now=int(clock.moment.timestamp())),
+                     rule_ids=(vocab.CREATE_RULE_ID,))
+    queue.reject = False
+    rt.on_turn_start(SimpleNamespace(text="提醒我喝水", msg_ids=(2,),
+                                     now=int(clock.moment.timestamp())),
+                     rule_ids=(vocab.CREATE_RULE_ID,))
+    queue.run_next()
+    rt.tick()
+
+    assert rt.store.list() == () and rt.store.pending is not None
+    assert len(ht.pushes) == 1
+    assert "尚未设置或更改提醒" in ht.pushes[0][1]
+    assert "请问几点提醒你喝水？" in ht.pushes[0][1]
+    assert "不可用" not in ht.pushes[0][1]
+
+    text = "".join(rt.dynamic_blocks())
+    assert "不可用" in text
+
+
+def test_time_conflict_ask_still_pushes_once_when_failure_note_shares_the_batch(tmp_path):
+    """A-17：time_conflict「本次未存上」追问仍走 proactive，失败回执同批也不改变其内容。"""
+    from types import SimpleNamespace
+    from mods.routine_keeper.runtime import Runtime
+
+    clock = Clock(datetime(2026, 12, 19, 17, 10, 0))
+    queue = FakeQueue()
+    factory = FakeFactory(_parse(subject="测试比赛", time_rule="", recurrence="none",
+                                 clarification="请问今晚几点提醒你测试比赛？"))
+    ht = _RecordingHostTurn()
+    rt = Runtime(tmp_path, clock=clock, submit=queue, factory=factory,
+                 host_turn=ht, fast_followup=False)
+
+    rt.on_turn_start(SimpleNamespace(text="记得提醒我晚上的测试比赛", msg_ids=(1,),
+                                     now=int(clock.moment.timestamp())),
+                     rule_ids=(vocab.CREATE_RULE_ID,))
+    rt.on_turn_start(SimpleNamespace(text="11点呀", msg_ids=(2,),
+                                     now=int(clock.moment.timestamp())))
+    queue.run_next()
+    rt.tick()
+    assert ht.pushes == []  # 追问仍在等补答解析，先不补发
+
+    # 模型返回的时间与同日确定性锚点冲突 → time_conflict 追问。
+    factory.payload = _parse(subject="测试比赛", time_rule="2026-12-20T23:00:00", recurrence="once")
+    queue.run_next()
+    # 同批再压一条失败类回执，验证它不会挤掉或污染追问补发。
+    rt._notes.append(intake.IntakeOutcome(intake.STATUS_UNAVAILABLE, reason="queue_unavailable"))
+    rt.tick()
+
+    assert rt.store.list() == () and rt.store.pending is not None
+    assert len(ht.pushes) == 1
+    assert "本次未存上" in ht.pushes[0][1]
+    assert ht.pushes[0][1].count("请问今晚几点提醒你测试比赛？") == 1
+    assert "不可用" not in ht.pushes[0][1]
+
+    text = "".join(rt.dynamic_blocks())
+    assert "不可用" in text
+
+
+def test_failure_and_unavailable_messages_carry_false_confirmation_hard_ban():
+    """A-22：失败/不可用文案必须含硬禁令关键片段，且保留既有「未确认生效 / 不可用 / 未生效」。"""
+    from mods.routine_keeper import runtime
+
+    unavailable = runtime._message(
+        intake.IntakeOutcome(intake.STATUS_UNAVAILABLE, reason="queue_unavailable"))
+    failed = runtime._message(
+        intake.IntakeOutcome(intake.STATUS_FAILED, reason="parse_failed"))
+
+    for text in (unavailable, failed):
+        assert "已设好" in text and "已记下" in text
+        assert "收到你的提醒" in text and "已安排" in text
+        assert "还没确认生效" in text and "视为错误" in text
+    assert "不可用" in unavailable and "未生效" in unavailable
+    assert "处理失败" in failed and "未确认生效" in failed
+
+
+def test_queued_hint_carries_false_confirmation_hard_ban(tmp_path):
+    """A-22：queued 分支提示词同样升级为硬禁令，且保留「未确认生效」。"""
+    from types import SimpleNamespace
+    from mods.routine_keeper.runtime import Runtime
+
+    clock = Clock(datetime(2026, 12, 19, 20, 0, 0))
+    queue = FakeQueue()
+    factory = FakeFactory(_parse())
+    rt = Runtime(tmp_path, clock=clock, submit=queue, factory=factory)
+
+    turn = SimpleNamespace(text="提醒我喝水", msg_ids=(1,), now=int(clock.moment.timestamp()))
+    rt.on_turn_start(turn, rule_ids=(vocab.CREATE_RULE_ID,))
+    assert rt.intake.busy is True
+
+    text = "".join(rt.dynamic_blocks(turn))
+    assert "未确认生效" in text
+    assert "已设好" in text and "收到你的提醒" in text
+    assert "还没确认生效" in text and "视为错误" in text

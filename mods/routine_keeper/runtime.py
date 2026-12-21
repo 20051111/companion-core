@@ -18,11 +18,19 @@ def _field(obj, key, default=None):
     return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
 
 
+# A-22：假确认硬禁令。提示词级「不要声称已设置」压不住主模型，仍会回「好，我收到你的提醒了」。
+_NO_FALSE_CONFIRM = (
+    '若本轮回复出现「已设好 / 已记下 / 收到你的提醒 / 已安排」等表述即视为错误，'
+    '必须如实说明「还没确认生效」。'
+)
+
+
 def _message(outcome):
     if outcome.status == intake.STATUS_UNAVAILABLE:
-        return '后台解析队列或模型不可用，这次托付未生效，不要承诺已设置。'
+        return '后台解析队列或模型不可用，这次托付未生效，不要承诺已设置。' + _NO_FALSE_CONFIRM
     if outcome.status == intake.STATUS_FAILED:
-        return '本次托付处理失败，未确认生效，请如实告知并请用户稍后重试。'
+        return ('本次托付处理失败，未确认生效，请如实告知并请用户稍后重试。'
+                + _NO_FALSE_CONFIRM)
     if outcome.status == intake.STATUS_ASK:
         if outcome.reason in intake._REASON_QUESTIONS or outcome.reason == 'time_conflict':
             detail = outcome.feedback or outcome.question
@@ -398,16 +406,19 @@ class Runtime:
                     lines.append(
                         '本轮托付尚在后台解析，未确认生效；对方未说明具体钟点：'
                         '请顺口自然问一句具体几点（不要声称已设置，不要抱怨系统没存上）。'
+                        + _NO_FALSE_CONFIRM
                     )
                 elif self._pending_hint == 'ambiguous_time':
                     lines.append(
                         '本轮时间尚在后台解析，未确认生效；未说明上午还是晚上：'
                         '请顺口自然确认一下是上午还是晚上（不要擅自替对方定成上午或晚上，不要声称已设置）。'
+                        + _NO_FALSE_CONFIRM
                     )
                 else:
                     lines.append(
                         '本轮托付尚在后台解析，未确认生效：自然简短应一句即可，不要声称已设置、更改或完成，'
                         '不要抱怨还没存上或让用户别指望你，也不要替后台追问具体时间（解析完成后会自动跟进）。'
+                        + _NO_FALSE_CONFIRM
                     )
             if not lines:
                 return ()
@@ -441,6 +452,15 @@ class Runtime:
             source = self.engine
             pending = self.store.pending
             candidates = self._take_notes(self._notes)
+            # A-17（窄口径）：只有迟到失败回执不走主动补发——宿主回合绝不伪造 user 行，
+            # 改由下一轮 dynamic_blocks 注入；成功确认与追问仍维持 proactive。
+            deferred = []
+            for note in candidates:
+                if note.status in (intake.STATUS_FAILED, intake.STATUS_UNAVAILABLE):
+                    self._fallback.append(note)
+                else:
+                    deferred.append(note)
+            candidates = deferred
             notes = []
             asked_keys = []
             for note in candidates:
