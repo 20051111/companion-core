@@ -122,6 +122,12 @@ class AsyncWorker:
     def mod_job_count(self) -> int:
         return len(self._mod_jobs) + self._fast_job_count
 
+    def is_alive(self) -> bool:
+        """Read-only liveness probe: no scheduling, thread or IO side effects."""
+        with self._start_lock:
+            thread = self._thread
+        return thread is not None and thread.is_alive()
+
     @staticmethod
     def _interval_ns(interval: float, callback: Callable) -> int | None:
         if (

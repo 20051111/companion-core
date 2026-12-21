@@ -1096,7 +1096,8 @@ class ModHost:
                 if enabled:
                     media.pending[name] = declaration
             except Exception as exc:
-                logger.warning('mod_host: declaration for %s rejected (%s)', _label(name), type(exc).__name__)
+                logger.warning('mod_host: declaration for %s rejected (reason=parse, %s)',
+                               _label(name), type(exc).__name__)
 
         return self._resolve_declarations(modules, building, rules, media)
 
@@ -1131,7 +1132,8 @@ class ModHost:
                     modules[name] = module
                     result[name] = declaration
                 except Exception as exc:
-                    logger.warning('mod_host: declaration for %s rejected (%s)', _label(name), type(exc).__name__)
+                    logger.warning('mod_host: declaration for %s rejected (reason=import, %s)',
+                                   _label(name), type(exc).__name__)
         return result
 
     def _bind_module(self, name: str, module: ModuleType, building: ModCommandRegistry,

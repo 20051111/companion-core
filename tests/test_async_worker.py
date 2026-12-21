@@ -808,6 +808,53 @@ def test_s6_scheduled_jobs_from_host_are_registered(virtual_mod_schedule):
     assert calls == list(range(5, 281, 5))
 
 
+def _blocking_core(tmp_path):
+    """Stub core whose drain parks the worker thread until the test releases it."""
+    core = _stub_core(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+
+    def drain():
+        entered.set()
+        release.wait(5)
+
+    core.pager = SimpleNamespace(periodic_drain=drain, set_redline=Mock())
+    return core, entered, release
+
+
+def test_a01_is_alive_is_false_before_start(tmp_path):
+    worker = AsyncWorker(_stub_core(tmp_path))
+
+    assert worker.is_alive() is False
+    assert worker.is_alive() is False  # Read-only: repeated probes must not start anything.
+
+
+def test_a01_is_alive_is_true_while_thread_runs(tmp_path):
+    core, entered, release = _blocking_core(tmp_path)
+    worker = AsyncWorker(core)
+    try:
+        worker.start()
+        assert entered.wait(5)
+        assert worker.is_alive() is True
+    finally:
+        worker.stop()
+        release.set()
+        worker.join()
+    assert worker.is_alive() is False
+
+
+def test_a01_is_alive_is_false_after_stop_and_join(tmp_path):
+    core, entered, release = _blocking_core(tmp_path)
+    worker = AsyncWorker(core)
+    worker.start()
+    assert entered.wait(5)
+
+    worker.stop()
+    release.set()
+    worker.join()
+
+    assert worker.is_alive() is False
+
+
 @pytest.mark.parametrize("host_fails", [False, True])
 def test_s6_host_without_mod_host_attr_is_ignored(virtual_mod_schedule, caplog, host_fails):
     if host_fails:

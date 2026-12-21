@@ -233,6 +233,26 @@ def _is_bad_request(exc: Exception) -> bool:
     return any(token in text for token in ("400", "bad request", "unknown", "unsupported", "unrecognized"))
 
 
+#: A-21: markers of the "this model requires adaptive thinking" 400 (MiniMax-M4 error code 2013).
+_ADAPTIVE_THINKING_HINTS = (
+    "adaptive thinking",
+    "reasoning effort none is not allowed",
+    "2013",
+)
+
+
+def _is_adaptive_thinking_rejection(exc: Exception) -> bool:
+    """Whether a 400-class error says the endpoint refuses ``reasoning_effort=none``.
+
+    Only the closed-thinking *wire form* is at stake: the caller retries once with
+    ``extra_body.thinking.type=disabled`` alone. Thinking is never turned on.
+    """
+    if not _is_bad_request(exc):
+        return False
+    text = str(exc).lower()
+    return any(hint in text for hint in _ADAPTIVE_THINKING_HINTS)
+
+
 class _MainChatOptions:
     # None means unbound (e.g. a worker); "none" explicitly disables main-chat thinking.
     _main_chat_effort: str | None = None
@@ -453,6 +473,10 @@ class OpenAICompatClient(_MainChatOptions):
             )
         self.web_search_form = form
         self._stream_include_usage = True
+        # A-21: one-shot, sticky downgrade for background workers. Once an endpoint rejects
+        # ``reasoning_effort=none`` with an "adaptive thinking" 400, every later request from this
+        # client omits ``reasoning_effort`` and keeps only ``extra_body.thinking.type=disabled``.
+        self._thinking_without_effort = False
         # Read-only observation for A-13 diagnostics: whether this turn's response carried any
         # non-empty reasoning_content. Never affects the request body, the return value or errors.
         self._last_reasoning_seen = False
@@ -496,7 +520,23 @@ class OpenAICompatClient(_MainChatOptions):
                 return {}
         elif effort != "none":
             return {"reasoning_effort": effort}
+        if self._thinking_without_effort:
+            # A-21 downgraded form: thinking still explicitly off, no reasoning_effort field.
+            return {"extra_body": {"thinking": {"type": "disabled"}}}
         return {"reasoning_effort": "none", "extra_body": {"thinking": {"type": "disabled"}}}
+
+    def _adaptive_thinking_fallback_allowed(self) -> bool:
+        """Background-only gate for the A-21 one-shot retry.
+
+        True only when this client is an unconfigured worker channel (``disable_thinking_kwargs``)
+        whose request actually carried ``reasoning_effort=none`` + thinking disabled. Main-chat
+        clients are bound via ``configure_main_chat`` and are never downgraded.
+        """
+        if not self.disable_thinking_kwargs or self._thinking_without_effort:
+            return False
+        if self._main_chat_effort is not None or self.thinking_effort is not None:
+            return False
+        return self._effective_effort() is None
 
     def _web_search_kwargs(self) -> dict[str, Any]:
         """Return the web-search keyword only when web search is on; nothing otherwise.
@@ -643,7 +683,14 @@ class OpenAICompatClient(_MainChatOptions):
             try:
                 response = invoke(cache_mode, include_usage=self._stream_include_usage)
             except Exception as exc:
-                if use_stream and self._stream_include_usage and (isinstance(exc, TypeError) or _is_bad_request(exc)):
+                if _is_adaptive_thinking_rejection(exc) and self._adaptive_thinking_fallback_allowed():
+                    # A-21: retry exactly once with thinking disabled but no reasoning_effort.
+                    logger.warning(
+                        "Endpoint requires adaptive thinking; retrying once without reasoning_effort"
+                    )
+                    self._thinking_without_effort = True
+                    response = invoke(cache_mode, include_usage=self._stream_include_usage)
+                elif use_stream and self._stream_include_usage and (isinstance(exc, TypeError) or _is_bad_request(exc)):
                     self._stream_include_usage = False
                     try:
                         response = invoke(cache_mode, include_usage=False)
