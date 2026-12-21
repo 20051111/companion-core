@@ -267,21 +267,32 @@ def _day_kind_text(parts: dict) -> str:
     return "工作日"
 
 
-def date_line(desc: object) -> str:
-    """今日日期属性的单行客观摘要；无有效描述即空字符串。"""
-    try:
-        parts = _desc_parts(desc)
-    except Exception:
-        return ""
-    if parts is None:
-        return ""
+def _date_line(parts: dict, *, include_festival: bool = True) -> str:
+    """日期属性单行摘要；``include_festival=False`` 供已单独输出节日行的块去重。"""
     head = f"{parts['date']}"
     if parts["weekday_name"]:
         head += f" {parts['weekday_name']}"
     line = f"{head}，{_day_kind_text(parts)}"
     if parts["lunar_text"]:
         line += f"，农历{parts['lunar_text']}"
+    festival = parts["festival"]
+    if include_festival and festival and festival != parts["holiday_name"]:
+        line += f"，{festival}"
     return line
+
+
+def date_line(desc: object) -> str:
+    """今日日期属性的单行客观摘要；无有效描述即空字符串。
+
+    末尾带 ``almanac`` 真实算出的传统节日名（与法定节假日名重复时不重复拼）。
+    """
+    try:
+        parts = _desc_parts(desc)
+    except Exception:
+        return ""
+    if parts is None:
+        return ""
+    return _date_line(parts)
 
 
 # --------------------------------------------------------------------------- 事件落点归一
@@ -436,7 +447,9 @@ def passive_block(desc: object, occurrences: object = ()) -> str:
         lines = _passive_lines(parts, items)
         if not lines:
             return ""
-        return "\n".join([f"客观日历背景：{date_line(desc)}", *lines, PASSIVE_GUARD])
+        # 被动块自带独立的「今日为{festival}」行，头部摘要不再重复拼节日名。
+        header = _date_line(parts, include_festival=False)
+        return "\n".join([f"客观日历背景：{header}", *lines, PASSIVE_GUARD])
     except Exception:
         return ""
 
@@ -471,18 +484,22 @@ def on_demand_block(
 
         lines = [
             "客观日历信息（仅本轮临时参考，不沉淀进长期历史）：",
-            date_line(desc),
+            _date_line(parts, include_festival=False),
         ]
         if parts["holiday_nodes"]:
             node_facts = [_NODE_FACTS[node] for node in parts["holiday_nodes"] if node in _NODE_FACTS]
             if node_facts:
                 lines.append("假期节点：" + "；".join(node_facts))
+        festival = parts["festival"]
+        if festival and festival != parts["holiday_name"]:
+            lines.append(f"今日为{festival}")
         if shown:
             lines.append("近期安排：")
             lines.extend(_event_line(item) for item in shown)
         else:
             lines.append(f"未来 {horizon} 天内清单中暂无个人重大事件")
         lines.append(f"护栏：{ON_DEMAND_GUARD}；不得编造线下经历或未记录的事件。")
+        lines.append("本 Mod 不提供节气判定，节气请勿据本块推断")
         return "\n".join(lines)
     except Exception:
         return ""

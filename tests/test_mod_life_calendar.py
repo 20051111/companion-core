@@ -1224,3 +1224,67 @@ def test_runtime_data_stays_inside_the_mod_data_directory(host, tmp_path, monkey
     assert "modsdata" in names
     assert "memory" not in names
     assert "data" not in names
+
+
+# --------------------------------------------------------------------------- A-38 节气链路断头修复
+
+
+def _desc(date_text="2025-12-21", **overrides):
+    """纯字典日期描述（零 IO / 零时钟），供规则层纯函数直测。"""
+    desc = {
+        "date": date_text,
+        "weekday_name": "周日",
+        "day_kind": lc_almanac.DAY_KIND_WEEKEND,
+        "holiday_name": None,
+        "festival": None,
+        "holiday_nodes": (),
+        "lunar_text": "冬月初一",
+    }
+    desc.update(overrides)
+    return desc
+
+
+def test_date_line_renders_festival_when_present():
+    """date_line 末尾补渲传统节日（冬至不再被丢）。"""
+    line = lc_rules.date_line(_desc(festival="冬至"))
+    assert "2025-12-21" in line
+    assert line.endswith("，冬至")
+
+
+def test_date_line_omits_festival_when_absent_or_duplicated():
+    """无节日 / 与法定节假日名重复时，date_line 输出不含节日片段。"""
+    plain = lc_rules.date_line(_desc(date_text="2026-03-11", weekday_name="周三"))
+    assert "冬至" not in plain
+    duplicated = lc_rules.date_line(_desc(
+        date_text="2026-10-01",
+        weekday_name="周四",
+        day_kind=lc_almanac.DAY_KIND_HOLIDAY,
+        holiday_name="国庆节",
+        festival="国庆节",
+    ))
+    assert duplicated.count("国庆节") == 1
+
+
+def test_on_demand_block_renders_festival_and_solar_term_disclaimer():
+    """按需块补渲节日事实行，并携带节气免责行。"""
+    block = lc_rules.on_demand_block(_desc(festival="冬至"))
+    assert "今日为冬至" in block
+    assert "本 Mod 不提供节气判定，节气请勿据本块推断" in block
+    assert lc_rules.ON_DEMAND_GUARD in block
+    # 节日只在事实行出现一次，不与摘要行重复
+    assert block.count("冬至") == 1
+
+
+def test_on_demand_block_without_festival_still_carries_disclaimer():
+    block = lc_rules.on_demand_block(_desc(date_text="2026-03-11", weekday_name="周三"))
+    assert "今日为" not in block
+    assert "本 Mod 不提供节气判定，节气请勿据本块推断" in block
+
+
+def test_passive_block_keeps_single_festival_line_and_silent_on_plain_day():
+    """被动块保留独立「今日为{festival}」行；普通日仍返回空串。"""
+    block = lc_rules.passive_block(_desc(festival="冬至"))
+    assert "今日为冬至" in block
+    assert block.count("冬至") == 1
+    assert lc_rules.PASSIVE_GUARD in block
+    assert lc_rules.passive_block(_desc(date_text="2026-03-11", weekday_name="周三")) == ""
