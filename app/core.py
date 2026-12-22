@@ -18,6 +18,7 @@ from app.media import MediaLibrary, is_local_media_ref
 from app.rawlog import RawLog, RawLogError, RawMessage
 from app.retrieval import Hit, RetrievalError, Retriever
 from app.store import Store, StoreError
+from app.tool_search import default_search_executor, run_tool_search
 
 if TYPE_CHECKING:
     from app.mod_host import OutboundMessage
@@ -250,6 +251,10 @@ class CompanionCore:
         self._b6_think_truncated = 0
         self._turn_started: float | None = None
         self._turn_rich_items = 0
+        # K-06 工具调用式联网的本轮观测（只读，不参与任何判定）。
+        self._web_search_used = False
+        self._web_search_queries: tuple[str, ...] = ()
+        self._web_search_supported = True
 
     @property
     def media_library(self) -> MediaLibrary | None:
@@ -288,6 +293,9 @@ class CompanionCore:
         self._b6_l1_fallback = 0
         self._b6_think_truncated = 0
         self._turn_rich_items = max(0, int(rich_items))
+        self._web_search_used = False
+        self._web_search_queries = ()
+        self._web_search_supported = True
         logging_cfg = getattr(self.config, "logging", None)
         # The stopwatch is only armed while diagnostics are on, so a closed configuration
         # never calls the injected monotonic clock at all.
@@ -310,14 +318,14 @@ class CompanionCore:
         )
         fallback = self.fallback_client
         if not self.config.fallback.enabled or fallback is None:
-            return self.client.chat(**request)
+            return self._chat_main(request)
         if self.fallback_active:
             return fallback.chat(**request)
 
         if not self._fallback_threshold_reached():
             started = self._monotonic()
             try:
-                reply = self.client.chat(**request)
+                reply = self._chat_main(request)
             except LLMError:
                 self._consecutive_main_failures += 1
                 if not self._fallback_threshold_reached(started):
@@ -336,6 +344,28 @@ class CompanionCore:
                 # A terminal output failure must not change the model error contract.
                 logger.error("Fallback switch notice could not be displayed")
         return fallback.chat(**request)
+
+    def _chat_main(self, request: dict[str, Any]) -> str:
+        """主对话一次调用：开了联网开关就走工具调用式联网，否则走原来的 ``client.chat()``。
+
+        K-06：联网不再依赖各家网关的 ``web_search_options`` 等私有字段，而是把 ``web_search``
+        作为 function tool 交给模型，模型决定要不要搜，引擎自己执行并回灌。
+        开关关闭（默认）或客户端不支持工具时，行为与改动前逐字节一致。
+        """
+        models_cfg = getattr(self.config, "models", None)
+        if getattr(models_cfg, "main_chat_web_search", False) is not True:
+            return self.client.chat(**request)
+        result = run_tool_search(
+            self.client,
+            system_instruction=request["system_instruction"],
+            history=request["history"],
+            user_text=request["user_text"],
+            executor=default_search_executor,
+        )
+        self._web_search_used = result.used
+        self._web_search_queries = result.queries
+        self._web_search_supported = result.supported
+        return result.text
 
     def _chat_rich_fallback(self, ctx: BuiltContext, fallback: ChatClient) -> str:
         return fallback.chat(
@@ -472,6 +502,9 @@ class CompanionCore:
             "elapsed_ms": elapsed_ms,
             "rich_items": self._turn_rich_items,
             "web_search": bool(getattr(self.client, "web_search", False)),
+            "web_search_used": self._web_search_used,
+            "web_search_queries": list(self._web_search_queries),
+            "web_search_supported": self._web_search_supported,
             "b6_l1_tagged": self._b6_l1_tagged,
             "b6_l1_fallback": self._b6_l1_fallback,
             "b6_reasoning_seen": bool(getattr(self.client, "last_reasoning_seen", False)),

@@ -725,6 +725,73 @@ class OpenAICompatClient(_MainChatOptions):
             logger.debug("OpenAI reasoning_content: %s", reasoning)
         return self._require_text(getattr(message, "content", None))
 
+    # ------------------------------------------------------------------ tool calling
+    # 工具调用式联网（K-06）专用入口：与 chat()/chat_rich() 完全独立，不改动任何既有契约。
+    # 这里**故意不带** _web_search_kwargs()：联网改由模型主动调工具、引擎自己执行，
+    # 不再依赖各家网关的 web_search_options / web_search_preview 等私有字段。
+
+    def build_messages(
+        self, *, system_instruction: str, history: list[dict], user_text: str,
+    ) -> list[dict[str, Any]]:
+        """Plain-text message list for the tool-calling path (no media, no cache breakpoints)."""
+        return self._build_messages(
+            system_instruction, history, user_text, (), cache_breakpoints=False,
+        )
+
+    def complete(
+        self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None,
+    ) -> tuple[str, list[dict[str, str]]]:
+        """One non-streaming completion over raw messages; returns ``(text, tool_calls)``.
+
+        ``tool_calls`` is a normalised list of ``{"id", "name", "arguments"}`` (arguments is the
+        raw JSON string the model produced). An endpoint that ignores ``tools`` simply returns an
+        empty list, which the caller treats as "this model cannot call tools".
+        """
+        sdk = self._get_client()
+        options: dict[str, Any] = {}
+        remaining = _remaining_chat_seconds()
+        if remaining is not None:
+            if hasattr(sdk, "with_options"):
+                sdk = sdk.with_options(max_retries=0)
+            options["timeout"] = remaining
+        kwargs: dict[str, Any] = {}
+        extra_body: dict[str, Any] = {}
+        for part in (self._thinking_kwargs(), options):
+            for key, value in part.items():
+                if key == "extra_body" and isinstance(value, dict):
+                    extra_body.update(value)
+                else:
+                    kwargs[key] = value
+        if extra_body:
+            kwargs["extra_body"] = extra_body
+        if tools:
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = "auto"
+        try:
+            response = sdk.chat.completions.create(model=self.model, messages=messages, **kwargs)
+        except LLMError:
+            raise
+        except Exception as exc:
+            raise LLMError(f"openai-compat tool call failed: {exc}") from exc
+
+        self._last_usage = _extract_openai_usage(getattr(response, "usage", None))
+        choices = getattr(response, "choices", None) or []
+        message = getattr(choices[0], "message", None) if choices else None
+        if message is None:
+            return "", []
+        self._note_reasoning(getattr(message, "reasoning_content", None))
+        content = getattr(message, "content", None)
+        text = content if isinstance(content, str) else ""
+        calls: list[dict[str, str]] = []
+        for call in getattr(message, "tool_calls", None) or []:
+            function = getattr(call, "function", None)
+            calls.append({
+                "id": str(getattr(call, "id", "") or ""),
+                "name": str(getattr(function, "name", "") or ""),
+                "arguments": str(getattr(function, "arguments", "") or ""),
+            })
+        return text, calls
+
 
 _GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 

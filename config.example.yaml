@@ -40,7 +40,7 @@ models:
   embedding: Qwen/Qwen3-Embedding-0.6B # 本地 CPU，非量化 FP32 / 1024 维；兼容 fastembed 0.9.1，中文余弦区分度优于 e5-large
   main_chat_input: [image, audio] # 主模型声明的输入模态（image | audio）；空列表关闭全部直读；media.enabled=false 时无效
   main_chat_thinking_effort: low # 主对话 Thinking 档位：none（关闭思考，四层防泄露护栏整体旁路，走旧回复链路）| low | medium | high；非 none 时护栏由代码强制生效。仅作请求参数，严禁进提示词 / system_instruction；后台 Worker 始终显式关闭思考
-  main_chat_web_search: false # 主对话服务端联网搜索（仅 main_chat_protocol: openai 生效）：true 时按 main_chat_web_search_form 附带联网参数，由中转站代理 Gemini Grounding with Search。按次计费，关闭态请求体与旧版逐字节一致；google 协议忽略本项。开启后必须用「不联网就答不对」的问题实测
+  main_chat_web_search: false # K-06 主对话联网（仅 openai 协议生效）：true 时引擎挂 web_search function tool，由模型决定是否搜索、引擎自己执行并回灌结果——不依赖各家网关的 web_search_options / web_search_preview 等私有字段（那些在中转站可能被静默丢弃，模型会照记忆编造）。执行器读环境变量 COMPANION_SEARCH_PROVIDER=serper|tavily 与 COMPANION_SEARCH_API_KEY；未配置时如实回一句「本轮无实时数据」，绝不编造。客户端不支持工具时退回 main_chat_web_search_form 的服务端写法。按次计费；关闭态请求体与旧版逐字节一致
   main_chat_web_search_form: web_search_options # 联网参数写法：web_search_options（默认，已实测可用）| openai_tools（tools=[{type: web_search}]，实测被 openai-relay 等中转站静默丢弃：不报错、不搜索、可能照常计费）；仅 main_chat_web_search: true 时生效
   main_chat_thinking_budget: 0 # 可选主对话思考 token 上限（0 = 使用各档默认值 low:1024 / medium:4096 / high:8192；正整数如 384 可收紧思考长度，Google 协议生效）
   main_chat_adaptive_thinking: true # 智能思考分流：主对话开启 Thinking 时，对无召回/无硬事实/无媒体的极简短寒暄回合自动降级免思考，B6 四层护栏与静态头仍保持在位
