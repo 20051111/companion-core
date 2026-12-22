@@ -211,8 +211,8 @@ def test_episode_embedding_failure_rolls_back_other_routes_and_cursor(rig):
     assert rig.store.get_active_cursor_and_pending_floor()[0] == 0
 
 
-@pytest.mark.parametrize('backend,enable', [('agy_cli', False), ('openai', True)])
-def test_default_and_openai_keep_legacy_material_and_storage(rig, backend, enable):
+@pytest.mark.parametrize('backend,enable', [('agy_cli', False), ('openai', False)])
+def test_default_keeps_legacy_material_and_storage(rig, backend, enable):
     legacy = {key: value for key, value in EVENT.items() if key != 'route'}
     pager, client = rig.build([legacy], backend=backend, enable=enable)
     before = rig.raw.path.read_bytes()
@@ -225,6 +225,16 @@ def test_default_and_openai_keep_legacy_material_and_storage(rig, backend, enabl
     record, = _archive(result)['facts']
     assert 'route' not in record and record['inserted_id'] == identifier
     assert rig.user.read_bytes() == b'[Current_Context]\n'
+
+
+@pytest.mark.parametrize('backend', ['agy_cli', 'openai'])
+def test_both_backends_enforce_the_v8_contract_when_enabled(rig, backend):
+    """2026-12-22：agy 与 API 通道等价——c7 开启时旧材料（无 route）一律 defer，不落库。"""
+    legacy = {key: value for key, value in EVENT.items() if key != 'route'}
+    pager, _client = rig.build([legacy], backend=backend, enable=True)
+    result = pager.evict(force=True)
+    assert result.reason == 'deferred'
+    assert rig.store.count() == 0
 
 
 def test_evict_result_and_format_evict_report_c7_hard_fact_and_profile_counts(rig):

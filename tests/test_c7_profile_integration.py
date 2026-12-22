@@ -52,6 +52,13 @@ def assemble(tmp_path, example_yaml_path, monkeypatch):
         yield build, store, raw, user
 
 
+def test_openai_backend_with_c7_enabled_is_no_longer_closed(assemble):
+    """2026-12-22：API 通道与 agy 等价，c7 开启时同样装配画像结算（不再是关闭态）。"""
+    build, _store, _raw, _user = assemble
+    pager, _commit = build(backend='openai', enabled=True)
+    assert pager._commit_memory is not None
+
+
 @pytest.mark.parametrize('adapter', [cli_chat, qq_bot], ids=['cli', 'qq'])
 def test_mixed_eviction_settles_without_pending_archive_or_network(assemble, monkeypatch, adapter):
     build, store, raw, user = assemble
@@ -91,7 +98,7 @@ def test_mixed_eviction_settles_without_pending_archive_or_network(assemble, mon
     assert user.read_bytes() == original + '- 早睡\n'.encode()
 
 
-@pytest.mark.parametrize('backend, enabled', [('agy_cli', False), ('openai', True)])
+@pytest.mark.parametrize('backend, enabled', [('agy_cli', False), ('openai', False)])
 def test_closed_poll_has_no_profile_side_effects(assemble, backend, enabled):
     build, store, _, user = assemble
     original = user.read_bytes()

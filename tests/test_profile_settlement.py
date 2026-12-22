@@ -89,18 +89,24 @@ def env(tmp_path, monkeypatch):
         yield SimpleNamespace(user=user, git=git, clock=clock, poll=poll, enqueue=enqueue, queue=queue)
 
 
-def test_default_and_openai_skip_before_clock_or_storage(tmp_path):
+def test_default_skips_and_both_backends_reach_the_window_check(tmp_path):
     def unexpected():
         pytest.fail("disabled settlement invoked callback")
 
     cfg = SimpleNamespace(
         purify_backend=SimpleNamespace(kind="agy_cli"),
         paths=SimpleNamespace(memory_dir=tmp_path, db_path=tmp_path / "queue.db"),
+        timezone="Asia/Shanghai",
     )
+    # c7 关闭：两条后端都在读时钟之前短路。
     assert settle_profiles(cfg, commit_memory=unexpected, clock=unexpected).status == "disabled"
-    cfg.c7_enabled = True
     cfg.purify_backend.kind = "openai"
     assert settle_profiles(cfg, commit_memory=unexpected, clock=unexpected).status == "disabled"
+    # c7 开启：agy 与 API 通道等价，都会走到时段判断（epoch 0 在上海是 08:00，窗口外）。
+    cfg.c7_enabled = True
+    assert settle_profiles(cfg, commit_memory=unexpected, clock=lambda: 0.0).status == "outside_window"
+    cfg.purify_backend.kind = "agy_cli"
+    assert settle_profiles(cfg, commit_memory=unexpected, clock=lambda: 0.0).status == "outside_window"
     assert not cfg.paths.db_path.exists()
 
 

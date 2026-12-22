@@ -190,6 +190,24 @@ PURIFY_V8_JSON_SCHEMA: dict = _v8_object(
 )
 
 
+def purify_v8_api_schema() -> dict:
+    """v8 契约在 **API 提纯通道** 使用的提示词 Schema。
+
+    与 :data:`PURIFY_V8_JSON_SCHEMA` 的唯一差别是去掉 ``oneOf``：严格子集校验器
+    （:func:`app.agy_schema.validate_agy_schema`）不接受该关键字，而各家 ``response_format``
+    对它的支持也不一致。分支级字段约束**不靠**这份提示词 Schema，而是由
+    :func:`validate_purify_v8_batch` 统一强制——两条提纯通道的硬约束因此完全相同。
+    """
+    def strip(node):
+        if isinstance(node, dict):
+            return {key: strip(value) for key, value in node.items() if key != "oneOf"}
+        if isinstance(node, list):
+            return [strip(value) for value in node]
+        return node
+
+    return strip(PURIFY_V8_JSON_SCHEMA)
+
+
 def _check_v8_field(value: object, spec: dict, path: str) -> None:
     """Check the scalar and aliases constraints used by this contract only."""
     kind = {str: "string", int: "integer", list: "array", type(None): "null"}.get(type(value))

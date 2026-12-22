@@ -17,9 +17,16 @@ ACTIVE_LIMIT = 50
 
 
 def v8_enabled(config: Any) -> bool:
+    """v8 三项分流契约是否生效。
+
+    agy CLI 与 OpenAI 兼容通道是**等价的提纯后端**（2026-12-22 用户拍板）：两者都提供 v8
+    所需的结构化输出硬约束——agy 走 json_schema 任务卡，API 通道走
+    ``_StructuredBackgroundClient``（提示词内嵌同一份 JSON Schema + 严格 JSON 解析 + 结果槽类型校验）。
+    API 通道反而是更标准的后台提纯方式，因此不再按后端种类区分。
+    """
     backend = getattr(config, 'purify_backend', None)
     return (getattr(config, 'c7_enabled', C7_ENABLED) is True
-            and getattr(backend, 'kind', None) == 'agy_cli')
+            and getattr(backend, 'kind', None) in ('agy_cli', 'openai'))
 
 
 @dataclass(frozen=True)

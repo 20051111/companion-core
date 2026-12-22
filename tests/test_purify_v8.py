@@ -26,16 +26,21 @@ def parse(items, ids=frozenset({'a'})):
     return v8.parse_batch(items, active_ids=ids, source_msg_ids=[12, 13], validate_episode=legacy)
 
 
-def test_opt_in_only_for_agy(monkeypatch):
+def test_opt_in_for_both_backends(monkeypatch):
     config = SimpleNamespace(purify_backend=SimpleNamespace(kind='agy_cli'))
     assert not v8.v8_enabled(config)
     config.c7_enabled = True
     assert v8.v8_enabled(config)
+    # 2026-12-22 用户拍板：API 通道与 agy 是等价的提纯后端，同样启用 v8 契约。
     config.purify_backend.kind = 'openai'
+    assert v8.v8_enabled(config)
+    # 未知后端仍然关闭。
+    config.purify_backend.kind = 'unknown_backend'
     assert not v8.v8_enabled(config)
     del config.c7_enabled
     monkeypatch.setattr(v8, 'C7_ENABLED', True)
-    assert not v8.v8_enabled(config)
+    config.purify_backend.kind = 'openai'
+    assert v8.v8_enabled(config)
     config.purify_backend.kind = 'agy_cli'
     assert v8.v8_enabled(config)
 

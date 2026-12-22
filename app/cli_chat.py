@@ -38,7 +38,7 @@ from app.embedder import (
 from app.hard_facts import HardFact, HardFactStore
 from app.llm import (
     AgyCliClient, ChatClient, GeminiClient, LLMError, OpenAICompatClient,
-    background_openai_kwargs, build_fallback_client,
+    background_openai_kwargs, build_background_openai_client, build_fallback_client,
 )
 from app.media import MediaLibrary
 from app.media_descriptions import MediaDescriptionLog
@@ -55,6 +55,7 @@ from app.commands import CommandRegistry, build_default_registry as _build_defau
 from app.snapshot import SnapshotError, SnapshotMetadata, SnapshotService, load_snapshot_config
 from app.prompts import (
     PURIFY_AGY_TAIL, PURIFY_INSTRUCTION, PURIFY_V8_AGY_TAIL, PURIFY_V8_INSTRUCTION, PURIFY_V8_JSON_SCHEMA,
+    purify_v8_api_schema,
 )
 from app.purify_v8 import v8_enabled
 
@@ -81,8 +82,8 @@ def _alert(message: str) -> None:
 def _purify_instruction_for(config) -> str:
     """The purify instruction actually in use.
 
-    C7: v8 is opt-in and agy-only, so the closed state (and every OpenAI purify backend)
-    keeps returning the legacy instruction object unchanged.
+    C7: v8 is opt-in; both backends (agy_cli / openai) are equivalent, so the closed state
+    (c7_enabled off) keeps returning the legacy instruction object unchanged.
     """
     return PURIFY_V8_INSTRUCTION if v8_enabled(config) else PURIFY_INSTRUCTION
 
@@ -293,7 +294,14 @@ def build_core(
                 tail=PURIFY_AGY_TAIL,
             )
     else:  # Explicitly configured "openai" backend, not a fallback.
-        purify_client = OpenAICompatClient(**background_openai_kwargs(cfg))
+        if purify_v8:
+            # 与 agy 等价的硬约束：同一份 v8 契约（API 通道用去掉 oneOf 的提示词 Schema，
+            # 分支级约束同样由 validate_purify_v8_batch 强制）+ 结果槽校验（result_key=facts）。
+            purify_client = build_background_openai_client(
+                cfg, json_schema=purify_v8_api_schema(), tail=PURIFY_V8_AGY_TAIL, result_key="facts",
+            )
+        else:
+            purify_client = OpenAICompatClient(**background_openai_kwargs(cfg))
     fallback_client = build_fallback_client(cfg)
     if embedder is None:
         embedder = build_embedder(cfg)

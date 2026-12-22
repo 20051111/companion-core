@@ -27,7 +27,7 @@ def assemble(tmp_path, monkeypatch):
     clock = Mock(return_value=NOW)
     monkeypatch.setattr(cli_chat, "_now", clock)
     for name in ("_default_client_factory", "build_fallback_client", "AgyCliClient",
-                 "OpenAICompatClient", "MemoryPager", "Retriever"):
+                 "OpenAICompatClient", "build_background_openai_client", "MemoryPager", "Retriever"):
         monkeypatch.setattr(cli_chat, name, lambda *a, **kw: SimpleNamespace())
     cores = []
 
