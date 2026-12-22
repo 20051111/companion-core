@@ -184,6 +184,7 @@ def run_tool_search(
             })
             continue
         argument = parse_argument(call.get("arguments"), "query" if name == "web_search" else "url")
+        logger.info("tool_search: %s(%s)", name, argument)
         try:
             payload = runner(argument)
         except Exception as exc:  # 执行器失败必须可读，绝不能让模型以为搜到了
