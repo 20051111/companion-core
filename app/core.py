@@ -18,7 +18,7 @@ from app.media import MediaLibrary, is_local_media_ref
 from app.rawlog import RawLog, RawLogError, RawMessage
 from app.retrieval import Hit, RetrievalError, Retriever
 from app.store import Store, StoreError
-from app.tool_search import default_search_executor, run_tool_search
+from app.tool_search import default_fetch_executor, default_search_executor, run_tool_search
 
 if TYPE_CHECKING:
     from app.mod_host import OutboundMessage
@@ -361,6 +361,7 @@ class CompanionCore:
             history=request["history"],
             user_text=request["user_text"],
             executor=default_search_executor,
+            fetch_executor=default_fetch_executor,
         )
         self._web_search_used = result.used
         self._web_search_queries = result.queries

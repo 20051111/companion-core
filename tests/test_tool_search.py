@@ -8,6 +8,7 @@ import pytest
 
 from app import net_explore, tool_search
 from app.tool_search import (
+    FETCH_URL_TOOL,
     WEB_SEARCH_TOOL,
     default_search_executor,
     parse_query,
@@ -77,7 +78,7 @@ def test_model_without_tool_call_returns_its_reply_untouched():
     )
     assert result.text == "直接回答"
     assert result.used is False and result.supported is True and result.queries == ()
-    assert client.calls[0]["tools"] == [WEB_SEARCH_TOOL]
+    assert client.calls[0]["tools"] == [WEB_SEARCH_TOOL, FETCH_URL_TOOL]
 
 
 def test_tool_call_executes_search_and_feeds_result_back():
@@ -137,7 +138,7 @@ def test_executor_failure_never_looks_like_a_successful_search():
     )
     assert result.used is True
     tool_msg = next(m for m in client.calls[1]["messages"] if m["role"] == "tool")
-    assert "搜索失败" in tool_msg["content"]
+    assert "工具执行失败" in tool_msg["content"]
 
 
 def test_client_without_tool_support_falls_back_to_plain_chat():
@@ -209,3 +210,42 @@ def test_result_payload_is_truncated(monkeypatch):
         },
     )
     assert len(default_search_executor("q")) == tool_search.MAX_RESULT_CHARS
+
+
+def test_fetch_url_tool_uses_the_guarded_fetch_executor():
+    client = _FakeClient([
+        ("", [{"id": "c1", "name": "fetch_url", "arguments": '{"url": "https://example.com/"}'}]),
+        ("页面写着 Example Domain", []),
+    ])
+    seen: list[str] = []
+
+    def fetch(url: str) -> str:
+        seen.append(url)
+        return "Example Domain"
+
+    result = run_tool_search(
+        client, system_instruction="S", history=[], user_text="看看这个页面",
+        executor=lambda q: pytest.fail("search executor must not run"),
+        fetch_executor=fetch,
+    )
+    assert seen == ["https://example.com/"]
+    assert result.used is True and result.queries == ()
+    assert result.text == "页面写着 Example Domain"
+    tool_msg = next(m for m in client.calls[1]["messages"] if m["role"] == "tool")
+    assert tool_msg["tool_call_id"] == "c1" and "Example Domain" in tool_msg["content"]
+
+
+def test_default_fetch_executor_reads_public_page_and_blocks_private(monkeypatch):
+    from app import net_explore
+
+    monkeypatch.setattr(net_explore, "fetch_url_body", lambda url, **kw: "正文内容")
+    assert "正文内容" in tool_search.default_fetch_executor("https://example.com/")
+
+    monkeypatch.setattr(net_explore, "fetch_url_body", lambda url, **kw: "")
+    assert "无法获取该页面内容" in tool_search.default_fetch_executor("http://127.0.0.1/")
+    assert "网址为空" in tool_search.default_fetch_executor("   ")
+
+
+def test_parse_argument_reads_named_field():
+    assert tool_search.parse_argument('{"url": "https://x"}', "url") == "https://x"
+    assert tool_search.parse_argument('{"query": "q"}', "url") == ""

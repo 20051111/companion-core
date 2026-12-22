@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "WEB_SEARCH_TOOL",
+    "FETCH_URL_TOOL",
     "MAX_RESULT_CHARS",
     "MAX_RESULTS",
     "UNAVAILABLE_NOTE",
@@ -42,6 +43,8 @@ __all__ = [
     "parse_query",
     "run_tool_search",
     "default_search_executor",
+    "default_fetch_executor",
+    "parse_argument",
 ]
 
 #: 交给模型的工具定义（普通 function tool，任何支持 tools 的端点都认）。
@@ -59,6 +62,23 @@ WEB_SEARCH_TOOL: dict[str, Any] = {
                 "query": {"type": "string", "description": "搜索关键词"},
             },
             "required": ["query"],
+        },
+    },
+}
+
+#: 读任意公开 URL 正文的工具（零凭据，复用引擎受控抓取）——模型知道 URL 时直接用它，不必经搜索引擎。
+FETCH_URL_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "fetch_url",
+        "description": (
+            "读取一个公开网页（http/https）的正文内容。已知具体网址时优先用它，"
+            "例如汇率官网、新闻页、文档页；不要用来读内网或本机地址。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {"url": {"type": "string", "description": "完整网址，含 http:// 或 https://"}},
+            "required": ["url"],
         },
     },
 }
@@ -89,8 +109,8 @@ class ToolSearchResult:
     queries: tuple[str, ...] = ()
 
 
-def parse_query(arguments: Any) -> str:
-    """从模型给的 ``arguments``（JSON 字符串或 dict）里取 ``query``；取不到返回空串。"""
+def parse_argument(arguments: Any, name: str) -> str:
+    """从模型给的 ``arguments``（JSON 字符串或 dict）里取指定字段；取不到返回空串。"""
     payload: Any = arguments
     if isinstance(arguments, str):
         try:
@@ -99,8 +119,8 @@ def parse_query(arguments: Any) -> str:
             return ""
     if not isinstance(payload, dict):
         return ""
-    query = payload.get("query")
-    return query.strip() if isinstance(query, str) else ""
+    value = payload.get(name)
+    return value.strip() if isinstance(value, str) else ""
 
 
 def run_tool_search(
@@ -110,8 +130,12 @@ def run_tool_search(
     history: list[dict],
     user_text: str,
     executor: SearchExecutor,
+    fetch_executor: SearchExecutor | None = None,
 ) -> ToolSearchResult:
-    """挂 ``web_search`` 工具跑一轮；模型不调工具就原样返回它的回复。
+    """挂 ``web_search`` + ``fetch_url`` 两个工具跑一轮；模型不调工具就原样返回它的回复。
+
+    * ``web_search`` 走 ``executor``（需要搜索服务）；
+    * ``fetch_url`` 走 ``fetch_executor``（缺省用引擎受控抓取，**零凭据**）。
 
     客户端不支持工具（没有 ``build_messages`` / ``complete``）时退回普通 ``chat()``，
     并标记 ``supported=False``——调用方据此知道「这轮没有联网能力」。
@@ -127,7 +151,7 @@ def run_tool_search(
     messages = list(build(
         system_instruction=system_instruction, history=history, user_text=user_text,
     ))
-    text, calls = complete(messages, tools=[WEB_SEARCH_TOOL])
+    text, calls = complete(messages, tools=[WEB_SEARCH_TOOL, FETCH_URL_TOOL])
     if not calls:
         return ToolSearchResult(text=text, used=False, supported=True)
 
@@ -147,18 +171,24 @@ def run_tool_search(
     queries: list[str] = []
     for call in calls:
         call_id = call.get("id") or ""
-        if call.get("name") != "web_search":
+        name = call.get("name")
+        if name == "web_search":
+            query = parse_query(call.get("arguments"))
+            queries.append(query)
+            runner = executor
+        elif name == "fetch_url" and fetch_executor is not None:
+            runner = fetch_executor
+        else:
             messages.append({
                 "role": "tool", "tool_call_id": call_id, "content": "不支持的工具，本轮忽略。",
             })
             continue
-        query = parse_query(call.get("arguments"))
-        queries.append(query)
+        argument = parse_argument(call.get("arguments"), "query" if name == "web_search" else "url")
         try:
-            payload = executor(query)
+            payload = runner(argument)
         except Exception as exc:  # 执行器失败必须可读，绝不能让模型以为搜到了
-            logger.warning("web_search executor failed (%s)", type(exc).__name__)
-            payload = "搜索失败，本轮无法获取实时数据，请如实告知用户。"
+            logger.warning("%s executor failed (%s)", name, type(exc).__name__)
+            payload = "工具执行失败，本轮无法获取该数据，请如实告知用户。"
         messages.append({
             "role": "tool",
             "tool_call_id": call_id,
@@ -262,4 +292,29 @@ def default_search_executor(query: str, *, timeout_seconds: float = 20.0) -> str
         return "搜索服务调用失败，本轮无法获取实时数据，请如实告知用户。"
     if not body.strip():
         return "搜索未返回可用结果，本轮无法获取实时数据，请如实告知用户。"
+    return body.strip()[:MAX_RESULT_CHARS]
+
+
+def parse_query(arguments: Any) -> str:
+    """兼容旧名：取 ``query``。"""
+    return parse_argument(arguments, "query")
+
+
+def default_fetch_executor(url: str, *, timeout_seconds: float = 20.0) -> str:
+    """默认 ``fetch_url`` 执行器：走引擎受控只读抓取（零凭据、零新依赖）。
+
+    复用 :func:`app.net_explore.fetch_url_body`——内网 / 环回 / 链路本地主机一律拦截、
+    重定向受限、正文由引擎自己抽取；抓不到就回一句可读说明，让模型如实告知用户。
+    """
+    if not url.strip():
+        return "（网址为空，未执行抓取）"
+    from app.net_explore import fetch_url_body
+
+    try:
+        body = fetch_url_body(url, timeout_seconds=timeout_seconds)
+    except Exception as exc:  # fetch_url_body 本身不抛，这里只兜底
+        logger.warning("fetch_url failed (%s)", type(exc).__name__)
+        return "抓取失败，本轮无法获取该页面内容，请如实告知用户。"
+    if not body or not body.strip():
+        return "抓取失败或目标不可读（可能是内网 / 本机地址、非 HTTP(S) 或被拦截），本轮无法获取该页面内容，请如实告知用户。"
     return body.strip()[:MAX_RESULT_CHARS]
