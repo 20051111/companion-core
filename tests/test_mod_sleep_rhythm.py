@@ -1558,3 +1558,40 @@ def test_clinginess_modulation_reaches_the_engine_cooldown(host):
     assert sr_engine.effective_cooldown_minutes(PARAMS, clinginess=close) > base
     assert sr_engine.effective_cooldown_minutes(PARAMS, clinginess=reserved) < base
     assert sr_engine.effective_cooldown_minutes(PARAMS) == base
+
+
+def test_awake_after_planned_wake_does_not_bounce_back_to_sleeping():
+    """回归：醒来后至正午切周期前，不得因昨晚已过 hard_limit 反复打回 SLEEPING。"""
+    plan = WORKDAY_PLAN
+    state = sr_state.adopt_plan(sr_state.State(state=sr_engine.SLEEPING, state_since=plan.hard_limit), plan)
+
+    # 到点醒来（无积压直接转 AWAKE）
+    woke = sr_engine.advance(state, PARAMS, plan.planned_wake + 1)
+    assert woke.state.state == sr_engine.AWAKE
+    assert [name for name, _ in woke.events] == [sr_engine.EVENT_WOKE_UP]
+
+    # 醒来后至正午前的多次推进（无论刚刚聊过还是空窗 2 小时）都必须保持 AWAKE，不发入睡事件、不改写晚睡偏移
+    after_chat = woke.state
+    for offset in (60, 1800, 3 * 3600):
+        now = plan.planned_wake + offset
+        decision = sr_engine.advance(after_chat, PARAMS, now, last_message_at=now - 10)
+        assert decision.state.state == sr_engine.AWAKE
+        assert decision.events == ()
+        assert decision.state.last_night_late_minutes == 0
+        idle_decision = sr_engine.advance(after_chat, PARAMS, now, last_message_at=now - 7200)
+        assert idle_decision.state.state == sr_engine.AWAKE
+        assert idle_decision.events == ()
+        assert idle_decision.state.last_night_late_minutes == 0
+        after_chat = decision.state
+
+
+def test_winding_down_after_planned_wake_recovers_to_awake():
+    """回归：若在已过 planned_wake 的同周期内处于 WINDING_DOWN，应恢复为 AWAKE 而非打入 SLEEPING。"""
+    plan = WORKDAY_PLAN
+    state = sr_state.adopt_plan(
+        sr_state.State(state=sr_engine.WINDING_DOWN, state_since=plan.wind_down_start),
+        plan,
+    )
+    decision = sr_engine.advance(state, PARAMS, plan.planned_wake + 60, last_message_at=plan.planned_wake)
+    assert decision.state.state == sr_engine.AWAKE
+    assert decision.events == ()

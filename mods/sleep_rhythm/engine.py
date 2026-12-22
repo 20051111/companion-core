@@ -532,6 +532,8 @@ def advance(state: object, params: object, now: object = None, *,
         wake_until = _manual_wake_until(current)
         if 0.0 < wake_until <= stamp:
             current = _replace_state(current, manual_wake_until=0.0)
+        planned_wake = float(getattr(plan, "planned_wake", 0.0) or 0.0)
+        past_wake = planned_wake > 0.0 and stamp >= planned_wake
 
         # 手动补课可能早于首次计划采样；重采样不能重复广播醒来或重发在途请求。
         if resampled and (name == SLEEPING or (name == WAKING_UP and not wake_until)):
@@ -541,7 +543,7 @@ def advance(state: object, params: object, now: object = None, *,
             force_wake = True
         elif name == SLEEPING:
             # 严格不破窗：只有到点才离开，普通聊天内容永远不会走到这里。
-            if stamp >= float(getattr(plan, "planned_wake", 0.0) or 0.0):
+            if past_wake:
                 target = WAKING_UP
                 reason = REASON_WAKE
         elif name == WAKING_UP:
@@ -549,8 +551,9 @@ def advance(state: object, params: object, now: object = None, *,
             if since and stamp - since >= CATCHUP_STALE_SECONDS:
                 target = AWAKE  # 补课回报迟迟不到：回落 AWAKE，积压由宿主搭便车处理
         elif name == AWAKE:
+            # 本周期已过起床时间后不再自动回睡，直到正午切入新周期（防止醒来→正午硬乒乓循环）。
             # 宽限内仍更新积压水位，截止时立即按原计划裁决硬上限、空窗与道别。
-            if stamp >= wake_until and stamp >= float(getattr(plan, "wind_down_start", 0.0) or 0.0):
+            if not past_wake and stamp >= wake_until and stamp >= float(getattr(plan, "wind_down_start", 0.0) or 0.0):
                 ready, idle_reason = _idle_ready(params, stamp, last_message_at,
                                                  clinginess=clinginess,
                                                  bilateral_farewell=bilateral_farewell)
@@ -561,7 +564,9 @@ def advance(state: object, params: object, now: object = None, *,
                 else:
                     target = WINDING_DOWN
         else:  # WINDING_DOWN
-            if stamp >= float(getattr(plan, "hard_limit", 0.0) or 0.0):
+            if past_wake:
+                target = AWAKE
+            elif stamp >= float(getattr(plan, "hard_limit", 0.0) or 0.0):
                 # 裁决 1：作息硬上限 > 情绪粘滞（硬上限判定恒优先于冷却判定）。
                 target, reason = SLEEPING, REASON_HARD_LIMIT
             else:

@@ -497,6 +497,29 @@ def test_sleep_event_triggers_immediately_while_unrelated_event_is_inert(wired_m
     assert env.peer.events[0][1]["trigger"] == "sleep_rhythm"
 
 
+def test_sleep_event_deduplicates_across_minutes_by_cycle_id(wired_mod, monkeypatch):
+    env = wired_mod
+    clock = [NOW]
+    monkeypatch.setattr(env.mod, "_now", lambda: clock[0])
+    env.view.messages = _turn(1, 2, NOW)
+
+    env.mod.on_event("on_entering_sleep", {"cycle_id": "2026-12-21"})
+    assert len(env.queue.jobs) == 1
+    env.queue.run_next()
+    assert len(env.factory.calls) == 1
+
+    # 跨分钟（甚至跨小时）再次收到同周期入睡事件，也不得重复触发反刍。
+    clock[0] = NOW + 120
+    env.view.messages = _turn(3, 4, clock[0])
+    env.mod.on_event("on_entering_sleep", {"cycle_id": "2026-12-21"})
+    assert env.queue.jobs == []
+    assert len(env.factory.calls) == 1
+
+    # 新周期的入睡事件正常触发。
+    env.mod.on_event("on_entering_sleep", {"cycle_id": "2026-12-22"})
+    assert len(env.queue.jobs) == 1
+
+
 def test_digest_command_registration_status_and_force_run(wired_mod, caplog):
     env = wired_mod
     from app.command_names import RESERVED_COMMAND_NAMES

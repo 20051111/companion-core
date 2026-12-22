@@ -391,8 +391,12 @@ def on_event(name: object, payload: object) -> None:
         runtime = _runtime
         if runtime is None:
             return
-        stamp = time.localtime(_now())
-        key = f"sleep:{stamp.tm_year}:{stamp.tm_yday}:{stamp.tm_hour}:{stamp.tm_min}"
+        cycle = payload.get("cycle_id") if isinstance(payload, dict) else None
+        if isinstance(cycle, str) and cycle.strip():
+            key = f"sleep:{cycle.strip()}"
+        else:
+            stamp = time.localtime(_now())
+            key = f"sleep:{stamp.tm_year}:{stamp.tm_yday}"
         if runtime.last_attempt_key == key:
             return
         if runtime.request(trigger="sleep_rhythm"):
