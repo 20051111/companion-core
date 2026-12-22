@@ -72,8 +72,10 @@ FETCH_URL_TOOL: dict[str, Any] = {
     "function": {
         "name": "fetch_url",
         "description": (
-            "读取一个公开网页（http/https）的正文内容。已知具体网址时优先用它，"
-            "例如汇率官网、新闻页、文档页；不要用来读内网或本机地址。"
+            "读取一个公开网页（http/https）的正文内容。已知具体网址时优先用它。"
+            "优先选**结构化或静态**的数据源（JSON API、官网数据表），"
+            "JS 渲染的站点（如 xe.com 的换算页）通常抓不到正文；"
+            "抓取失败时可以换一个数据源再试。不要用来读内网或本机地址。"
         ),
         "parameters": {
             "type": "object",
@@ -92,9 +94,10 @@ MAX_RESULTS = 5
 #: 未配置搜索服务时回灌给模型的固定说明（宁可说没有，也不喂垃圾结果让模型编造）。
 UNAVAILABLE_NOTE = (
     "未配置搜索服务（环境变量 COMPANION_SEARCH_PROVIDER / COMPANION_SEARCH_API_KEY）。"
-    "如果你知道可能含有该数据的公开网页，请改用 fetch_url 直接读取该页面"
-    "（例如汇率可试 https://www.xe.com/currencyconverter/convert/?Amount=1&From=GBP&To=CNY ，"
-    "或 https://www.baidu.com/s?wd=<关键词>）。"
+    "请改用 fetch_url 直接读取**结构化或静态**的公开数据源——"
+    "汇率类可试 https://api.frankfurter.app/latest?from=GBP&to=CNY 、"
+    "https://open.er-api.com/v6/latest/GBP 或中国银行外汇牌价 https://www.boc.cn/sourcedb/whpj/ ；"
+    "其它主题同理：优先 JSON API 或官网数据表，避开 JS 渲染页面。"
     "仍然拿不到就如实告知用户本轮无法获取实时数据，不要凭记忆编造。"
 )
 
@@ -135,7 +138,7 @@ def run_tool_search(
     user_text: str,
     executor: SearchExecutor,
     fetch_executor: SearchExecutor | None = None,
-    max_rounds: int = 2,
+    max_rounds: int = 3,
 ) -> ToolSearchResult:
     """挂 ``web_search`` + ``fetch_url`` 跑最多 ``max_rounds`` 轮；模型不调工具就原样返回它的回复。
 
