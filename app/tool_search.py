@@ -30,20 +30,32 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from app.web_tools import (
+    EXTRA_TOOLS,
+    default_encyclopedia_executor,
+    default_news_executor,
+    default_stock_executor,
+)
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "WEB_SEARCH_TOOL",
     "FETCH_URL_TOOL",
+    "EXCHANGE_RATE_TOOL",
+    "WEATHER_TOOL",
     "MAX_RESULT_CHARS",
     "MAX_RESULTS",
     "UNAVAILABLE_NOTE",
     "ToolSearchResult",
     "SearchExecutor",
+    "search_configured",
     "parse_query",
     "run_tool_search",
     "default_search_executor",
     "default_fetch_executor",
+    "default_exchange_rate_executor",
+    "default_weather_executor",
     "parse_argument",
 ]
 
@@ -85,6 +97,45 @@ FETCH_URL_TOOL: dict[str, Any] = {
     },
 }
 
+#: 实时汇率查询工具（零凭据 JSON API：优先 frankfurter.app，回退 open.er-api.com）。
+EXCHANGE_RATE_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "get_exchange_rate",
+        "description": (
+            "查询两种货币之间的最新参考汇率（零凭据官方公开 JSON 接口，无需网页搜索）。"
+            "用户问汇率、换算（如英镑兑人民币、美元兑日元）时优先直接调用。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "base": {"type": "string", "description": "基准货币三位 ISO 代码，例如 GBP、USD、EUR、JPY、CNY"},
+                "target": {"type": "string", "description": "目标货币三位 ISO 代码，例如 CNY、USD、EUR"},
+            },
+            "required": ["base", "target"],
+        },
+    },
+}
+
+#: 实时天气查询工具（零凭据 JSON API：Open-Meteo Geocoding + Forecast）。
+WEATHER_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": (
+            "查询指定城市的当前实时天气（温度、体感、湿度、风速、天气状况；零凭据公开 JSON 接口，无需网页搜索）。"
+            "用户问某地天气、气温、下不下雨时优先直接调用。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "description": "城市名称，例如 北京、上海、London、Tokyo"},
+            },
+            "required": ["city"],
+        },
+    },
+}
+
 #: 回灌给模型的单次搜索结果字符上限（控制 token）。
 MAX_RESULT_CHARS = 3000
 
@@ -93,13 +144,32 @@ MAX_RESULTS = 5
 
 #: 未配置搜索服务时回灌给模型的固定说明（宁可说没有，也不喂垃圾结果让模型编造）。
 UNAVAILABLE_NOTE = (
-    "未配置搜索服务（环境变量 COMPANION_SEARCH_PROVIDER / COMPANION_SEARCH_API_KEY）。"
-    "请改用 fetch_url 直接读取**结构化或静态**的公开数据源——"
-    "汇率类可试 https://api.frankfurter.app/latest?from=GBP&to=CNY 、"
-    "https://open.er-api.com/v6/latest/GBP 或中国银行外汇牌价 https://www.boc.cn/sourcedb/whpj/ ；"
-    "其它主题同理：优先 JSON API 或官网数据表，避开 JS 渲染页面。"
-    "仍然拿不到就如实告知用户本轮无法获取实时数据，不要凭记忆编造。"
+    "未配置通用搜索服务（环境变量 COMPANION_SEARCH_PROVIDER / COMPANION_SEARCH_API_KEY）。"
+    "若要查询汇率请用 get_exchange_rate，查询天气请用 get_weather，读取已知网址请用 fetch_url；"
+    "其它实时信息本轮无法检索，请如实告知用户，不要凭记忆编造。"
 )
+
+_WMO_WEATHER_CODES: dict[int, str] = {
+    0: "晴",
+    1: "大部晴朗",
+    2: "多云",
+    3: "阴",
+    45: "雾",
+    48: "雾凇",
+    51: "毛毛雨（弱）",
+    53: "毛毛雨（中）",
+    55: "毛毛雨（强）",
+    61: "小雨",
+    63: "中雨",
+    65: "大雨",
+    71: "小雪",
+    73: "中雪",
+    75: "大雪",
+    80: "阵雨（弱）",
+    81: "阵雨（中）",
+    82: "强阵雨",
+    95: "雷暴",
+}
 
 #: 搜索执行器：入参 query，返回可直接回灌给模型的文本。
 SearchExecutor = Callable[[str], str]
@@ -130,6 +200,13 @@ def parse_argument(arguments: Any, name: str) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def search_configured() -> bool:
+    """是否已配置通用搜索服务（serper / tavily + API Key）。"""
+    provider = os.environ.get("COMPANION_SEARCH_PROVIDER", "").strip().lower()
+    api_key = os.environ.get("COMPANION_SEARCH_API_KEY", "").strip()
+    return provider in ("serper", "tavily") and bool(api_key)
+
+
 def run_tool_search(
     client: Any,
     *,
@@ -138,15 +215,16 @@ def run_tool_search(
     user_text: str,
     executor: SearchExecutor,
     fetch_executor: SearchExecutor | None = None,
+    exchange_rate_executor: Callable[[str, str], str] | None = None,
+    weather_executor: SearchExecutor | None = None,
+    include_search: bool | None = None,
     max_rounds: int = 3,
 ) -> ToolSearchResult:
-    """挂 ``web_search`` + ``fetch_url`` 跑最多 ``max_rounds`` 轮；模型不调工具就原样返回它的回复。
+    """按可用能力挂载工具并跑最多 ``max_rounds`` 轮；模型不调工具就原样返回它的回复。
 
-    * ``web_search`` 走 ``executor``（需要搜索服务）；
-    * ``fetch_url`` 走 ``fetch_executor``（缺省用引擎受控抓取，**零凭据**）。
-
-    允许第二轮是必要的：搜索服务没配时，第一轮回执会引导模型「改用 fetch_url 直接读页面」，
-    第二轮必须仍然挂着工具它才有机会照做。轮数用尽后再问一次（不带工具）强制定稿。
+    * ``web_search``：仅在 ``include_search`` 为真（或默认使用自定义 ``executor`` / 已配置搜索服务）时挂载；
+    * ``fetch_url``：走 ``fetch_executor``（零凭据受控抓取）；
+    * ``get_exchange_rate`` / ``get_weather``：传入对应执行器时挂载（零凭据官方 JSON API）。
 
     客户端不支持工具（没有 ``build_messages`` / ``complete``）时退回普通 ``chat()``，
     并标记 ``supported=False``——调用方据此知道「这轮没有联网能力」。
@@ -159,7 +237,22 @@ def run_tool_search(
         )
         return ToolSearchResult(text=reply, used=False, supported=False)
 
-    tools = [WEB_SEARCH_TOOL, FETCH_URL_TOOL]
+    use_search = (
+        include_search
+        if include_search is not None
+        else (executor is not default_search_executor or search_configured())
+    )
+    tools: list[dict[str, Any]] = []
+    if use_search:
+        tools.append(WEB_SEARCH_TOOL)
+    tools.append(FETCH_URL_TOOL)
+    if exchange_rate_executor is not None:
+        tools.append(EXCHANGE_RATE_TOOL)
+    if weather_executor is not None:
+        tools.append(WEATHER_TOOL)
+    # 领域工具（股票 / 新闻 / 百科）：零凭据、纯 JSON / RSS，与通用联网能力并存。
+    tools.extend(EXTRA_TOOLS)
+
     messages = list(build(
         system_instruction=system_instruction, history=history, user_text=user_text,
     ))
@@ -190,22 +283,51 @@ def run_tool_search(
         for call in calls:
             call_id = call.get("id") or ""
             name = call.get("name")
-            if name == "web_search":
+            label = ""
+            if name == "web_search" and use_search:
                 argument = parse_argument(call.get("arguments"), "query")
                 queries.append(argument)
-                runner: SearchExecutor | None = executor
+                label = argument
+                runner: Callable[[], str] = lambda arg=argument: executor(arg)
             elif name == "fetch_url" and fetch_executor is not None:
                 argument = parse_argument(call.get("arguments"), "url")
                 fetched.append(argument)
-                runner = fetch_executor
+                label = argument
+                runner = lambda arg=argument: fetch_executor(arg)
+            elif name == "get_exchange_rate" and exchange_rate_executor is not None:
+                base = parse_argument(call.get("arguments"), "base").upper()
+                target = parse_argument(call.get("arguments"), "target").upper()
+                label = f"{base}->{target}"
+                fetched.append(f"exchange_rate:{label}")
+                runner = lambda b=base, t=target: exchange_rate_executor(b, t)
+            elif name == "get_weather" and weather_executor is not None:
+                city = parse_argument(call.get("arguments"), "city")
+                label = city
+                fetched.append(f"weather:{city}")
+                runner = lambda c=city: weather_executor(c)
+            elif name == "get_stock_quote":
+                symbol = parse_argument(call.get("arguments"), "symbol")
+                label = symbol
+                fetched.append(f"stock:{symbol}")
+                runner = lambda s=symbol: default_stock_executor(s)
+            elif name == "get_news":
+                query = parse_argument(call.get("arguments"), "query")
+                label = query
+                fetched.append(f"news:{query}")
+                runner = lambda q=query: default_news_executor(q)
+            elif name == "search_encyclopedia":
+                keyword = parse_argument(call.get("arguments"), "keyword")
+                label = keyword
+                fetched.append(f"encyclopedia:{keyword}")
+                runner = lambda k=keyword: default_encyclopedia_executor(k)
             else:
                 messages.append({
                     "role": "tool", "tool_call_id": call_id, "content": "不支持的工具，本轮忽略。",
                 })
                 continue
-            logger.info("tool_search: %s(%s)", name, argument)
+            logger.info("tool_search: %s(%s)", name, label)
             try:
-                payload = runner(argument)
+                payload = runner()
             except Exception as exc:  # 执行器失败必须可读，绝不能让模型以为搜到了
                 logger.warning("%s executor failed (%s)", name, type(exc).__name__)
                 payload = "工具执行失败，本轮无法获取该数据，请如实告知用户。"
@@ -320,6 +442,95 @@ def default_search_executor(query: str, *, timeout_seconds: float = 20.0) -> str
 def parse_query(arguments: Any) -> str:
     """兼容旧名：取 ``query``。"""
     return parse_argument(arguments, "query")
+
+
+def _http_get_json(url: str, *, timeout_seconds: float) -> dict[str, Any]:
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "CompanionCore/1.0 (+read-only)"}, method="GET",
+    )
+    with urllib.request.urlopen(request, timeout=timeout_seconds) as response:  # noqa: S310
+        raw = response.read(MAX_RESULT_CHARS * 8)
+    data = json.loads(raw.decode("utf-8", errors="replace"))
+    return data if isinstance(data, dict) else {}
+
+
+def default_exchange_rate_executor(base: str, target: str, *, timeout_seconds: float = 10.0) -> str:
+    """零凭据实时汇率查询：主源 ``api.frankfurter.app``，失败回退 ``open.er-api.com``。"""
+    src = (base or "").strip().upper()
+    dst = (target or "").strip().upper()
+    if len(src) != 3 or len(dst) != 3 or not src.isalpha() or not dst.isalpha():
+        return "货币代码格式无效（需三位 ISO 代码，如 GBP、CNY、USD）。"
+    if src == dst:
+        return f"1 {src} = 1.0 {dst}"
+    try:
+        url = (
+            "https://api.frankfurter.app/latest"
+            f"?from={urllib.parse.quote(src)}&to={urllib.parse.quote(dst)}"
+        )
+        data = _http_get_json(url, timeout_seconds=timeout_seconds)
+        rate = (data.get("rates") or {}).get(dst)
+        if rate is not None:
+            date = str(data.get("date") or "").strip()
+            return f"1 {src} = {rate} {dst}（日期：{date or '最新'}，来源：api.frankfurter.app）"
+    except Exception as exc:
+        logger.warning("frankfurter exchange rate failed (%s)", type(exc).__name__)
+    try:
+        url = f"https://open.er-api.com/v6/latest/{urllib.parse.quote(src)}"
+        data = _http_get_json(url, timeout_seconds=timeout_seconds)
+        rate = (data.get("rates") or {}).get(dst)
+        if rate is not None:
+            updated = str(data.get("time_last_update_utc") or "").strip()
+            return f"1 {src} = {rate} {dst}（更新：{updated or '最新'}，来源：open.er-api.com）"
+    except Exception as exc:
+        logger.warning("er-api exchange rate failed (%s)", type(exc).__name__)
+    return f"无法获取 {src}->{dst} 的实时汇率，请如实告知用户。"
+
+
+def default_weather_executor(city: str, *, timeout_seconds: float = 10.0) -> str:
+    """零凭据实时天气查询：Open-Meteo Geocoding + Forecast（纯 JSON）。"""
+    name = (city or "").strip()
+    if not name:
+        return "（城市名为空，未执行查询）"
+    try:
+        geo_url = (
+            "https://geocoding-api.open-meteo.com/v1/search"
+            f"?name={urllib.parse.quote(name)}&count=1&language=zh&format=json"
+        )
+        geo = _http_get_json(geo_url, timeout_seconds=timeout_seconds)
+        results = geo.get("results") or []
+        if not results or not isinstance(results[0], dict):
+            return f"未找到城市「{name}」的地理坐标，请尝试更常见的城市名或英文名。"
+        loc = results[0]
+        lat = loc.get("latitude")
+        lon = loc.get("longitude")
+        if lat is None or lon is None:
+            return f"城市「{name}」坐标缺失，无法查询天气。"
+        wx_url = (
+            "https://api.open-meteo.com/v1/forecast"
+            f"?latitude={lat}&longitude={lon}"
+            "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m"
+            "&timezone=auto"
+        )
+        wx = _http_get_json(wx_url, timeout_seconds=timeout_seconds)
+        cur = wx.get("current") or {}
+        if not isinstance(cur, dict) or not cur:
+            return f"未获取到「{name}」的当前天气数据。"
+        code = cur.get("weather_code")
+        desc = _WMO_WEATHER_CODES.get(int(code), f"代码 {code}") if isinstance(code, (int, float)) else "未知"
+        display_name = " · ".join(
+            str(part).strip() for part in (loc.get("name"), loc.get("country")) if part
+        ) or name
+        return (
+            f"城市：{display_name}\n"
+            f"天气：{desc}\n"
+            f"温度：{cur.get('temperature_2m')}°C（体感 {cur.get('apparent_temperature')}°C）\n"
+            f"湿度：{cur.get('relative_humidity_2m')}%\n"
+            f"风速：{cur.get('wind_speed_10m')} km/h\n"
+            f"时间：{cur.get('time') or '最新'}（来源：open-meteo.com）"
+        )
+    except Exception as exc:
+        logger.warning("open-meteo weather failed (%s)", type(exc).__name__)
+        return f"查询「{name}」实时天气失败，请如实告知用户。"
 
 
 def default_fetch_executor(url: str, *, timeout_seconds: float = 20.0) -> str:

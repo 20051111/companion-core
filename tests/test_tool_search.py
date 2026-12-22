@@ -78,7 +78,7 @@ def test_model_without_tool_call_returns_its_reply_untouched():
     )
     assert result.text == "直接回答"
     assert result.used is False and result.supported is True and result.queries == ()
-    assert client.calls[0]["tools"] == [WEB_SEARCH_TOOL, FETCH_URL_TOOL]
+    assert client.calls[0]["tools"] == [WEB_SEARCH_TOOL, FETCH_URL_TOOL, *tool_search.EXTRA_TOOLS]
 
 
 def test_tool_call_executes_search_and_feeds_result_back():
@@ -110,7 +110,7 @@ def test_tool_call_executes_search_and_feeds_result_back():
     assert tool_msg["tool_call_id"] == "call_1"
     assert "9.31" in tool_msg["content"]
     # 第二轮仍挂着工具（模型可能改用 fetch_url），不调工具即定稿。
-    assert client.calls[1]["tools"] == [WEB_SEARCH_TOOL, FETCH_URL_TOOL]
+    assert client.calls[1]["tools"] == [WEB_SEARCH_TOOL, FETCH_URL_TOOL, *tool_search.EXTRA_TOOLS]
 
 
 def test_unknown_tool_is_ignored_with_a_readable_tool_message():
@@ -156,7 +156,7 @@ def test_default_executor_without_provider_returns_readable_note(monkeypatch):
     monkeypatch.delenv("COMPANION_SEARCH_PROVIDER", raising=False)
     monkeypatch.delenv("COMPANION_SEARCH_API_KEY", raising=False)
     body = default_search_executor("英镑 汇率")
-    assert "未配置搜索服务" in body and "不要凭记忆编造" in body
+    assert "未配置通用搜索服务" in body and "不要凭记忆编造" in body
     assert "关键词为空" in default_search_executor("   ")
 
 
@@ -285,3 +285,89 @@ def test_round_budget_exhaustion_forces_a_final_answer():
     assert result.queries == ("q1", "q2")
     # 轮数用尽后的定稿请求不再挂工具。
     assert client.calls[-1]["tools"] is None
+
+
+def test_unconfigured_search_omits_dead_web_search_tool(monkeypatch):
+    monkeypatch.delenv("COMPANION_SEARCH_PROVIDER", raising=False)
+    monkeypatch.delenv("COMPANION_SEARCH_API_KEY", raising=False)
+    client = _FakeClient([("直接答复", [])])
+    result = run_tool_search(
+        client,
+        system_instruction="S",
+        history=[],
+        user_text="你好",
+        executor=default_search_executor,
+        fetch_executor=tool_search.default_fetch_executor,
+        exchange_rate_executor=lambda b, t: f"1 {b} = 8.5 {t}",
+        weather_executor=lambda c: f"{c} 晴",
+    )
+    assert result.text == "直接答复"
+    assert client.calls[0]["tools"] == [
+        FETCH_URL_TOOL,
+        tool_search.EXCHANGE_RATE_TOOL,
+        tool_search.WEATHER_TOOL,
+        *tool_search.EXTRA_TOOLS,
+    ]
+
+
+def test_exchange_rate_and_weather_tools_execute_directly():
+    client = _FakeClient([
+        ("", [
+            {"id": "c1", "name": "get_exchange_rate", "arguments": '{"base":"gbp","target":"cny"}'},
+            {"id": "c2", "name": "get_weather", "arguments": '{"city":"北京"}'},
+        ]),
+        ("1 GBP = 8.57 CNY，北京晴", []),
+    ])
+    result = run_tool_search(
+        client,
+        system_instruction="S",
+        history=[],
+        user_text="查汇率和天气",
+        executor=default_search_executor,
+        fetch_executor=tool_search.default_fetch_executor,
+        exchange_rate_executor=lambda b, t: f"1 {b} = 8.57 {t}",
+        weather_executor=lambda c: f"城市：{c} 天气：晴",
+    )
+    assert result.used is True
+    assert result.fetched == ("exchange_rate:GBP->CNY", "weather:北京")
+    assert result.text == "1 GBP = 8.57 CNY，北京晴"
+
+
+def test_default_exchange_rate_executor_prefers_frankfurter_and_falls_back(monkeypatch):
+    def fake_get(url, *, timeout_seconds):
+        if "frankfurter" in url:
+            return {"base": "GBP", "date": "2026-12-21", "rates": {"CNY": 8.5717}}
+        raise AssertionError("should not hit fallback when primary succeeds")
+
+    monkeypatch.setattr(tool_search, "_http_get_json", fake_get)
+    body = tool_search.default_exchange_rate_executor("gbp", "cny")
+    assert "8.5717" in body and "frankfurter" in body
+
+    def fallback_get(url, *, timeout_seconds):
+        if "frankfurter" in url:
+            raise RuntimeError("down")
+        return {"rates": {"CNY": 8.6}, "time_last_update_utc": "Mon"}
+
+    monkeypatch.setattr(tool_search, "_http_get_json", fallback_get)
+    body2 = tool_search.default_exchange_rate_executor("GBP", "CNY")
+    assert "8.6" in body2 and "open.er-api.com" in body2
+
+
+def test_default_weather_executor_formats_open_meteo(monkeypatch):
+    def fake_get(url, *, timeout_seconds):
+        if "geocoding-api" in url:
+            return {"results": [{"name": "北京", "country": "中国", "latitude": 39.9, "longitude": 116.4}]}
+        return {
+            "current": {
+                "time": "2026-12-22T17:00",
+                "temperature_2m": 3.2,
+                "apparent_temperature": 0.5,
+                "relative_humidity_2m": 40,
+                "weather_code": 0,
+                "wind_speed_10m": 8.1,
+            }
+        }
+
+    monkeypatch.setattr(tool_search, "_http_get_json", fake_get)
+    body = tool_search.default_weather_executor("北京")
+    assert "北京 · 中国" in body and "晴" in body and "3.2°C" in body
