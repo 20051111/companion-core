@@ -91,8 +91,11 @@ MAX_RESULTS = 5
 
 #: 未配置搜索服务时回灌给模型的固定说明（宁可说没有，也不喂垃圾结果让模型编造）。
 UNAVAILABLE_NOTE = (
-    "未配置搜索服务（环境变量 COMPANION_SEARCH_PROVIDER / COMPANION_SEARCH_API_KEY），"
-    "本轮无法获取实时数据，请如实告知用户，不要凭记忆编造。"
+    "未配置搜索服务（环境变量 COMPANION_SEARCH_PROVIDER / COMPANION_SEARCH_API_KEY）。"
+    "如果你知道可能含有该数据的公开网页，请改用 fetch_url 直接读取该页面"
+    "（例如汇率可试 https://www.xe.com/currencyconverter/convert/?Amount=1&From=GBP&To=CNY ，"
+    "或 https://www.baidu.com/s?wd=<关键词>）。"
+    "仍然拿不到就如实告知用户本轮无法获取实时数据，不要凭记忆编造。"
 )
 
 #: 搜索执行器：入参 query，返回可直接回灌给模型的文本。
