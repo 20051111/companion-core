@@ -109,8 +109,8 @@ def test_tool_call_executes_search_and_feeds_result_back():
     tool_msg = next(m for m in second if m["role"] == "tool")
     assert tool_msg["tool_call_id"] == "call_1"
     assert "9.31" in tool_msg["content"]
-    # 定稿那一轮不再挂工具，避免循环。
-    assert client.calls[1]["tools"] is None
+    # 第二轮仍挂着工具（模型可能改用 fetch_url），不调工具即定稿。
+    assert client.calls[1]["tools"] == [WEB_SEARCH_TOOL, FETCH_URL_TOOL]
 
 
 def test_unknown_tool_is_ignored_with_a_readable_tool_message():
@@ -122,7 +122,7 @@ def test_unknown_tool_is_ignored_with_a_readable_tool_message():
         client, system_instruction="S", history=[], user_text="x",
         executor=lambda query: pytest.fail("executor must not run"),
     )
-    assert result.used is True and result.queries == ()
+    assert result.used is False and result.queries == ()
     tool_msg = next(m for m in client.calls[1]["messages"] if m["role"] == "tool")
     assert "不支持的工具" in tool_msg["content"]
 
@@ -249,3 +249,39 @@ def test_default_fetch_executor_reads_public_page_and_blocks_private(monkeypatch
 def test_parse_argument_reads_named_field():
     assert tool_search.parse_argument('{"url": "https://x"}', "url") == "https://x"
     assert tool_search.parse_argument('{"query": "q"}', "url") == ""
+
+
+def test_second_round_lets_the_model_switch_to_fetch_url():
+    """搜索服务没配时，第一轮回执引导模型改用 fetch_url；第二轮必须仍挂着工具。"""
+    client = _FakeClient([
+        ("", [_tool_call("英镑汇率")]),
+        ("", [{"id": "c2", "name": "fetch_url", "arguments": '{"url": "https://www.xe.com/"}'}]),
+        ("XE 显示 9.31", []),
+    ])
+    fetched: list[str] = []
+    result = run_tool_search(
+        client, system_instruction="S", history=[], user_text="汇率多少",
+        executor=lambda query: "未配置搜索服务，请改用 fetch_url 直接读取页面。",
+        fetch_executor=lambda url: fetched.append(url) or "GBP/CNY 9.31",
+    )
+    assert fetched == ["https://www.xe.com/"]
+    assert result.queries == ("英镑汇率",)
+    assert result.fetched == ("https://www.xe.com/",)
+    assert result.used is True and result.text == "XE 显示 9.31"
+    assert len(client.calls) == 3
+
+
+def test_round_budget_exhaustion_forces_a_final_answer():
+    client = _FakeClient([
+        ("", [_tool_call("q1")]),
+        ("", [_tool_call("q2")]),
+        ("最终答复", []),
+    ])
+    result = run_tool_search(
+        client, system_instruction="S", history=[], user_text="x",
+        executor=lambda query: "结果", max_rounds=2,
+    )
+    assert result.text == "最终答复"
+    assert result.queries == ("q1", "q2")
+    # 轮数用尽后的定稿请求不再挂工具。
+    assert client.calls[-1]["tools"] is None

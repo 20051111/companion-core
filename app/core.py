@@ -254,6 +254,7 @@ class CompanionCore:
         # K-06 工具调用式联网的本轮观测（只读，不参与任何判定）。
         self._web_search_used = False
         self._web_search_queries: tuple[str, ...] = ()
+        self._web_fetch_urls: tuple[str, ...] = ()
         self._web_search_supported = True
 
     @property
@@ -295,6 +296,7 @@ class CompanionCore:
         self._turn_rich_items = max(0, int(rich_items))
         self._web_search_used = False
         self._web_search_queries = ()
+        self._web_fetch_urls = ()
         self._web_search_supported = True
         logging_cfg = getattr(self.config, "logging", None)
         # The stopwatch is only armed while diagnostics are on, so a closed configuration
@@ -365,6 +367,7 @@ class CompanionCore:
         )
         self._web_search_used = result.used
         self._web_search_queries = result.queries
+        self._web_fetch_urls = result.fetched
         self._web_search_supported = result.supported
         return result.text
 
@@ -505,6 +508,7 @@ class CompanionCore:
             "web_search": bool(getattr(self.client, "web_search", False)),
             "web_search_used": self._web_search_used,
             "web_search_queries": list(self._web_search_queries),
+            "web_fetch_urls": list(self._web_fetch_urls),
             "web_search_supported": self._web_search_supported,
             "b6_l1_tagged": self._b6_l1_tagged,
             "b6_l1_fallback": self._b6_l1_fallback,

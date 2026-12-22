@@ -110,6 +110,7 @@ class ToolSearchResult:
     used: bool = False
     supported: bool = True
     queries: tuple[str, ...] = ()
+    fetched: tuple[str, ...] = ()
 
 
 def parse_argument(arguments: Any, name: str) -> str:
@@ -134,11 +135,15 @@ def run_tool_search(
     user_text: str,
     executor: SearchExecutor,
     fetch_executor: SearchExecutor | None = None,
+    max_rounds: int = 2,
 ) -> ToolSearchResult:
-    """挂 ``web_search`` + ``fetch_url`` 两个工具跑一轮；模型不调工具就原样返回它的回复。
+    """挂 ``web_search`` + ``fetch_url`` 跑最多 ``max_rounds`` 轮；模型不调工具就原样返回它的回复。
 
     * ``web_search`` 走 ``executor``（需要搜索服务）；
     * ``fetch_url`` 走 ``fetch_executor``（缺省用引擎受控抓取，**零凭据**）。
+
+    允许第二轮是必要的：搜索服务没配时，第一轮回执会引导模型「改用 fetch_url 直接读页面」，
+    第二轮必须仍然挂着工具它才有机会照做。轮数用尽后再问一次（不带工具）强制定稿。
 
     客户端不支持工具（没有 ``build_messages`` / ``complete``）时退回普通 ``chat()``，
     并标记 ``supported=False``——调用方据此知道「这轮没有联网能力」。
@@ -151,57 +156,67 @@ def run_tool_search(
         )
         return ToolSearchResult(text=reply, used=False, supported=False)
 
+    tools = [WEB_SEARCH_TOOL, FETCH_URL_TOOL]
     messages = list(build(
         system_instruction=system_instruction, history=history, user_text=user_text,
     ))
-    text, calls = complete(messages, tools=[WEB_SEARCH_TOOL, FETCH_URL_TOOL])
-    if not calls:
-        return ToolSearchResult(text=text, used=False, supported=True)
-
-    messages.append({
-        "role": "assistant",
-        "content": text or "",
-        "tool_calls": [
-            {
-                "id": call.get("id") or "",
-                "type": "function",
-                "function": {"name": call.get("name") or "", "arguments": call.get("arguments") or ""},
-            }
-            for call in calls
-        ],
-    })
-
     queries: list[str] = []
-    for call in calls:
-        call_id = call.get("id") or ""
-        name = call.get("name")
-        if name == "web_search":
-            query = parse_query(call.get("arguments"))
-            queries.append(query)
-            runner = executor
-        elif name == "fetch_url" and fetch_executor is not None:
-            runner = fetch_executor
-        else:
-            messages.append({
-                "role": "tool", "tool_call_id": call_id, "content": "不支持的工具，本轮忽略。",
-            })
-            continue
-        argument = parse_argument(call.get("arguments"), "query" if name == "web_search" else "url")
-        logger.info("tool_search: %s(%s)", name, argument)
-        try:
-            payload = runner(argument)
-        except Exception as exc:  # 执行器失败必须可读，绝不能让模型以为搜到了
-            logger.warning("%s executor failed (%s)", name, type(exc).__name__)
-            payload = "工具执行失败，本轮无法获取该数据，请如实告知用户。"
+    fetched: list[str] = []
+    text = ""
+    for _ in range(max(1, int(max_rounds))):
+        text, calls = complete(messages, tools=tools)
+        if not calls:
+            return ToolSearchResult(
+                text=text, used=bool(queries or fetched), supported=True,
+                queries=tuple(queries), fetched=tuple(fetched),
+            )
         messages.append({
-            "role": "tool",
-            "tool_call_id": call_id,
-            "content": (payload or "（无结果）")[:MAX_RESULT_CHARS],
+            "role": "assistant",
+            "content": text or "",
+            "tool_calls": [
+                {
+                    "id": call.get("id") or "",
+                    "type": "function",
+                    "function": {
+                        "name": call.get("name") or "", "arguments": call.get("arguments") or "",
+                    },
+                }
+                for call in calls
+            ],
         })
+        for call in calls:
+            call_id = call.get("id") or ""
+            name = call.get("name")
+            if name == "web_search":
+                argument = parse_argument(call.get("arguments"), "query")
+                queries.append(argument)
+                runner: SearchExecutor | None = executor
+            elif name == "fetch_url" and fetch_executor is not None:
+                argument = parse_argument(call.get("arguments"), "url")
+                fetched.append(argument)
+                runner = fetch_executor
+            else:
+                messages.append({
+                    "role": "tool", "tool_call_id": call_id, "content": "不支持的工具，本轮忽略。",
+                })
+                continue
+            logger.info("tool_search: %s(%s)", name, argument)
+            try:
+                payload = runner(argument)
+            except Exception as exc:  # 执行器失败必须可读，绝不能让模型以为搜到了
+                logger.warning("%s executor failed (%s)", name, type(exc).__name__)
+                payload = "工具执行失败，本轮无法获取该数据，请如实告知用户。"
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": (payload or "（无结果）")[:MAX_RESULT_CHARS],
+            })
 
-    final_text, _ = complete(messages)
+    # 轮数用尽：再问一次且不再给工具，强制模型定稿。
+    text, _ = complete(messages)
     return ToolSearchResult(
-        text=final_text or text, used=True, supported=True, queries=tuple(queries),
+        text=text or "", used=bool(queries or fetched), supported=True,
+        queries=tuple(queries), fetched=tuple(fetched),
     )
 
 
