@@ -117,7 +117,8 @@ def _assemble(monkeypatch, tmp_path, cfg, *, real_store: bool = True) -> dict:
     monkeypatch.setattr(cli_chat, "build_fallback_client", lambda _cfg: _Fake())
     monkeypatch.setattr(cli_chat, "Store", store_factory)
     for name, key in (
-        ("AgyCliClient", "agy"), ("OpenAICompatClient", "openai"), ("RawLog", "raw_log"),
+        ("AgyCliClient", "agy"), ("OpenAICompatClient", "openai"),
+        ("build_background_openai_client", "openai_v8"), ("RawLog", "raw_log"),
         ("Retriever", "retriever"), ("ContextBuilder", "context_builder"),
         ("MemoryPager", "pager"), ("CompanionCore", "core"),
     ):
@@ -152,8 +153,19 @@ def test_closed_state_injects_no_hard_facts_and_creates_no_table(monkeypatch, tm
     assert FACT_TABLES & _tables(cfg.paths.db_path) == set()
 
 
-def test_openai_purify_backend_ignores_the_c7_flag(monkeypatch, tmp_path):
+def test_openai_purify_backend_injects_hard_facts_when_c7_enabled(monkeypatch, tmp_path):
+    """API 通道与 agy 等价：c7 开启时同样注入硬事实读口并建表。"""
     cfg = _cfg(tmp_path, kind="openai", c7=True)
+    captured = _assemble(monkeypatch, tmp_path, cfg)
+
+    assert v8.v8_enabled(cfg) is True
+    assert "hard_facts" in _context_kwargs(captured)
+    assert FACT_TABLES <= _tables(cfg.paths.db_path)
+
+
+@pytest.mark.parametrize("c7", [None, False])
+def test_closed_openai_backend_injects_nothing(monkeypatch, tmp_path, c7):
+    cfg = _cfg(tmp_path, kind="openai", c7=c7)
     captured = _assemble(monkeypatch, tmp_path, cfg)
 
     assert v8.v8_enabled(cfg) is False

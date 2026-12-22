@@ -109,7 +109,8 @@ def _assemble(monkeypatch, tmp_path, cfg) -> dict:
     monkeypatch.setattr(cli_chat, "_default_client_factory", lambda *a, **k: _Fake())
     monkeypatch.setattr(cli_chat, "build_fallback_client", lambda _cfg: _Fake())
     for name, key in (
-        ("AgyCliClient", "agy"), ("OpenAICompatClient", "openai"), ("RawLog", "raw_log"),
+        ("AgyCliClient", "agy"), ("OpenAICompatClient", "openai"),
+        ("build_background_openai_client", "openai_v8"), ("RawLog", "raw_log"),
         ("Store", "store"), ("Retriever", "retriever"), ("ContextBuilder", "context_builder"),
         ("MemoryPager", "pager"), ("CompanionCore", "core"),
     ):
@@ -168,15 +169,43 @@ def test_v8_enabled_agy_backend_wires_v8_contract(monkeypatch, tmp_path):
     assert _snapshot_sha(tmp_path, cfg) != _sha(prompts.PURIFY_INSTRUCTION)
 
 
-def test_openai_purify_backend_ignores_the_v8_flag(monkeypatch, tmp_path):
+def test_openai_purify_backend_wires_the_v8_contract(monkeypatch, tmp_path):
+    """API 通道与 agy 等价：同一份 v8 契约（提示词 Schema 去掉 oneOf）+ 结果槽校验。"""
     cfg = _cfg(tmp_path, kind="openai", c7=True)
     captured = _assemble(monkeypatch, tmp_path, cfg)
 
+    assert v8.v8_enabled(cfg) is True
+    assert "agy" not in captured and "openai" not in captured
+    kwargs = captured["openai_v8"].kwargs
+    assert kwargs["json_schema"] == prompts.purify_v8_api_schema()
+    assert kwargs["tail"] is prompts.PURIFY_V8_AGY_TAIL
+    assert kwargs["result_key"] == "facts"
+    pager = captured["pager"].kwargs
+    assert pager["purify_instruction"] is prompts.PURIFY_V8_INSTRUCTION
+    assert _snapshot_sha(tmp_path, cfg) == _sha(prompts.PURIFY_V8_INSTRUCTION)
+
+
+@pytest.mark.parametrize("c7", [None, False])
+def test_closed_openai_backend_keeps_legacy_purify_wiring(monkeypatch, tmp_path, c7):
+    cfg = _cfg(tmp_path, kind="openai", c7=c7)
+    captured = _assemble(monkeypatch, tmp_path, cfg)
+
     assert v8.v8_enabled(cfg) is False
-    assert "agy" not in captured
+    assert "agy" not in captured and "openai_v8" not in captured
     openai = captured["openai"].kwargs
     assert set(openai) == OPENAI_PURIFY_KWARGS
     assert openai["api_key"] == API_KEY and openai["provider"] == "glm"
     pager = captured["pager"].kwargs
     assert pager["purify_instruction"] is prompts.PURIFY_INSTRUCTION
     assert _snapshot_sha(tmp_path, cfg) == _sha(prompts.PURIFY_INSTRUCTION)
+
+
+def test_purify_v8_api_schema_passes_the_strict_validator():
+    """API 通道的提示词 Schema 必须被严格子集校验器接受，并保留 route 枚举。"""
+    from app.agy_schema import validate_agy_schema
+
+    schema = prompts.purify_v8_api_schema()
+    validate_agy_schema(schema)
+    route = schema["properties"]["facts"]["items"]["properties"]["route"]
+    assert route["enum"] == ["hard_fact", "profile", "episode"]
+    assert "oneOf" not in schema["properties"]["facts"]["items"]
