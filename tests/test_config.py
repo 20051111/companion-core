@@ -70,7 +70,7 @@ def test_template_has_exactly_135_leaves(example_yaml_path):
         "mod_backend", "media", "c7_enabled", "c7e_enabled", "background_api", "embedding_backend",
     }
     leaves = dict(_leaves(template))
-    assert len(leaves) == 135
+    assert len(leaves) == 136
     assert {path for path, value in leaves.items() if isinstance(value, list)} == {
         "retrieval.anchor_phrases.recall", "retrieval.anchor_phrases.decision", "pager.categories",
         "purify_backend.backoff_seconds", "qq.admin_user_ids", "qq.allow_group_ids",
@@ -82,7 +82,7 @@ def test_leaf_set_matches_dataclass_fields_both_ways(example_yaml_path, _mutate)
     template_leaves = dict(_leaves(_load_template_yaml(example_yaml_path)))
     declared = list(iter_leaf_fields())
     dataclass_leaves = dict(declared)
-    assert len(declared) == 135
+    assert len(declared) == 136
     assert template_leaves.keys() == dataclass_leaves.keys()
     assert list(dataclass_leaves) == list(template_leaves)
     for path, value in template_leaves.items():
@@ -152,6 +152,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "models.main_chat_adaptive_thinking": True,
         "models.main_chat_stream_cancel": True,
         "models.main_chat_prompt_cache": "none",
+        "models.background_thinking_effort": "none",
         "window.hard_limit_tokens": 35000,
         "window.evict_target_tokens": 15000,
         "window.token_estimator": "tiktoken",
@@ -248,7 +249,7 @@ def test_all_template_values(example_yaml_path, tmp_path, repo_root):
         "c7e_enabled": False,
         **_G1_DEFAULTS,
     }
-    assert len(expected) == 135
+    assert len(expected) == 136
     assert list(expected) == [path for path, _ in iter_leaf_fields()]
     for path, value in expected.items():
         assert _get(cfg, path) == value, path
@@ -990,7 +991,7 @@ def test_c1_strip_rich_media_requires_bool(_mutate, bad_value):
 def test_c0_template_and_schema_media_leaf_order(example_yaml_path):
     template_paths = [path for path, _ in _leaves(_load_template_yaml(example_yaml_path))]
     declared_paths = [path for path, _ in iter_leaf_fields()]
-    assert len(template_paths) == len(declared_paths) == 135
+    assert len(template_paths) == len(declared_paths) == 136
     assert template_paths == declared_paths
     assert declared_paths.index("models.main_chat_input") == declared_paths.index("models.embedding") + 1
     assert declared_paths.index("output.strip_rich_media") == declared_paths.index("output.drop_trailing_reminder") + 1
@@ -1489,3 +1490,58 @@ def test_url_body_enabled_template_documents_default_off(example_yaml_path):
     raw = _load_template_yaml(example_yaml_path)["mod_host"]
     assert raw["enabled"] is False
     assert raw["host_turn_timeout_seconds"] == 0.0
+
+
+# ---------- 后台 Worker 思考档位可配：默认 none = 现状行为零变更 ----------
+
+_BG_EFFORT_PATH = "models.background_thinking_effort"
+
+
+def test_background_thinking_effort_defaults_to_none_when_omitted(_mutate):
+    """旧 config.yaml 不写该字段时必须仍为 none（后台仍显式关闭深度思考）。"""
+    assert _mutate(_BG_EFFORT_PATH, _DELETE).models.background_thinking_effort == "none"
+
+
+def test_background_thinking_effort_default_in_template(example_yaml_path):
+    assert _load_example(example_yaml_path).models.background_thinking_effort == "none"
+
+
+@pytest.mark.parametrize("value", ["none", "low", "medium", "high"])
+def test_background_thinking_effort_accepts_supported_tiers(_mutate, value):
+    assert _get(_mutate(_BG_EFFORT_PATH, value), _BG_EFFORT_PATH) == value
+
+
+@pytest.mark.parametrize("value", ["", "  ", "NONE", "off", "xhigh", "low ", " low", "0"])
+def test_background_thinking_effort_rejects_unsupported_tiers(_mutate, value):
+    with pytest.raises(
+        ConfigError,
+        match=r"^models\.background_thinking_effort: must be 'none', 'low', 'medium' or 'high'$",
+    ):
+        _mutate(_BG_EFFORT_PATH, value)
+
+
+@pytest.mark.parametrize("bad_value", [0, 1, True, False, None, ["low"], 1.0])
+def test_background_thinking_effort_rejects_non_string(_mutate, bad_value):
+    with pytest.raises(ConfigError, match=r"^models\.background_thinking_effort: expected a string$"):
+        _mutate(_BG_EFFORT_PATH, bad_value)
+
+
+def test_background_thinking_effort_is_last_models_leaf(example_yaml_path):
+    declared_paths = [path for path, _ in iter_leaf_fields()]
+    template_paths = [path for path, _ in _leaves(_load_template_yaml(example_yaml_path))]
+    assert template_paths == declared_paths
+    models_paths = [path for path in declared_paths if path.startswith("models.")]
+    assert models_paths[-1] == _BG_EFFORT_PATH
+    assert declared_paths.index(_BG_EFFORT_PATH) == declared_paths.index("models.main_chat_prompt_cache") + 1
+
+
+def test_background_thinking_effort_does_not_touch_main_chat_default(_mutate):
+    cfg = _mutate(_BG_EFFORT_PATH, "low")
+    assert cfg.models.background_thinking_effort == "low"
+    assert cfg.models.main_chat_thinking_effort == "low"
+    assert cfg.models.disable_thinking_kwargs is True
+
+
+def test_background_thinking_effort_template_documents_default_none(example_yaml_path):
+    text = example_yaml_path.read_text(encoding="utf-8")
+    assert "background_thinking_effort: none" in text

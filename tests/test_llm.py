@@ -12,6 +12,7 @@ import pytest
 from app.config import ConfigError, load_config
 from app.llm import (
     AgyCliClient, ChatClient, FakeClient, GeminiClient, LLMError, NON_RETRYABLE_KINDS, OpenAICompatClient,
+    background_openai_kwargs,
 )
 from app.prompts import PURIFY_AGY_TAIL, PURIFY_INSTRUCTION, PURIFY_JSON_SCHEMA
 
@@ -1586,7 +1587,7 @@ def test_a13_openai_compat_reasoning_flag_ignores_non_stream_reasoning_debug_off
 
 # --------------------------------------------------------------------------- A-21
 # 后台通道收到 "requires adaptive thinking" 类 400 时，一次性降级为
-# 「仅 extra_body.thinking.type=disabled、不带 reasoning_effort」并重试恰好一次。
+# 「只带 reasoning_effort=low、不带 extra_body.thinking.type=disabled」并重试恰好一次。
 
 
 class _A21BadRequest(Exception):
@@ -1630,16 +1631,16 @@ def test_a21_background_adaptive_thinking_400_downgrades_once():
     assert len(calls) == 2
     assert calls[0]["reasoning_effort"] == "none"
     assert calls[0]["extra_body"] == {"thinking": {"type": "disabled"}}
-    assert "reasoning_effort" not in calls[1]
-    assert calls[1]["extra_body"] == {"thinking": {"type": "disabled"}}
+    assert calls[1]["reasoning_effort"] == "low"
+    assert "extra_body" not in calls[1]
     assert calls[1]["messages"] == _A13_BASELINE_MESSAGES
     assert calls[1]["model"] == "m"
 
     # Sticky: the next turn keeps the downgraded form and sends exactly one request.
     assert client.chat(**_a13_call_args()) == "ok"
     assert len(calls) == 3
-    assert "reasoning_effort" not in calls[2]
-    assert calls[2]["extra_body"] == {"thinking": {"type": "disabled"}}
+    assert calls[2]["reasoning_effort"] == "low"
+    assert "extra_body" not in calls[2]
 
 
 def test_a21_background_adaptive_thinking_400_retries_only_once():
@@ -1650,7 +1651,8 @@ def test_a21_background_adaptive_thinking_400_retries_only_once():
     with pytest.raises(LLMError):
         client.chat(**_a13_call_args())
     assert len(calls) == 2
-    assert "reasoning_effort" not in calls[1]
+    assert calls[1]["reasoning_effort"] == "low"
+    assert "extra_body" not in calls[1]
 
 
 def test_a21_main_chat_adaptive_thinking_400_never_downgrades():
@@ -1663,3 +1665,72 @@ def test_a21_main_chat_adaptive_thinking_400_never_downgrades():
         client.chat(**_a13_call_args())
     assert len(calls) == 1
     assert calls[0]["reasoning_effort"] == "none"
+
+
+# --------------------------------------------------------------------------- A-21 (thinking tier)
+# 后台 Worker 思考档位可配：默认 ``none`` 逐字节保持现状；``low``/``medium``/``high``
+# 只带 ``reasoning_effort``，不再带 ``extra_body.thinking.type=disabled``。
+
+
+def _a21_tier_config(cfg, tier):
+    return replace(cfg, models=replace(cfg.models, background_thinking_effort=tier))
+
+
+def test_a21_background_kwargs_default_tier_adds_no_key(fake_config):
+    kwargs = background_openai_kwargs(fake_config)
+    assert "thinking_effort" not in kwargs
+    assert kwargs["disable_thinking_kwargs"] is True
+
+    # A legacy config object whose models block predates the field behaves identically.
+    legacy = SimpleNamespace(
+        background_api=fake_config.background_api,
+        api_keys=fake_config.api_keys,
+        endpoints=fake_config.endpoints,
+        models=SimpleNamespace(
+            main_chat=fake_config.models.main_chat,
+            fast_worker_a=fake_config.models.fast_worker_a,
+            main_chat_protocol=fake_config.models.main_chat_protocol,
+        ),
+    )
+    assert background_openai_kwargs(legacy) == kwargs
+
+
+@pytest.mark.parametrize("tier", ["low", "medium", "high"])
+def test_a21_background_kwargs_tier_adds_thinking_effort(fake_config, tier):
+    kwargs = background_openai_kwargs(_a21_tier_config(fake_config, tier))
+    assert kwargs["thinking_effort"] == tier
+    assert kwargs["disable_thinking_kwargs"] is True
+
+
+def test_a21_background_tier_none_request_body_unchanged(fake_config):
+    sdk, calls = _a21_raising_sdk([_a13_non_stream_response()])
+    client = OpenAICompatClient(
+        **background_openai_kwargs(fake_config), client_factory=lambda **_: sdk,
+    )
+    assert client.chat(**_a13_call_args()) == "ok"
+    assert len(calls) == 1
+    assert calls[0]["reasoning_effort"] == "none"
+    assert calls[0]["extra_body"] == {"thinking": {"type": "disabled"}}
+
+
+def test_a21_background_tier_low_request_body_has_no_thinking_off(fake_config):
+    sdk, calls = _a21_raising_sdk([_a13_non_stream_response()])
+    client = OpenAICompatClient(
+        **background_openai_kwargs(_a21_tier_config(fake_config, "low")),
+        client_factory=lambda **_: sdk,
+    )
+    assert client.chat(**_a13_call_args()) == "ok"
+    assert len(calls) == 1
+    assert calls[0]["reasoning_effort"] == "low"
+    assert "extra_body" not in calls[0]
+
+
+def test_a21_background_tier_low_never_triggers_adaptive_fallback(fake_config):
+    sdk, calls = _a21_raising_sdk([_a21_adaptive_thinking_400(), _a13_non_stream_response()])
+    client = OpenAICompatClient(
+        **background_openai_kwargs(_a21_tier_config(fake_config, "low")),
+        client_factory=lambda **_: sdk,
+    )
+    with pytest.raises(LLMError):
+        client.chat(**_a13_call_args())
+    assert len(calls) == 1

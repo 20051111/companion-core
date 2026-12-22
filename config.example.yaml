@@ -46,6 +46,7 @@ models:
   main_chat_adaptive_thinking: true # 智能思考分流：主对话开启 Thinking 时，对无召回/无硬事实/无媒体的极简短寒暄回合自动降级免思考，B6 四层护栏与静态头仍保持在位
   main_chat_stream_cancel: true # OpenAI 兼容主对话在可打断回合启用流式传输，用户连发打断时立即关闭底层 HTTP 连接止损未生成的思考与输出 token
   main_chat_prompt_cache: none # OpenAI 兼容中转显式 Prompt Cache 策略：none（默认关闭）| openrouter（为 system 与 history 尾部挂 cache_control 断点）| key（传稳定 prompt_cache_key）| both；遇 400 自动回退关闭
+  background_thinking_effort: none # 仅后台 Worker 的思考档位：none（默认，保持显式关闭：reasoning_effort=none + extra_body.thinking.type=disabled）| low | medium | high（非 none 时只传对应 reasoning_effort，不再传 extra_body.thinking.type=disabled，适配拒绝关闭思考的模型如 MiniMax-M4）；主对话不受影响，后台默认档位必须保持 none
 
 # ---------- 活跃窗口与换页阈值（生产值） ----------
 # 调试期可整体调低（例：1500 / 600），便于 5~8 轮实测换页与召回。

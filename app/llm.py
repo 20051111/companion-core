@@ -233,7 +233,7 @@ def _is_bad_request(exc: Exception) -> bool:
     return any(token in text for token in ("400", "bad request", "unknown", "unsupported", "unrecognized"))
 
 
-#: A-21: markers of the "this model requires adaptive thinking" 400 (MiniMax-M4 error code 2013).
+#: A-21: markers of the "this model requires adaptive thinking" 400 (error code 2013).
 _ADAPTIVE_THINKING_HINTS = (
     "adaptive thinking",
     "reasoning effort none is not allowed",
@@ -242,10 +242,12 @@ _ADAPTIVE_THINKING_HINTS = (
 
 
 def _is_adaptive_thinking_rejection(exc: Exception) -> bool:
-    """Whether a 400-class error says the endpoint refuses ``reasoning_effort=none``.
+    """Whether a 400-class error says the endpoint refuses both thinking-off forms.
 
-    Only the closed-thinking *wire form* is at stake: the caller retries once with
-    ``extra_body.thinking.type=disabled`` alone. Thinking is never turned on.
+    Adaptive-thinking-only endpoints reject ``reasoning_effort=none`` *and*
+    ``extra_body.thinking.type="disabled"``, so the caller retries exactly once with
+    ``reasoning_effort="low"`` and no thinking-off field at all
+    (see ``OpenAICompatClient._adaptive_thinking_low``).
     """
     if not _is_bad_request(exc):
         return False
@@ -475,8 +477,9 @@ class OpenAICompatClient(_MainChatOptions):
         self._stream_include_usage = True
         # A-21: one-shot, sticky downgrade for background workers. Once an endpoint rejects
         # ``reasoning_effort=none`` with an "adaptive thinking" 400, every later request from this
-        # client omits ``reasoning_effort`` and keeps only ``extra_body.thinking.type=disabled``.
-        self._thinking_without_effort = False
+        # client sends only ``reasoning_effort=low`` and drops ``extra_body.thinking.type=disabled``
+        # (adaptive-thinking-only endpoints reject both "off" forms).
+        self._adaptive_thinking_low = False
         # Read-only observation for A-13 diagnostics: whether this turn's response carried any
         # non-empty reasoning_content. Never affects the request body, the return value or errors.
         self._last_reasoning_seen = False
@@ -512,6 +515,9 @@ class OpenAICompatClient(_MainChatOptions):
         return self._client
 
     def _thinking_kwargs(self) -> dict[str, Any]:
+        if self._adaptive_thinking_low:
+            # A-21 downgraded form: low effort only, no explicit thinking-off field.
+            return {"reasoning_effort": "low"}
         effort = self._effective_effort()
         if effort is None:
             if self.thinking_effort is not None:
@@ -520,9 +526,6 @@ class OpenAICompatClient(_MainChatOptions):
                 return {}
         elif effort != "none":
             return {"reasoning_effort": effort}
-        if self._thinking_without_effort:
-            # A-21 downgraded form: thinking still explicitly off, no reasoning_effort field.
-            return {"extra_body": {"thinking": {"type": "disabled"}}}
         return {"reasoning_effort": "none", "extra_body": {"thinking": {"type": "disabled"}}}
 
     def _adaptive_thinking_fallback_allowed(self) -> bool:
@@ -532,7 +535,7 @@ class OpenAICompatClient(_MainChatOptions):
         whose request actually carried ``reasoning_effort=none`` + thinking disabled. Main-chat
         clients are bound via ``configure_main_chat`` and are never downgraded.
         """
-        if not self.disable_thinking_kwargs or self._thinking_without_effort:
+        if not self.disable_thinking_kwargs or self._adaptive_thinking_low:
             return False
         if self._main_chat_effort is not None or self.thinking_effort is not None:
             return False
@@ -684,11 +687,11 @@ class OpenAICompatClient(_MainChatOptions):
                 response = invoke(cache_mode, include_usage=self._stream_include_usage)
             except Exception as exc:
                 if _is_adaptive_thinking_rejection(exc) and self._adaptive_thinking_fallback_allowed():
-                    # A-21: retry exactly once with thinking disabled but no reasoning_effort.
+                    # A-21: retry exactly once with reasoning_effort=low and no thinking-off field.
                     logger.warning(
-                        "Endpoint requires adaptive thinking; retrying once without reasoning_effort"
+                        "Endpoint requires adaptive thinking; retrying once with reasoning_effort=low"
                     )
-                    self._thinking_without_effort = True
+                    self._adaptive_thinking_low = True
                     response = invoke(cache_mode, include_usage=self._stream_include_usage)
                 elif use_stream and self._stream_include_usage and (isinstance(exc, TypeError) or _is_bad_request(exc)):
                     self._stream_include_usage = False
@@ -733,17 +736,29 @@ def background_openai_kwargs(config: Config) -> dict[str, Any]:
     # A legacy GLM key selects its own slot as a unit. Never mix it with a partially
     # specified background_api: missing fields in the new slot inherit from main chat.
     if not (key or endpoint or model) and config.api_keys.glm.strip():
-        return dict(
+        kwargs: dict[str, Any] = dict(
             api_key=config.api_keys.glm, model=config.models.fast_worker_a,
             base_url=config.endpoints.glm, provider="glm", disable_thinking_kwargs=True,
         )
-    endpoint = endpoint or config.endpoints.gemini.strip()
-    if not endpoint and config.models.main_chat_protocol == "google":
-        endpoint = _GEMINI_OPENAI_BASE_URL
-    return dict(
-        api_key=key or config.api_keys.gemini, model=model or config.models.main_chat,
-        base_url=endpoint, provider="background" if key else "gemini", disable_thinking_kwargs=True,
-    )
+    else:
+        endpoint = endpoint or config.endpoints.gemini.strip()
+        if not endpoint and config.models.main_chat_protocol == "google":
+            endpoint = _GEMINI_OPENAI_BASE_URL
+        kwargs = dict(
+            api_key=key or config.api_keys.gemini, model=model or config.models.main_chat,
+            base_url=endpoint, provider="background" if key else "gemini",
+            disable_thinking_kwargs=True,
+        )
+    # Background thinking tier (default ``none`` keeps the request body byte-identical to the
+    # pre-patch build). Any non-``none`` tier adds only ``reasoning_effort``; the explicit
+    # thinking-off field is never sent alongside it.
+    effort = getattr(config.models, "background_thinking_effort", "none")
+    if not isinstance(effort, str):
+        effort = "none"
+    effort = effort.strip().lower()
+    if effort in ("low", "medium", "high"):
+        kwargs["thinking_effort"] = effort
+    return kwargs
 
 
 class _StructuredBackgroundClient(OpenAICompatClient):

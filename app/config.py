@@ -62,6 +62,10 @@ class ModelsCfg:
     main_chat_stream_cancel: bool = True
     # Explicit prompt caching for OpenAI-compat relays: none | openrouter | key | both.
     main_chat_prompt_cache: str = "none"
+    # Background worker thinking tier: none (default, keep explicitly disabling thinking) |
+    # low | medium | high (only reasoning_effort is sent, no thinking.type=disabled).
+    # Main chat is unaffected; legacy config.yaml without this field stays on "none".
+    background_thinking_effort: str = "none"
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,6 +361,8 @@ def _read_leaf(kind: type, value: object, path: str, root: Path):
         if path == "models.main_chat_protocol" and value not in ("google", "openai"):
             raise ConfigError(f"{path}: must be 'google' or 'openai'")
         if path == "models.main_chat_thinking_effort" and value not in ("none", "low", "medium", "high"):
+            raise ConfigError(f"{path}: must be 'none', 'low', 'medium' or 'high'")
+        if path == "models.background_thinking_effort" and value not in ("none", "low", "medium", "high"):
             raise ConfigError(f"{path}: must be 'none', 'low', 'medium' or 'high'")
         if path == "models.main_chat_web_search_form" and value not in ("web_search_options", "openai_tools"):
             raise ConfigError(f"{path}: must be 'web_search_options' or 'openai_tools'")
