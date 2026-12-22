@@ -11,6 +11,7 @@ import re
 import subprocess
 import threading
 import time
+import time as _wall_time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -24,6 +25,11 @@ if TYPE_CHECKING:
     from app.core import CompanionCore
 
 logger = logging.getLogger(__name__)
+
+
+def _wall_now() -> int:
+    """Epoch seconds for read-only runtime evidence (independent of the injectable loop clock)."""
+    return int(_wall_time.time())
 
 _REDLINE_RULES = (
     ("R1", re.compile(r"sk-|AIza|Bearer[ \t]|ghp_|github_pat_|base64,", re.IGNORECASE)),
@@ -117,10 +123,45 @@ class AsyncWorker:
         self._thread: threading.Thread | None = None
         self._mod_jobs: list[tuple[int, Callable[[], None]]] = []
         self._fast_job_count = 0
+        # Read-only runtime evidence for the developer panel (never read by any decision path).
+        self._redline_mounted = False
+        self._memory_work = False
+        self._last_drain_at: int | None = None
+        self._last_git_commit_at: int | None = None
+        self._last_git_commit_ok: bool | None = None
+        self._mod_job_runs: dict[int, int] = {}
 
     @property
     def mod_job_count(self) -> int:
         return len(self._mod_jobs) + self._fast_job_count
+
+    def status(self) -> dict[str, object]:
+        """Read-only runtime evidence: no scheduling, no IO, no thread or lock side effects."""
+        with self._start_lock:
+            thread = self._thread
+        queue = fast_worker_queue.get_fast_worker_queue()
+        depth = getattr(queue, "depth", None)
+        return {
+            "alive": thread is not None and thread.is_alive(),
+            "memory_work": self._memory_work,
+            "redline_mounted": self._redline_mounted,
+            "last_drain_at": self._last_drain_at,
+            "last_git_commit_at": self._last_git_commit_at,
+            "last_git_commit_ok": self._last_git_commit_ok,
+            "mod_jobs": tuple(
+                {
+                    "index": index,
+                    "interval_seconds": interval / _NS_PER_SECOND,
+                    "last_run_at": self._mod_job_runs.get(index),
+                }
+                for index, (interval, _callback) in enumerate(tuple(self._mod_jobs))
+            ),
+            "queue_depth": depth() if callable(depth) else None,
+        }
+
+    def _drain_once(self) -> None:
+        self._core.pager.periodic_drain()
+        self._last_drain_at = _wall_now()
 
     def is_alive(self) -> bool:
         """Read-only liveness probe: no scheduling, thread or IO side effects."""
@@ -162,6 +203,7 @@ class AsyncWorker:
             if self._cfg.enabled:
                 # Redline guard only protects the memory pipeline, which a Mod-only worker never runs.
                 self._core.pager.set_redline(scan_redline)
+                self._redline_mounted = True
             self._thread = threading.Thread(target=self._run, name="companion-async-worker", daemon=True)
             self._thread.start()
 
@@ -208,7 +250,7 @@ class AsyncWorker:
         finally:
             session_digest.logger.removeFilter(omit_guarded_failure)
 
-    def _commit_memory(self) -> None:
+    def _commit_memory(self) -> bool:
         step = "repository"
         try:
             memory_dir = Path(self._core.config.paths.memory_dir).resolve()
@@ -229,14 +271,17 @@ class AsyncWorker:
                 )
                 if step == "status" and not result.stdout.strip():
                     break
+            return True
         except Exception:
             # No exception, stdout, stderr, or paths: Git diagnostics may carry user data.
             logger.warning("memory auto-commit failed (%s)", step)
+            return False
 
     def _run(self) -> None:
         now = time.monotonic_ns()
         # `mod_jobs_enabled` alone drives Mod jobs only: no memory drain, idle digest or git commit.
         memory_work = bool(self._cfg.enabled)
+        self._memory_work = memory_work
         drain_ns = self._cfg.drain_interval_seconds * _NS_PER_SECOND
         digest_ns = session_digest.DIGEST_IDLE_POLL_SECONDS * _NS_PER_SECOND
         # 0 disables automatic git commits entirely: no commit on any cycle and no deadline entry,
@@ -280,7 +325,7 @@ class AsyncWorker:
         polls = ()
         if memory_work and (fast_schedule or isolate_light_jobs):
             polls = (
-                CorePoll(lambda: self._core.pager.periodic_drain(), next_drain, drain_ns,
+                CorePoll(self._drain_once, next_drain, drain_ns,
                          time.monotonic_ns, "periodic memory drain failed"),
                 CorePoll(self._poll_digest, next_digest, digest_ns, time.monotonic_ns,
                          "idle session digest failed", digest=True),
@@ -290,7 +335,7 @@ class AsyncWorker:
                 poll_deadlines = [poll.tick(self._submit) for poll in polls]
             elif memory_work and time.monotonic_ns() >= next_drain:
                 try:
-                    self._core.pager.periodic_drain()
+                    self._drain_once()
                 except Exception:
                     logger.warning("periodic memory drain failed")
                 next_drain = time.monotonic_ns() + drain_ns
@@ -306,7 +351,8 @@ class AsyncWorker:
             if self._stop_event.is_set():
                 return
             if next_git is not None and time.monotonic_ns() >= next_git:
-                self._commit_memory()
+                self._last_git_commit_ok = self._commit_memory()
+                self._last_git_commit_at = _wall_now()
                 next_git = time.monotonic_ns() + git_ns
             if polls:
                 candidates = [due for due in poll_deadlines if due is not None]
@@ -329,6 +375,7 @@ class AsyncWorker:
                     except Exception:
                         logger.warning("mod scheduled job failed")
                     finally:
+                        self._mod_job_runs[index] = _wall_now()
                         if index in host_job_indices:
                             refresh_after_job(host)
                     next_job = _skip_elapsed(next_job + interval, interval)

@@ -105,6 +105,16 @@ class DailySettlement:
             self._closed = True
         return self.wait(timeout)
 
+    def status(self) -> dict[str, object]:
+        """Read-only snapshot for the developer panel (no scheduling, no IO)."""
+        with self._lock:
+            return {
+                "closed": self._closed,
+                "pending_days": tuple(sorted(self._pending_days)),
+                "done_days": tuple(sorted(self._done_days)),
+                "in_flight": sum(1 for thread in self._threads if thread.is_alive()),
+            }
+
     # ------------------------------------------------------------------ 内部
 
     def _window_day(self) -> str:

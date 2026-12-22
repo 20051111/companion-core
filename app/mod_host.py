@@ -719,6 +719,27 @@ class ModHost:
             return None
         return call("mod_host.view", self._view.system_state, key)
 
+    def system_state_keys(self) -> tuple[str, ...]:
+        """Read-only key list for ``system_state``; empty when the view cannot enumerate."""
+        if self._view is None or not self._config.mod_host.enabled:
+            return ()
+        getter = getattr(self._view, "system_state_keys", None)
+        if not callable(getter):
+            return ()
+        return call("mod_host.view", getter, default=())
+
+    def digest_cards(self) -> tuple[dict[str, object], ...]:
+        """Read-only snapshot of the night-digest cards currently mounted by ``_bind_digest_cards``."""
+        mounted: list[dict[str, object]] = []
+        for provider, mounts in self._digest_mounts.items():
+            for slot, (module, _card, _old) in mounts.items():
+                mounted.append({
+                    "provider": getattr(provider, "__name__", "?").rsplit(".", 1)[-1],
+                    "binder": getattr(module, "__name__", "?").rsplit(".", 1)[-1],
+                    "slot": slot,
+                })
+        return tuple(sorted(mounted, key=lambda item: (str(item["provider"]), str(item["slot"]))))
+
     def mod_config_path(self, name: str) -> Path:
         return self._root / self._config.mod_host.config_dir / f"{name}.yaml"
 

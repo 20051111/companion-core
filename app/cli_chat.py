@@ -123,6 +123,16 @@ class _CoreView:
         prompt = getattr(self._core, "_last_prompt", None)
         return prompt.recalled_ids if prompt is not None else ()
 
+    def system_state_keys(self) -> tuple[str, ...]:
+        """Read-only key list: the synthetic c7 key plus the store's ``system_state`` keys."""
+        keys = {"c7.upcoming_facts"}
+        if self._core is not None:
+            try:
+                keys.update(self._core.store.state_keys())
+            except Exception:
+                logger.warning("mod_host: system state keys unavailable")
+        return tuple(sorted(keys))
+
     def system_state(self, key: str) -> object:
         """With c7_enabled, enabled mods implementing bind_view(view) can read
         view.system_state("c7.upcoming_facts"): up to 8 immutable mappings for the

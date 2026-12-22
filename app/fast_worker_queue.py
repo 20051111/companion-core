@@ -147,6 +147,11 @@ class FastWorkerQueue:
 
     # ------------------------------------------------------------------ public API
 
+    def depth(self) -> int:
+        """Read-only count of accepted-but-not-yet-started tasks (no scheduling side effects)."""
+        with self._condition:
+            return len(self._heap)
+
     def submit(
         self,
         callback: Callable[..., Any],

@@ -393,6 +393,13 @@ class Store:
         row = self._require_open().execute("SELECT value FROM system_state WHERE key = ?", (key,)).fetchone()
         return None if row is None else row[0]
 
+    def state_keys(self) -> tuple[str, ...]:
+        """Read-only key list of the ``system_state`` table (no writes, no schema changes)."""
+        rows = self._require_open().execute(
+            "SELECT key FROM system_state ORDER BY key"
+        ).fetchall()
+        return tuple(str(row[0]) for row in rows)
+
     def set_state(self, key: str, value: str) -> None:
         if not isinstance(key, str) or not key:
             raise StoreError("state key must be a non-empty string")
