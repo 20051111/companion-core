@@ -186,6 +186,28 @@ class ToolSearchResult:
     fetched: tuple[str, ...] = ()
 
 
+def _safe_arguments(arguments: Any) -> str:
+    """回放给端点的 tool_call arguments 必须是合法 JSON 字符串。
+
+    模型偶尔会吐出截断 / 非法 JSON；原样回放会被中转站以 422 拒绝，导致整轮没有回复。
+    非法时退化为 ``{}``——工具执行侧本来就取不到字段，会回可读说明。
+    """
+    if isinstance(arguments, dict):
+        try:
+            return json.dumps(arguments, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return "{}"
+    text = arguments if isinstance(arguments, str) else ""
+    if not text.strip():
+        return "{}"
+    try:
+        json.loads(text)
+    except (TypeError, ValueError):
+        logger.warning("tool call arguments were not valid JSON; replaying {}")
+        return "{}"
+    return text
+
+
 def parse_argument(arguments: Any, name: str) -> str:
     """从模型给的 ``arguments``（JSON 字符串或 dict）里取指定字段；取不到返回空串。"""
     payload: Any = arguments
@@ -259,90 +281,105 @@ def run_tool_search(
     queries: list[str] = []
     fetched: list[str] = []
     text = ""
-    for _ in range(max(1, int(max_rounds))):
-        text, calls = complete(messages, tools=tools)
-        if not calls:
-            return ToolSearchResult(
-                text=text, used=bool(queries or fetched), supported=True,
-                queries=tuple(queries), fetched=tuple(fetched),
-            )
-        messages.append({
-            "role": "assistant",
-            "content": text or "",
-            "tool_calls": [
-                {
-                    "id": call.get("id") or "",
-                    "type": "function",
-                    "function": {
-                        "name": call.get("name") or "", "arguments": call.get("arguments") or "",
-                    },
-                }
-                for call in calls
-            ],
-        })
-        for call in calls:
-            call_id = call.get("id") or ""
-            name = call.get("name")
-            label = ""
-            if name == "web_search" and use_search:
-                argument = parse_argument(call.get("arguments"), "query")
-                queries.append(argument)
-                label = argument
-                runner: Callable[[], str] = lambda arg=argument: executor(arg)
-            elif name == "fetch_url" and fetch_executor is not None:
-                argument = parse_argument(call.get("arguments"), "url")
-                fetched.append(argument)
-                label = argument
-                runner = lambda arg=argument: fetch_executor(arg)
-            elif name == "get_exchange_rate" and exchange_rate_executor is not None:
-                base = parse_argument(call.get("arguments"), "base").upper()
-                target = parse_argument(call.get("arguments"), "target").upper()
-                label = f"{base}->{target}"
-                fetched.append(f"exchange_rate:{label}")
-                runner = lambda b=base, t=target: exchange_rate_executor(b, t)
-            elif name == "get_weather" and weather_executor is not None:
-                city = parse_argument(call.get("arguments"), "city")
-                label = city
-                fetched.append(f"weather:{city}")
-                runner = lambda c=city: weather_executor(c)
-            elif name == "get_stock_quote":
-                symbol = parse_argument(call.get("arguments"), "symbol")
-                label = symbol
-                fetched.append(f"stock:{symbol}")
-                runner = lambda s=symbol: default_stock_executor(s)
-            elif name == "get_news":
-                query = parse_argument(call.get("arguments"), "query")
-                label = query
-                fetched.append(f"news:{query}")
-                runner = lambda q=query: default_news_executor(q)
-            elif name == "search_encyclopedia":
-                keyword = parse_argument(call.get("arguments"), "keyword")
-                label = keyword
-                fetched.append(f"encyclopedia:{keyword}")
-                runner = lambda k=keyword: default_encyclopedia_executor(k)
-            else:
-                messages.append({
-                    "role": "tool", "tool_call_id": call_id, "content": "不支持的工具，本轮忽略。",
-                })
-                continue
-            logger.info("tool_search: %s(%s)", name, label)
-            try:
-                payload = runner()
-            except Exception as exc:  # 执行器失败必须可读，绝不能让模型以为搜到了
-                logger.warning("%s executor failed (%s)", name, type(exc).__name__)
-                payload = "工具执行失败，本轮无法获取该数据，请如实告知用户。"
+    try:
+        for round_index in range(max(1, int(max_rounds))):
+            text, calls = complete(messages, tools=tools)
+            if not calls:
+                return ToolSearchResult(
+                    text=text, used=bool(queries or fetched), supported=True,
+                    queries=tuple(queries), fetched=tuple(fetched),
+                )
             messages.append({
-                "role": "tool",
-                "tool_call_id": call_id,
-                "content": (payload or "（无结果）")[:MAX_RESULT_CHARS],
+                "role": "assistant",
+                "content": text or "",
+                "tool_calls": [
+                    {
+                        "id": call.get("id") or f"call_{round_index}_{index}",
+                        "type": "function",
+                        "function": {
+                            "name": call.get("name") or "",
+                            # 回放给端点的 arguments 必须是合法 JSON：模型偶尔会吐出截断/非法 JSON，
+                            # 原样回放会被中转站以 422 拒绝，整轮就没有回复了。
+                            "arguments": _safe_arguments(call.get("arguments")),
+                        },
+                    }
+                    for index, call in enumerate(calls)
+                ],
             })
+            for index, call in enumerate(calls):
+                call_id = call.get("id") or f"call_{round_index}_{index}"
+                name = call.get("name")
+                label = ""
+                if name == "web_search" and use_search:
+                    argument = parse_argument(call.get("arguments"), "query")
+                    queries.append(argument)
+                    label = argument
+                    runner: Callable[[], str] = lambda arg=argument: executor(arg)
+                elif name == "fetch_url" and fetch_executor is not None:
+                    argument = parse_argument(call.get("arguments"), "url")
+                    fetched.append(argument)
+                    label = argument
+                    runner = lambda arg=argument: fetch_executor(arg)
+                elif name == "get_exchange_rate" and exchange_rate_executor is not None:
+                    base = parse_argument(call.get("arguments"), "base").upper()
+                    target = parse_argument(call.get("arguments"), "target").upper()
+                    label = f"{base}->{target}"
+                    fetched.append(f"exchange_rate:{label}")
+                    runner = lambda b=base, t=target: exchange_rate_executor(b, t)
+                elif name == "get_weather" and weather_executor is not None:
+                    city = parse_argument(call.get("arguments"), "city")
+                    label = city
+                    fetched.append(f"weather:{city}")
+                    runner = lambda c=city: weather_executor(c)
+                elif name == "get_stock_quote":
+                    symbol = parse_argument(call.get("arguments"), "symbol")
+                    label = symbol
+                    fetched.append(f"stock:{symbol}")
+                    runner = lambda s=symbol: default_stock_executor(s)
+                elif name == "get_news":
+                    query = parse_argument(call.get("arguments"), "query")
+                    label = query
+                    fetched.append(f"news:{query}")
+                    runner = lambda q=query: default_news_executor(q)
+                elif name == "search_encyclopedia":
+                    keyword = parse_argument(call.get("arguments"), "keyword")
+                    label = keyword
+                    fetched.append(f"encyclopedia:{keyword}")
+                    runner = lambda k=keyword: default_encyclopedia_executor(k)
+                else:
+                    messages.append({
+                        "role": "tool", "tool_call_id": call_id, "content": "不支持的工具，本轮忽略。",
+                    })
+                    continue
+                logger.info("tool_search: %s(%s)", name, label)
+                try:
+                    payload = runner()
+                except Exception as exc:  # 执行器失败必须可读，绝不能让模型以为搜到了
+                    logger.warning("%s executor failed (%s)", name, type(exc).__name__)
+                    payload = "工具执行失败，本轮无法获取该数据，请如实告知用户。"
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": (payload or "（无结果）")[:MAX_RESULT_CHARS],
+                })
 
-    # 轮数用尽：再问一次且不再给工具，强制模型定稿。
-    text, _ = complete(messages)
-    return ToolSearchResult(
-        text=text or "", used=bool(queries or fetched), supported=True,
-        queries=tuple(queries), fetched=tuple(fetched),
-    )
+        # 轮数用尽：再问一次且不再给工具，强制模型定稿。
+        text, _ = complete(messages)
+        return ToolSearchResult(
+            text=text or "", used=bool(queries or fetched), supported=True,
+            queries=tuple(queries), fetched=tuple(fetched),
+        )
+    except Exception as exc:
+        # 工具链路是**增强**而非主链路：任何失败（端点 422 / 超时 / 协议不认）都退回普通 chat，
+        # 绝不能让整轮没有回复（实测 2026-12-23：一次 422 让回合静默消失）。
+        logger.warning("tool-calling path failed (%s); falling back to plain chat", type(exc).__name__)
+        reply = client.chat(
+            system_instruction=system_instruction, history=history, user_text=user_text,
+        )
+        return ToolSearchResult(
+            text=reply, used=bool(queries or fetched), supported=False,
+            queries=tuple(queries), fetched=tuple(fetched),
+        )
 
 
 def _http_post_json(

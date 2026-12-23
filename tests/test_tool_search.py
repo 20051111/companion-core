@@ -371,3 +371,48 @@ def test_default_weather_executor_formats_open_meteo(monkeypatch):
     monkeypatch.setattr(tool_search, "_http_get_json", fake_get)
     body = tool_search.default_weather_executor("北京")
     assert "北京 · 中国" in body and "晴" in body and "3.2°C" in body
+
+
+def test_replayed_arguments_are_always_valid_json():
+    assert tool_search._safe_arguments('{"query": "x"}') == '{"query": "x"}'
+    assert tool_search._safe_arguments("") == "{}"
+    assert tool_search._safe_arguments("not json") == "{}"
+    assert tool_search._safe_arguments('{"query": "截断') == "{}"
+    assert tool_search._safe_arguments({"query": "x"}) == '{"query": "x"}'
+    assert tool_search._safe_arguments(None) == "{}"
+
+
+def test_tool_call_without_id_gets_a_synthesised_one():
+    client = _FakeClient([
+        ("", [{"id": "", "name": "web_search", "arguments": '{"query": "q"}'}]),
+        ("定稿", []),
+    ])
+    run_tool_search(
+        client, system_instruction="S", history=[], user_text="x",
+        executor=lambda q: "结果",
+    )
+    assistant = next(m for m in client.calls[1]["messages"] if m["role"] == "assistant")
+    assert assistant["tool_calls"][0]["id"].startswith("call_")
+    tool_msg = next(m for m in client.calls[1]["messages"] if m["role"] == "tool")
+    assert tool_msg["tool_call_id"] == assistant["tool_calls"][0]["id"]
+
+
+def test_endpoint_failure_falls_back_to_plain_chat_instead_of_losing_the_turn():
+    """实测 2026-12-23：中转站一次 422 让整轮没有回复；工具链路失败必须退回普通 chat。"""
+
+    class _Boom:
+        def build_messages(self, *, system_instruction, history, user_text):
+            return [{"role": "user", "content": user_text}]
+
+        def complete(self, messages, *, tools=None):
+            raise RuntimeError("422 Unprocessable Entity")
+
+        def chat(self, *, system_instruction, history, user_text):
+            return "退回普通对话的回复"
+
+    result = run_tool_search(
+        _Boom(), system_instruction="S", history=[], user_text="x",
+        executor=lambda q: "结果",
+    )
+    assert result.text == "退回普通对话的回复"
+    assert result.supported is False and result.used is False
