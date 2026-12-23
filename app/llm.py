@@ -772,6 +772,9 @@ class OpenAICompatClient(_MainChatOptions):
         except LLMError:
             raise
         except Exception as exc:
+            # 端点拒绝（422 / 400 等）时把 SDK 异常串落一条 WARNING：它通常带响应体里的原因，
+            # 是排查「工具链路被中转站拒」的唯一线索（2026-12-23 实测需要）。
+            logger.warning("openai-compat tool call failed: %s", str(exc)[:400])
             raise LLMError(f"openai-compat tool call failed: {exc}") from exc
 
         self._last_usage = _extract_openai_usage(getattr(response, "usage", None))

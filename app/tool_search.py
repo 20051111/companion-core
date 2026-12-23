@@ -363,8 +363,12 @@ def run_tool_search(
                     "content": (payload or "（无结果）")[:MAX_RESULT_CHARS],
                 })
 
-        # 轮数用尽：再问一次且不再给工具，强制模型定稿。
-        text, _ = complete(messages)
+        # 轮数用尽：再问一次且不再给工具，强制模型定稿（端点偶发拒绝时重试一次）。
+        try:
+            text, _ = complete(messages)
+        except Exception as exc:
+            logger.warning("tool-search final call failed (%s); retrying once", type(exc).__name__)
+            text, _ = complete(messages)
         return ToolSearchResult(
             text=text or "", used=bool(queries or fetched), supported=True,
             queries=tuple(queries), fetched=tuple(fetched),
