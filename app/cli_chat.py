@@ -27,7 +27,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.async_worker import AsyncWorker as _AsyncWorker
-from app.capabilities import MEDIA_DESCRIBE, declared_capabilities
+from app.capabilities import MEDIA_DESCRIBE, declared_capabilities, negotiate
 from app.config import Config, ConfigError, LoggingCfg, find_repo_root, load_config as _load_config
 from app.context_builder import ContextBuildError, ContextBuilder, format_local_time
 from app.core import CompanionCore, CoreError, split_bubbles
@@ -41,7 +41,7 @@ from app.llm import (
     background_openai_kwargs, build_background_openai_client, build_fallback_client,
 )
 from app.media import MediaLibrary
-from app.media_descriptions import MediaDescriptionLog
+from app.media_descriptions import MediaDescriptionLog, build_kernel_media_describer
 from app.memory_pager import EvictResult, MemoryPager, PURIFY_DRAIN_INTERVAL_SECONDS
 from app.mod_host import ModHost
 from app.rawlog import RawLog, RawLogError, RawMessage
@@ -314,19 +314,21 @@ def build_core(
         max_image_bytes=cfg.media.max_image_bytes, max_audio_bytes=cfg.media.max_audio_bytes,
         max_image_pixels=cfg.media.max_image_pixels, max_audio_seconds=cfg.media.max_audio_seconds,
     ) if cfg.media.enabled else None
-    # C3: the short-description log is wired only when a mod actually registered a
-    # ``media.describe`` backend. The probe is a pure registry lookup (no import, no file,
-    # no directory), so a media-enabled build without a describing mod keeps the purify
-    # material byte-identical and performs zero extra IO. Without a registered backend the
-    # keyword is not forwarded at all and the pager stays in its closed state.
+    # C3: wire the short-description log when a mod registered ``media.describe`` OR when the
+    # kernel's own default describer (backed by multimodal ``client.chat_rich``) is available.
+    # Mod-owned backend_registry stays untouched so C0 capability equality is preserved.
+    kernel_describer = None
     media_descriptions = None
     if cfg.media.enabled:
+        input_caps = negotiate(declared_capabilities(cfg), getattr(client, "capabilities", frozenset()))
+        kernel_describer = build_kernel_media_describer(client, capabilities=input_caps)
         try:
             service = getattr(mod_host, "media_service", None)
-            if callable(getattr(service, "has", None)) and service.has(MEDIA_DESCRIBE):
-                media_descriptions = MediaDescriptionLog(memory_dir)
+            has_mod_describer = callable(getattr(service, "has", None)) and service.has(MEDIA_DESCRIBE)
         except (Exception, SystemExit):
-            media_descriptions = None
+            has_mod_describer = False
+        if has_mod_describer or kernel_describer is not None:
+            media_descriptions = MediaDescriptionLog(memory_dir)
     raw_log = RawLog(memory_dir / "raw_logs.jsonl", clock=_now)
     store = Store(cfg.paths.db_path, categories=cfg.pager.categories, clock=_now)
     try:
@@ -404,6 +406,8 @@ def build_core(
             fallback_client=fallback_client, gate=gate, inject=inject,
             media_library=media_library,
         )
+        if kernel_describer is not None:
+            core._media_describer = kernel_describer
         # Reading existing facts is independent of the agy-only v8 extraction contract.
         upcoming_facts = None
         if getattr(cfg, "c7_enabled", False) is True:

@@ -85,11 +85,13 @@ __all__ = [
     "NetExplorePrompt",
     "NetExploreLimiter",
     "UrlBodyClient",
+    "HostSearchClient",
     "build_net_explore_prompt",
     "normalize_net_results",
     "net_explore_workdir",
     "build_net_client_params",
     "fetch_url_body",
+    "fetch_url_metadata",
 ]
 
 
@@ -667,15 +669,38 @@ def build_net_client_params(*, backend: Any, models: Any, mode: str = "search") 
 
 
 class _TextExtractor(HTMLParser):
-    """把 HTML 提取为可读纯文本，跳过 script/style/noscript/svg/template。"""
+    """把 HTML 提取为可读纯文本，同时捕获标题、meta 简介与 JSON-LD 视频/文章元信息。"""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._skip_depth = 0
+        self._in_title = False
+        self._in_ld_json = False
+        self._title_parts: list[str] = []
+        self._ld_parts: list[str] = []
+        self._ld_blobs: list[str] = []
+        self._meta: dict[str, str] = {}
         self._parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         low = tag.lower()
+        attr_map = {str(k).lower(): (v or "") for k, v in attrs if k}
+        if low == "meta":
+            key = (attr_map.get("property") or attr_map.get("name") or "").strip().lower()
+            content = attr_map.get("content", "").strip()
+            if key in ("description", "og:title", "og:description", "twitter:title", "twitter:description") and content:
+                self._meta.setdefault(key, content)
+            return
+        if low == "title" and self._skip_depth == 0:
+            self._in_title = True
+            return
+        if low == "script":
+            stype = attr_map.get("type", "").split(";", 1)[0].strip().lower()
+            if stype == "application/ld+json" and self._skip_depth == 0:
+                self._in_ld_json = True
+                self._ld_parts = []
+            self._skip_depth += 1
+            return
         if low in _SKIP_TAGS:
             self._skip_depth += 1
         elif self._skip_depth == 0 and low in _BLOCK_TAGS:
@@ -683,6 +708,19 @@ class _TextExtractor(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         low = tag.lower()
+        if low == "title":
+            self._in_title = False
+            return
+        if low == "script":
+            if self._in_ld_json:
+                self._in_ld_json = False
+                blob = "".join(self._ld_parts).strip()
+                if blob and len(self._ld_blobs) < 8:
+                    self._ld_blobs.append(blob)
+                self._ld_parts = []
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
         if low in _SKIP_TAGS:
             if self._skip_depth > 0:
                 self._skip_depth -= 1
@@ -690,11 +728,49 @@ class _TextExtractor(HTMLParser):
             self._parts.append("\n")
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth == 0 and data:
+        if not data:
+            return
+        if self._in_ld_json:
+            self._ld_parts.append(data)
+            return
+        if self._in_title:
+            self._title_parts.append(data)
+            return
+        if self._skip_depth == 0:
             self._parts.append(data)
 
     def get_text(self) -> str:
         return "".join(self._parts)
+
+    def get_metadata(self) -> dict[str, str]:
+        title = "".join(self._title_parts).strip() or self._meta.get("og:title") or self._meta.get("twitter:title") or ""
+        description = self._meta.get("og:description") or self._meta.get("description") or self._meta.get("twitter:description") or ""
+        transcript = ""
+        for blob in self._ld_blobs:
+            try:
+                parsed = json.loads(blob)
+            except Exception:
+                continue
+            nodes = parsed if isinstance(parsed, list) else [parsed]
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                graph = node.get("@graph")
+                if isinstance(graph, list):
+                    nodes.extend(item for item in graph if isinstance(item, dict))
+                if not title and isinstance(node.get("name"), str) and node["name"].strip():
+                    title = node["name"].strip()
+                if not description and isinstance(node.get("description"), str) and node["description"].strip():
+                    description = node["description"].strip()
+                for key in ("transcript", "caption", "articleBody"):
+                    val = node.get(key)
+                    if not transcript and isinstance(val, str) and val.strip():
+                        transcript = val.strip()
+        return {
+            "title": title,
+            "description": description,
+            "transcript": transcript,
+        }
 
 
 def _resolve_public_ips(hostname: str, *, resolver: Callable[..., list[Any]] | None = None) -> bool:
@@ -717,30 +793,52 @@ def _resolve_public_ips(hostname: str, *, resolver: Callable[..., list[Any]] | N
     return True
 
 
-def _extract_body_text(raw: bytes, content_type: str, charset: str | None) -> str:
-    """解码响应字节并抽取可读正文；仅接受文本 / HTML / JSON / XML。"""
+def _extract_page_info(raw: bytes, content_type: str, charset: str | None) -> dict[str, str]:
+    """解码响应字节并抽取标题、简介、字幕/正文；仅接受文本 / HTML / JSON / XML。"""
     ctype = content_type.split(";", 1)[0].strip().lower()
     if ctype and not (
         ctype.startswith("text/")
         or ctype in ("application/json", "application/xml", "application/xhtml+xml")
     ):
-        return ""
+        return {"title": "", "summary": "", "body": ""}
     encoding = (charset or "").strip() or "utf-8"
     try:
         text = raw.decode(encoding, errors="replace")
     except LookupError:
         text = raw.decode("utf-8", errors="replace")
+    title = ""
+    description = ""
+    transcript = ""
     if "html" in ctype or (not ctype and "<html" in text[:1024].lower()):
         parser = _TextExtractor()
         try:
             parser.feed(text)
             parser.close()
         except Exception:
-            return ""
+            return {"title": "", "summary": "", "body": ""}
+        meta = parser.get_metadata()
+        title = _clean_field(re.sub(r"\s+", " ", meta["title"]), MAX_TITLE_CHARS) or ""
+        description = _clean_field(re.sub(r"\s+", " ", meta["description"]), MAX_SUMMARY_CHARS) or ""
+        transcript = _clean_field(re.sub(r"\s+", " ", meta["transcript"]), MAX_BODY_CHARS) or ""
         text = parser.get_text()
-    # 折叠连续空白并保留单空格，剥离控制字符，截断到 MAX_BODY_CHARS。
-    cleaned = _clean_field(re.sub(r"\s+", " ", text), MAX_BODY_CHARS)
-    return cleaned or ""
+    body_text = _clean_field(re.sub(r"\s+", " ", text), MAX_BODY_CHARS) or ""
+    parts: list[str] = []
+    if title and title not in body_text[:200]:
+        parts.append(title)
+    if description and description not in body_text[:400]:
+        parts.append(description)
+    if transcript and transcript not in body_text:
+        parts.append(transcript)
+    if body_text:
+        parts.append(body_text)
+    combined_body = _clean_field(" ".join(parts), MAX_BODY_CHARS) or ""
+    summary = description or _clean_field(transcript or body_text, MAX_SUMMARY_CHARS) or ""
+    return {"title": title, "summary": summary, "body": combined_body}
+
+
+def _extract_body_text(raw: bytes, content_type: str, charset: str | None) -> str:
+    """解码响应字节并抽取可读正文；仅接受文本 / HTML / JSON / XML。"""
+    return _extract_page_info(raw, content_type, charset)["body"]
 
 
 class _NoRedirectHandler(urllib_request.HTTPRedirectHandler):
@@ -765,17 +863,18 @@ def _build_ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context()
 
 
-def fetch_url_body(
+def _fetch_url_info(
     url: str,
     *,
     timeout_seconds: float = MAX_TIMEOUT_SECONDS,
     resolver: Callable[..., list[Any]] | None = None,
     opener: Any | None = None,
-) -> str:
-    """受控只读抓取单个 HTTP(S) URL 的可读正文；任何拦截或失败返回空字符串。"""
+) -> dict[str, str]:
+    """受控只读抓取单个 HTTP(S) URL 的标题、摘要与正文；任何拦截或失败返回空字段。"""
+    empty = {"title": "", "summary": "", "body": "", "url": ""}
     current = _clean_url(url, MAX_URL_BODY_QUERY_CHARS)
     if current is None:
-        return ""
+        return empty
     timeout = max(1.0, min(float(timeout_seconds), float(MAX_TIMEOUT_SECONDS)))
     http_opener = (
         urllib_request.build_opener(
@@ -788,9 +887,9 @@ def fetch_url_body(
     for _ in range(MAX_FETCH_REDIRECTS + 1):
         hostname = urlsplit(current).hostname
         if not isinstance(hostname, str) or _host_is_blocked(hostname):
-            return ""
+            return empty
         if not _resolve_public_ips(hostname, resolver=resolver):
-            return ""
+            return empty
         req = urllib_request.Request(
             current,
             headers={
@@ -808,17 +907,17 @@ def fetch_url_body(
                 if status in (301, 302, 303, 307, 308):
                     location = headers.get("Location") if headers is not None else None
                     if not isinstance(location, str) or not location.strip():
-                        return ""
+                        return empty
                     nxt = _clean_url(urljoin(current, location.strip()), MAX_URL_BODY_QUERY_CHARS)
                     if nxt is None:
-                        return ""
+                        return empty
                     current = nxt
                     continue
                 if not isinstance(status, int) or not 200 <= status < 300:
-                    return ""
+                    return empty
                 raw = resp.read(MAX_FETCH_BYTES + 1)
                 if not isinstance(raw, (bytes, bytearray)):
-                    return ""
+                    return empty
                 raw_bytes = bytes(raw[:MAX_FETCH_BYTES])
                 content_type = ""
                 charset: str | None = None
@@ -827,21 +926,45 @@ def fetch_url_body(
                     get_charset = getattr(headers, "get_content_charset", None)
                     if callable(get_charset):
                         charset = get_charset()
-                return _extract_body_text(raw_bytes, content_type, charset)
+                info = _extract_page_info(raw_bytes, content_type, charset)
+                info["url"] = current
+                return info
         except HTTPError as exc:
             if exc.code in (301, 302, 303, 307, 308):
                 location = exc.headers.get("Location") if exc.headers is not None else None
                 if not isinstance(location, str) or not location.strip():
-                    return ""
+                    return empty
                 nxt = _clean_url(urljoin(current, location.strip()), MAX_URL_BODY_QUERY_CHARS)
                 if nxt is None:
-                    return ""
+                    return empty
                 current = nxt
                 continue
-            return ""
+            return empty
         except (URLError, OSError, TimeoutError, ValueError):
-            return ""
-    return ""
+            return empty
+    return empty
+
+
+def fetch_url_metadata(
+    url: str,
+    *,
+    timeout_seconds: float = MAX_TIMEOUT_SECONDS,
+    resolver: Callable[..., list[Any]] | None = None,
+    opener: Any | None = None,
+) -> dict[str, str]:
+    """受控只读抓取单个 HTTP(S) URL 的标题、摘要与正文。"""
+    return _fetch_url_info(url, timeout_seconds=timeout_seconds, resolver=resolver, opener=opener)
+
+
+def fetch_url_body(
+    url: str,
+    *,
+    timeout_seconds: float = MAX_TIMEOUT_SECONDS,
+    resolver: Callable[..., list[Any]] | None = None,
+    opener: Any | None = None,
+) -> str:
+    """受控只读抓取单个 HTTP(S) URL 的可读正文；任何拦截或失败返回空字符串。"""
+    return _fetch_url_info(url, timeout_seconds=timeout_seconds, resolver=resolver, opener=opener)["body"]
 
 
 def _extract_url_from_user_text(user_text: str) -> str | None:
@@ -883,3 +1006,51 @@ class UrlBodyClient:
             {NET_EXPLORE_RESULT_KEY: [{"url": url, "body": body}]},
             ensure_ascii=False,
         )
+
+
+_QUERY_URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+", re.IGNORECASE)
+
+
+class HostSearchClient:
+    """BYOK / 宿主受控只读检索客户端：URL 查询直接抽取标题与摘要，无 agy 依赖。"""
+
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = MAX_TIMEOUT_SECONDS,
+        resolver: Callable[..., list[Any]] | None = None,
+        opener: Any | None = None,
+    ) -> None:
+        self._timeout_seconds = max(1.0, min(float(timeout_seconds), float(MAX_TIMEOUT_SECONDS)))
+        self._resolver = resolver
+        self._opener = opener
+
+    def chat(self, *, system_instruction: str, history: list[dict], user_text: str) -> str:
+        query = _extract_url_from_user_text(user_text) or ""
+        match = _QUERY_URL_RE.search(query)
+        if match is not None:
+            url = match.group(0).rstrip(".,!?:;)]}，。！？；")
+            info = fetch_url_metadata(
+                url,
+                timeout_seconds=self._timeout_seconds,
+                resolver=self._resolver,
+                opener=self._opener,
+            )
+            title = info.get("title") or ""
+            summary = info.get("summary") or ""
+            final_url = info.get("url") or url
+            if title or summary:
+                return json.dumps(
+                    {
+                        NET_EXPLORE_RESULT_KEY: [
+                            {
+                                "title": title or final_url,
+                                "summary": summary or title,
+                                "url": final_url,
+                                "relevance": "用户发送链接的页面摘录",
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+        return json.dumps({NET_EXPLORE_RESULT_KEY: []}, ensure_ascii=False)

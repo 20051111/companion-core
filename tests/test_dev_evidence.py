@@ -52,8 +52,9 @@ def test_fast_worker_queue_depth_counts_queued_tasks():
         started.set()
         release.wait(5)
 
-    queue.submit(blocker)
+    queue.submit(blocker, label="demo_blocker")
     assert started.wait(5) is True
+    assert queue.current_task() == "demo_blocker"
     queue.submit(lambda: None)
     # 第一个任务正在执行，第二个仍在堆里。
     assert queue.depth() >= 1
@@ -61,3 +62,36 @@ def test_fast_worker_queue_depth_counts_queued_tasks():
     release.set()
     queue.shutdown(wait=True)
     assert queue.depth() == 0
+    assert queue.current_task() is None
+
+
+def test_mod_host_recent_errors_records_sanitized_snapshot_only(tmp_path, monkeypatch):
+    from types import ModuleType
+    from app import mod_host
+    from app.config import ModHostCfg
+
+    cfg_dir = tmp_path / ModHostCfg().config_dir
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "boom.yaml").write_text("enabled: true\nmodule: mods.boom\n", encoding="utf-8")
+
+    mod = ModuleType("mods.boom")
+
+    def bad_start():
+        raise ValueError("secret-token-should-never-appear")
+
+    mod.on_process_start = bad_start
+    monkeypatch.setattr(mod_host, "_import_mod", lambda root, decl: mod)
+
+    cfg = SimpleNamespace(mod_host=ModHostCfg(enabled=True))
+    host = mod_host.ModHost(tmp_path, cfg, clock=lambda: 1765121400)
+    assert host.recent_errors() == {}
+
+    host.call_hook("on_process_start")
+    errors = host.recent_errors()
+    assert "boom" in errors
+    assert errors["boom"] == {
+        "hook": "on_process_start",
+        "error_type": "ValueError",
+        "at": 1765121400,
+    }
+    assert "secret" not in str(errors)

@@ -141,6 +141,7 @@ class AsyncWorker:
             thread = self._thread
         queue = fast_worker_queue.get_fast_worker_queue()
         depth = getattr(queue, "depth", None)
+        current = getattr(queue, "current_task", None)
         return {
             "alive": thread is not None and thread.is_alive(),
             "memory_work": self._memory_work,
@@ -157,6 +158,7 @@ class AsyncWorker:
                 for index, (interval, _callback) in enumerate(tuple(self._mod_jobs))
             ),
             "queue_depth": depth() if callable(depth) else None,
+            "current_task": current() if callable(current) else None,
         }
 
     def _drain_once(self) -> None:

@@ -649,6 +649,23 @@ class Runtime:
             entry = self._latest_entry()
             results = entry.get("results", ()) if entry is not None else ()
             first = results[0] if results else {}
+            recent_links: list[dict] = []
+            for key in reversed(self._order):
+                cached = self._cache.get(key)
+                if not isinstance(cached, dict):
+                    continue
+                items = cached.get("results") or ()
+                head = items[0] if items and isinstance(items[0], dict) else {}
+                display_url = cached.get("display_url", "")
+                recent_links.append({
+                    "host": _host_of(display_url),
+                    "url": display_url,
+                    "title": _clip(head.get("title"), MAX_ITEM_TITLE_CHARS),
+                    "summary": _clip(head.get("summary"), MAX_ITEM_SUMMARY_CHARS),
+                    "at": cached.get("saved_at"),
+                })
+                if len(recent_links) >= 5:
+                    break
             return {
                 "ready": entry is not None,
                 "pending": bool(self._pending),
@@ -656,6 +673,7 @@ class Runtime:
                 "network": callable(self._explore),
                 "last_url": entry.get("display_url", "") if entry is not None else "",
                 "last_title": first.get("title", "") if isinstance(first, dict) else "",
+                "recent_links": recent_links,
                 "counters": dict(self._counters),
             }
         except Exception as exc:

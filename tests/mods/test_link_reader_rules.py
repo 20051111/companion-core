@@ -256,6 +256,16 @@ def test_domain_refresh_preserves_real_url_window(tmp_path, monkeypatch, window)
     assert "离线摘录2" in blocks[0] and "离线摘录1" not in blocks[0]
     assert len(requests) == 4
 
+    # 窗口重叠期间：仅点名另一域名但未明确询问摘录，不应注入任一方摘录。
+    for number, domain in enumerate(("first.example", "second.example"), start=40):
+        url = f"https://{domain}/overlap"
+        _, (placeholder,) = turn(number, url)
+        assert "尚未读取到该链接内容" in placeholder
+        requests[-1].set_result([{"title": f"重叠摘录{number - 39}", "url": url}])
+    hits, blocks = turn(42, "我顺便提一下 first.example")
+    assert any(h.rule_id == DOMAIN_RULE_ID and not h.carried for h in hits)
+    assert blocks == ()
+
 
 # --------------------------------------------------------------------------- 源码纪律
 

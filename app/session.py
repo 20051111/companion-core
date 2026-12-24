@@ -21,8 +21,11 @@ from app.media import (
     AUDIO_UNAVAILABLE_PLACEHOLDER, DIRECT_READ_AUDIO_MIMES, MediaCandidate, MediaError,
     MediaLibrary, MediaRejectionReason, audio_to_wav, gate_media,
 )
-from app.media_descriptions import MAX_TEXT_CHARS as DESCRIPTIONS_MAX_TEXT_CHARS
-from app.media_descriptions import MediaDescriptionLog
+from app.media_descriptions import (
+    MAX_TEXT_CHARS as DESCRIPTIONS_MAX_TEXT_CHARS,
+    MediaDescriptionLog,
+    record_direct_media_descriptions,
+)
 from app.mod_host import PENDING_INBOX_KEY, OutboundMessage, TurnInfo
 from app.outbound_guard import is_sensitive_caption
 from app.rawlog import RawMessage
@@ -1483,10 +1486,44 @@ class TurnCoordinator:
         if turn is not None:
             self._notify_lifecycle("on_turn_end", turn, reply)
         self._notify(self._on_reply, "on_reply", reply)
+        if elements:
+            self._schedule_direct_media_descriptions(batch)
         try:
             self._core.pager.evict()
         except Exception:
             logger.exception("Memory paging failed after reply")
+
+    def _schedule_direct_media_descriptions(
+        self, batch: list[tuple[str, list[str] | None, int]],
+    ) -> None:
+        """Queue C3 background short descriptions for direct-read media refs (zero turn latency)."""
+        describer = getattr(self._core, "_media_describer", None)
+        if not callable(describer) or not self._media_enabled():
+            return
+        library = self._resolve_media_library()
+        if library is None:
+            return
+        memory_dir = getattr(getattr(self._core.config, "paths", None), "memory_dir", None)
+        if not isinstance(memory_dir, str) or not memory_dir:
+            return
+        refs = tuple(
+            self._local_reference(library, ref)
+            for _, media, _ in batch for ref in (media or ())
+            if isinstance(ref, str) and ref
+        )
+        if not refs:
+            return
+        log = MediaDescriptionLog(memory_dir, clock=self._now)
+
+        def _run() -> int:
+            return record_direct_media_descriptions(library, refs, describer=describer, log=log)
+
+        try:
+            from app.fast_worker_queue import get_fast_worker_queue
+
+            get_fast_worker_queue().submit(_run, priority="low")
+        except Exception:
+            logger.warning("C3: failed to queue direct media short description")
 
     def _finish_batch(self) -> None:
         with self._lock:

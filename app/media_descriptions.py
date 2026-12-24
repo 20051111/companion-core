@@ -25,8 +25,10 @@ Contract (C3):
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
+import re
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -34,12 +36,26 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.capabilities import MEDIA_IN_AUDIO, MEDIA_IN_IMAGE
+
+logger = logging.getLogger(__name__)
+
 SOURCE_KERNEL = "kernel"
 MACHINE_GENERATED_NOTE = "机器生成，非原文"
 # The one placeholder text used when a media original is not re-sent with the
 # purify material. It never claims that anything was looked at or heard.
 PURIFY_MEDIA_PLACEHOLDER = "[媒体占位：原件未随提纯原料重发]"
 NO_DESCRIPTION_MARK = "无短描述"
+
+IMAGE_DESCRIBE_INSTRUCTION = (
+    "你是客观媒体标注器。请用一句简洁中文（不超过120字）客观描述这张图片里可见的主要内容，"
+    "不要编造未出现的上下文或揣测用户意图，不要输出任何 XML 标签、Markdown 或寒暄。"
+)
+AUDIO_DESCRIBE_INSTRUCTION = (
+    "你是客观语音标注器。请用一句简洁中文（不超过120字）客观概括这段语音里说到的主要内容，"
+    "不要编造未出现的上下文或揣测用户意图，不要输出任何 XML 标签、Markdown 或寒暄。"
+)
+_BASE64_BLOB_RE = re.compile(r"(?:data:[^;\s]+;base64,|base64,|[A-Za-z0-9+/]{128,}={0,2})", re.IGNORECASE)
 
 MAX_REF_CHARS = 200
 MAX_KIND_CHARS = 32
@@ -245,3 +261,108 @@ class MediaDescriptionLog:
             if record.ref in wanted:
                 found[record.ref] = record.text
         return found
+
+
+def _sanitize_description_text(raw: Any, *, max_chars: int = MAX_TEXT_CHARS) -> str:
+    """Collapse whitespace/control chars and reject empty or Base64-like payloads."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = " ".join(
+        "".join(ch if (ord(ch) >= 0x20 and not (0xD800 <= ord(ch) <= 0xDFFF)) else " " for ch in raw).split()
+    )
+    if not cleaned or _BASE64_BLOB_RE.search(cleaned):
+        return ""
+    return cleaned[:max_chars].strip()
+
+
+def build_kernel_media_describer(
+    client: Any,
+    *,
+    capabilities: Iterable[str],
+) -> Callable[[bytes], str] | None:
+    """Build the kernel default ``media.describe`` backend backed by ``client.chat_rich``.
+
+    Returns ``None`` when ``client`` cannot direct-read images or audio (no IO, no log).
+    A mod registering its own ``media.describe`` backend still takes precedence.
+    """
+    chat_rich = getattr(client, "chat_rich", None)
+    if not callable(chat_rich):
+        return None
+    caps = frozenset(capabilities) & frozenset((MEDIA_IN_IMAGE, MEDIA_IN_AUDIO))
+    if not caps:
+        return None
+
+    def describe_bytes(data: bytes) -> str:
+        from app.media import DIRECT_READ_AUDIO_MIMES, MediaError, audio_to_wav, sniff_media
+
+        if not isinstance(data, bytes) or not data:
+            raise MediaDescriptionError("empty media payload")
+        fmt = sniff_media(data)
+        if fmt.kind == "image":
+            if MEDIA_IN_IMAGE not in caps:
+                raise MediaDescriptionError("image description capability unavailable")
+            raw_reply = chat_rich(
+                system_instruction=IMAGE_DESCRIBE_INSTRUCTION,
+                history=[],
+                user_text="请用一句简洁中文客观描述这张图片的主要内容。",
+                media=({"kind": "image", "mime": fmt.mime, "data": data},),
+            )
+        elif fmt.kind == "audio":
+            if MEDIA_IN_AUDIO not in caps:
+                raise MediaDescriptionError("audio description capability unavailable")
+            if fmt.mime in DIRECT_READ_AUDIO_MIMES:
+                payload, mime = data, fmt.mime
+            else:
+                try:
+                    payload, mime = audio_to_wav(data), "audio/wav"
+                except MediaError as exc:
+                    raise MediaDescriptionError("audio decode failed") from exc
+            raw_reply = chat_rich(
+                system_instruction=AUDIO_DESCRIBE_INSTRUCTION,
+                history=[],
+                user_text="请用一句简洁中文客观概括这段语音的主要内容。",
+                media=({"kind": "audio", "mime": mime, "data": payload},),
+            )
+        else:
+            raise MediaDescriptionError(f"unsupported media kind: {fmt.kind}")
+        cleaned = _sanitize_description_text(raw_reply)
+        if not cleaned:
+            raise MediaDescriptionError("empty or unsafe media description")
+        return cleaned
+
+    return describe_bytes
+
+
+def record_direct_media_descriptions(
+    library: Any,
+    refs: Iterable[Any],
+    *,
+    describer: Callable[[bytes], str],
+    log: MediaDescriptionLog,
+) -> int:
+    """Generate and append missing short descriptions for direct-read media refs.
+
+    Never raises: per-ref failures log one sanitized warning so the main/background loop
+    stays isolated and existing lines in ``descriptions.jsonl`` are never rewritten.
+    """
+    from app.media import is_local_media_ref, sniff_media
+
+    candidates = [ref for ref in dict.fromkeys(refs) if isinstance(ref, str) and ref and is_local_media_ref(ref)]
+    if not candidates:
+        return 0
+    existing = log.lookup_many(candidates)
+    written = 0
+    for ref in candidates:
+        if ref in existing:
+            continue
+        try:
+            data = library.read_bytes(ref)
+            fmt = sniff_media(data)
+            text = _sanitize_description_text(describer(data))
+            if not text:
+                continue
+            log.append(ref=ref, kind=fmt.kind, text=text)
+            written += 1
+        except Exception:
+            logger.warning("kernel media short description failed for one media ref")
+    return written

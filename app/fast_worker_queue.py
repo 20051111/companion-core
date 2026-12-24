@@ -118,13 +118,22 @@ class _TaskFuture(Future):
         super().add_done_callback(notify)
 
 
-class _Task:
-    __slots__ = ("callback", "future", "timeout")
+def _sanitize_task_label(label: object, callback: Callable[..., Any]) -> str:
+    raw = label if isinstance(label, str) and label.strip() else getattr(callback, "__name__", "task")
+    cleaned = "".join(ch if (ch.isalnum() or ch in "._-:") else "_" for ch in str(raw)).strip("_")
+    return (cleaned or "task")[:64]
 
-    def __init__(self, callback: Callable[..., Any], future: Future, timeout: float | None) -> None:
+
+class _Task:
+    __slots__ = ("callback", "future", "timeout", "label")
+
+    def __init__(
+        self, callback: Callable[..., Any], future: Future, timeout: float | None, label: str = "task",
+    ) -> None:
         self.callback = callback
         self.future = future
         self.timeout = timeout
+        self.label = label
 
 
 class FastWorkerQueue:
@@ -144,6 +153,7 @@ class FastWorkerQueue:
         self._thread: Thread | None = None
         self._exec_lock = threading.Lock()
         self._extra_locks = tuple(extra_locks)
+        self._current_task: str | None = None
 
     # ------------------------------------------------------------------ public API
 
@@ -152,12 +162,18 @@ class FastWorkerQueue:
         with self._condition:
             return len(self._heap)
 
+    def current_task(self) -> str | None:
+        """Read-only sanitized label of the currently executing task, or ``None`` when idle."""
+        with self._condition:
+            return self._current_task
+
     def submit(
         self,
         callback: Callable[..., Any],
         *,
         priority: str = DEFAULT_PRIORITY,
         timeout: float | None = None,
+        label: str | None = None,
     ) -> Future:
         """Queue ``callback`` and return a :class:`concurrent.futures.Future`.
 
@@ -185,7 +201,7 @@ class FastWorkerQueue:
                 raise ValueError("timeout must be a positive finite number or None")
 
         future: Future = _TaskFuture()
-        task = _Task(callback, future, timeout)
+        task = _Task(callback, future, timeout, _sanitize_task_label(label, callback))
         with self._condition:
             if self._closed:
                 raise FastWorkerQueueError("fast worker queue is shut down")
@@ -297,6 +313,8 @@ class FastWorkerQueue:
         try:
             with self._execution_locks(deadline):
                 _task_local.deadline = deadline
+                with self._condition:
+                    self._current_task = task.label
                 try:
                     result = self._invoke(task.callback, deadline)
                     if deadline is not None and time.monotonic() >= deadline:
@@ -305,6 +323,8 @@ class FastWorkerQueue:
                             late_result=result,
                         )
                 finally:
+                    with self._condition:
+                        self._current_task = None
                     _task_local.deadline = None
         except BaseException as exc:  # noqa: BLE001 - isolate lock and callback failures
             self._settle_exception(future, exc)

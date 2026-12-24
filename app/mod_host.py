@@ -344,13 +344,24 @@ def _error_type(exc: BaseException) -> str:
         return "***"
 
 
-def call(name: str, fn: Callable[..., T], *args: object, default: T | None = None) -> T | None:
+def call(
+    name: str,
+    fn: Callable[..., T],
+    *args: object,
+    default: T | None = None,
+    on_error: Callable[[str, Exception], None] | None = None,
+) -> T | None:
     try:
         return fn(*args)
     except MediaCapabilityError:
         # MediaService already logged the missing capability at the call site.
         return default
     except Exception as exc:
+        if callable(on_error):
+            try:
+                on_error(name, exc)
+            except Exception:
+                pass
         try:
             message = str(exc)
         except Exception:
@@ -655,6 +666,7 @@ class ModHost:
         # never constructs it (no import, no directory, no file, no thread, no log).
         self._net_limiter: object | None = None
         self._url_delegates: dict[str, tuple[Callable[[TurnInfo], object], Callable[..., Future | None]]] = {}
+        self._recent_errors: dict[str, dict[str, object]] = {}
         self._reload_if_loaded()
 
     def mods(self) -> Mapping[str, ModDeclaration]:
@@ -739,6 +751,30 @@ class ModHost:
                     "slot": slot,
                 })
         return tuple(sorted(mounted, key=lambda item: (str(item["provider"]), str(item["slot"]))))
+
+    def _record_mod_error(self, call_name: str, exc: Exception) -> None:
+        """Store one sanitized error snapshot per mod (hook + error_type + timestamp only)."""
+        if not isinstance(call_name, str) or not call_name.startswith("mods."):
+            return
+        parts = call_name.split(".", 2)
+        if len(parts) < 3:
+            return
+        mod_name, hook_name = parts[1], parts[2]
+        if not mod_name:
+            return
+        now_val = self._clock() if callable(self._clock) else int(time.time())
+        snapshot: dict[str, object] = {
+            "hook": _label(hook_name),
+            "error_type": _label(type(exc).__name__),
+            "at": int(now_val),
+        }
+        with self._state_cache.lock:
+            self._recent_errors[mod_name] = snapshot
+
+    def recent_errors(self) -> dict[str, dict[str, object]]:
+        """Read-only sanitized last-error snapshot per mod (zero secrets, zero traceback/payload)."""
+        with self._state_cache.lock:
+            return {name: dict(entry) for name, entry in self._recent_errors.items()}
 
     def mod_config_path(self, name: str) -> Path:
         return self._root / self._config.mod_host.config_dir / f"{name}.yaml"
@@ -894,6 +930,18 @@ class ModHost:
             net_explore = importlib.import_module("app.net_explore")
             backend = self._mod_backend()
             models = getattr(self._config, "models", None)
+            if self._mod_openai_backend():
+                # BYOK（显式 mod_backend.kind=openai）：url_body 与 search 均由宿主受控只读抓取，
+                # 不启动 agy 子进程，仍守同套非内网/重定向/限流硬边界。
+                raw_timeout = getattr(backend, "timeout_seconds", net_explore.MAX_TIMEOUT_SECONDS)
+                try:
+                    tval = float(raw_timeout)
+                    timeout_s = max(1.0, min(tval, float(net_explore.MAX_TIMEOUT_SECONDS))) if math.isfinite(tval) and tval > 0 else float(net_explore.MAX_TIMEOUT_SECONDS)
+                except (TypeError, ValueError):
+                    timeout_s = float(net_explore.MAX_TIMEOUT_SECONDS)
+                if mode == "url_body":
+                    return net_explore.UrlBodyClient(timeout_seconds=timeout_s)
+                return net_explore.HostSearchClient(timeout_seconds=timeout_s)
             if getattr(backend, "kind", None) != "agy_cli":
                 reason = "backend"
             else:
@@ -1521,9 +1569,10 @@ class ModHost:
                 continue
             if name == "on_process_start" and self._explicit_mods_root:
                 result = call(f"mods.{mod_name}.{name}", self._start_in_workspace, module, callback,
-                              *args, default=default)
+                              *args, default=default, on_error=self._record_mod_error)
             else:
-                result = call(f"mods.{mod_name}.{name}", callback, *args, default=default)
+                result = call(f"mods.{mod_name}.{name}", callback, *args, default=default,
+                              on_error=self._record_mod_error)
             if result is not None:
                 results.append(result)
         if name == "on_process_start" and not self._state_closed:
@@ -1663,7 +1712,7 @@ class ModHost:
                     continue
                 handler = getattr(module, "on_event", None)
                 if callable(handler):
-                    call(f"mods.{mod_name}.on_event", handler, name, payload)
+                    call(f"mods.{mod_name}.on_event", handler, name, payload, on_error=self._record_mod_error)
             for listener in tuple(self._post_event_listeners):
                 try:
                     listener(name, payload)
