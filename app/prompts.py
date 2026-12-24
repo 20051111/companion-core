@@ -262,8 +262,14 @@ def validate_purify_v8_batch(
             raise ValueError(f"{path}.{selector}: invalid value for {route}")
         branch = _V8_BRANCHES[route][operation]
         fields = branch["properties"]
-        if set(branch["required"]) - item.keys() or item.keys() - fields.keys():
+        normalized = {k: v for k, v in item.items() if k in fields or v is not None}
+        if route == "episode" and operation == "glossary":
+            normalized.setdefault("fact", "")
+            normalized.setdefault("ts", "")
+            normalized.setdefault("aliases", [])
+        if set(branch["required"]) - normalized.keys() or normalized.keys() - fields.keys():
             raise ValueError(f"{path}: missing or unexpected fields for {route}/{operation}")
+        item = normalized
         for field, value in item.items():
             _check_v8_field(value, fields[field], f"{path}.{field}")
         result = dict(item)
