@@ -1017,7 +1017,7 @@ class ModHost:
                     and self._mods.get(name) is declaration and declaration.network)
 
         def submit(query: object, *, mode: str, max_results: object = None,
-                   timeout: object = None) -> Future | None:
+                   timeout: object = None, _batch_shared: bool = False) -> Future | None:
             """Keep invalid queries distinct from valid but unavailable submissions for C3."""
             if not self._net_mode_enabled(mode):
                 return None
@@ -1049,12 +1049,15 @@ class ModHost:
             if limiter is None:
                 self._warn_net_explore(name, "module")
                 return None
-            try:
-                allowed = limiter.allow(name)
-            except (Exception, SystemExit):
-                allowed = False
-            if not allowed:
-                return None
+            if not _batch_shared:
+                # 共享单 Mod 限流配额（url_body 与 search 同属 name 桶，保持 C6c 契约）；
+                # 仅同轮多 URL 代读（≤4 条）在首条获批后复用当轮配额。
+                try:
+                    allowed = limiter.allow(name)
+                except (Exception, SystemExit):
+                    allowed = False
+                if not allowed:
+                    return None
             client = self.net_explore_client(name, mode=mode)
             if client is None:
                 return None
@@ -1834,11 +1837,15 @@ class ModHost:
                 continue
             if not isinstance(urls, tuple) or not all(type(url) is str for url in urls):
                 continue
+            batch_allowed = False
             for url in urls:
                 if url not in allowed or url in requests:
                     continue
                 try:
-                    requests[url] = submit(url, mode="url_body")
+                    future = submit(url, mode="url_body", _batch_shared=batch_allowed)
+                    requests[url] = future
+                    if future is not None:
+                        batch_allowed = True
                 except ValueError:  # rejected by the C6c URL validator
                     continue
                 except Exception:

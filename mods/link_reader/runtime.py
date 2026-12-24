@@ -348,7 +348,13 @@ class Runtime:
                     block = self._render_record(record, allow_results=False)
             elif hit and record is not None and self._in_window(record):
                 if not domain or domain == _host_of(record["display_url"]):
-                    block = self._render_record(record, allow_results=True)
+                    # 当轮已走宿主 url_body 代读且同轮检索因共享限流未提交时，不向追问轮注入误导性「未提交/限流」文案。
+                    if not (
+                        record.get("delegated")
+                        and record.get("state") == STATE_REJECTED
+                        and record.get("reason") == REASON_NOT_SUBMITTED
+                    ):
+                        block = self._render_record(record, allow_results=True)
                 elif asks_for_excerpt(_field(turn, "text")):
                     # 点名旧链接时还要检查它自己的窗口，不能借新链接续期。
                     entry = self._latest_entry(domain)
@@ -405,6 +411,7 @@ class Runtime:
             "unread": unread,
             "turn_key": turn_key,
             "submitted_turn": self._turn_index,
+            "delegated": self._delegated,
         }
         self._remember_hosts(urls)
         query, reason = _prepare_query(first)
