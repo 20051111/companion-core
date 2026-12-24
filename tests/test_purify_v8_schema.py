@@ -66,7 +66,7 @@ def test_schema_locks_route_and_operation_specific_fields():
 def test_v8_prompt_states_incremental_contract_and_leaves_legacy_untouched():
     text = prompts.PURIFY_V8_INSTRUCTION
     for phrase in ("当前日期、星期和时区", "带 fact_id 的 active 事实清单", "增量比对", "禁止编造 ID",
-                   "ISO 8601", "禁止输出 epoch", "禁止输出全文", "glossary 仅走 episode", '{"facts":[]}'):
+                   "ISO 8601", "禁止输出 epoch", "09:00:00", "禁止输出全文", "glossary 仅走 episode", '{"facts":[]}'):
         assert phrase in text
     assert "禁止调用任何工具" in prompts.PURIFY_V8_AGY_TAIL
     assert prompts.PURIFY_V8_ENABLED is False

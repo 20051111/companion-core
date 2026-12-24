@@ -8,7 +8,12 @@ if not __package__:
 
 from app.adapters.qq_gateway import QQGateway
 from app.async_worker import AsyncWorker
-from app.cli_chat import _bind_profile_backup, _configure_logging, build_core
+from app.cli_chat import (
+    _bind_profile_backup,
+    _configure_logging,
+    _start_purify_drain_timer,
+    build_core,
+)
 from app.config import ConfigError, load_config
 from app.context_builder import ContextBuildError
 from app.core import CoreError
@@ -34,6 +39,8 @@ def main() -> int:
             digest_stop = start_idle_digest(core, is_busy=is_busy)
             worker = AsyncWorker(core, is_busy=is_busy)
             _bind_profile_backup(core, worker)
+            pager = getattr(core, "pager", None)
+            timer_stop = _start_purify_drain_timer(pager) if pager is not None else None
             rc = 0
             try:
                 worker.start()
@@ -41,6 +48,8 @@ def main() -> int:
             except KeyboardInterrupt:
                 gateway.stop()
             finally:
+                if timer_stop is not None:
+                    timer_stop.set()
                 digest_stop.set()
                 worker.stop()
                 if host is not None:

@@ -131,6 +131,32 @@ def test_main_uses_no_async_worker_thread_when_disabled(configure_qq_entry, monk
     assert [thread.name for thread in threading.enumerate() if thread.name == "companion-async-worker"] == []
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_main_starts_and_stops_purify_drain_timer_when_pager_present(entry_harness, monkeypatch, interrupted):
+    core, calls, _, gateway_box, _ = entry_harness
+    pager = SimpleNamespace(periodic_drain=lambda: (0, 0))
+    core.pager = pager
+    gateway_box["interrupt"] = interrupted
+    events = []
+
+    class FakeTimerStop:
+        def set(self):
+            events.append("timer.stop")
+
+    monkeypatch.setattr(
+        qq_bot, "_bind_profile_backup", lambda c, w: events.append("bind_backup")
+    )
+    monkeypatch.setattr(
+        qq_bot, "_start_purify_drain_timer",
+        lambda actual_pager: (events.append(("timer.start", actual_pager is pager)), FakeTimerStop())[1],
+    )
+
+    result = qq_bot.main()
+    assert result == (0 if interrupted else 7)
+    assert events == ["bind_backup", ("timer.start", True), "timer.stop"]
+    assert calls[-1] == "stop"
+
+
 def test_qq_assembly_ast_guards(repo_root):
     qq_source = ast.parse((repo_root / "app" / "qq_bot.py").read_text(encoding="utf-8"))
     gateway_source = ast.parse((repo_root / "app" / "adapters" / "qq_gateway.py").read_text(encoding="utf-8"))
