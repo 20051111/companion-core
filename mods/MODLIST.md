@@ -25,7 +25,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | 4 | **`sleep_rhythm`** · ✅ 已交付 | 围绕睡眠周期的在场节律、睡前收敛、底线果断下线、醒来到点通读补课。**M4 已交付，验收提交号 `5ebad370`** | C6a（CC-01/03/11）+ C6b（CC-02） | [DESIGN](./sleep_rhythm/DESIGN.md) · [LINKAGE](./sleep_rhythm/LINKAGE.md) · [CORE](./sleep_rhythm/CORE_CHANGES.md) |
 | 5 | **`mood_climate`** | 双轴情绪气候（心情 + 社交自尊心粘人度），坦诚克制、隔夜留有余温 | C6a（CC-01/03/06/07） | [DESIGN](./mood_climate/DESIGN.md) · [LINKAGE](./mood_climate/LINKAGE.md) · [CORE](./mood_climate/CORE_CHANGES.md) |
-| 6 | **`mind_spark`** · ✅ C7d 代码已交付（命令层接线待补） | 短期挂念回响 + 统一外部引信枢纽 + 四道活人滤网 + 不回无下一条 + 专属早晚安；**C7d：只读宿主近期硬事实（`c7.upcoming_facts`）的临界窗口提醒，Mod 侧载体，内核不实现提醒逻辑** | C6a（CC-01/03/06/07/11）+ C6b（CC-04/05）+ 内核 C7d 只读暴露（`050e286`） | [DESIGN](./mind_spark/DESIGN.md) · [LINKAGE](./mind_spark/LINKAGE.md) · [CORE](./mind_spark/CORE_CHANGES.md) |
+| 6 | **`mind_spark`** · ✅ C7d 代码与命令已交付 | 短期挂念回响 + 统一外部引信枢纽 + 四道活人滤网 + 不回无下一条 + 专属早晚安；**C7d：只读宿主近期硬事实（`c7.upcoming_facts`）的临界窗口提醒，Mod 侧载体，内核不实现提醒逻辑** | C6a（CC-01/03/06/07/11）+ C6b（CC-04/05）+ 内核 C7d 只读暴露（`050e286`） | [DESIGN](./mind_spark/DESIGN.md) · [LINKAGE](./mind_spark/LINKAGE.md) · [CORE](./mind_spark/CORE_CHANGES.md) |
 | 7 | **`night_digest`** | 睡后/定时全天一次统一反刍中枢：近 3–5 日客观阶段印象 + 其它 Mod 提示词插入总线 | C6a（CC-01/03/06/07） | [DESIGN](./night_digest/DESIGN.md) · [LINKAGE](./night_digest/LINKAGE.md) · [CORE](./night_digest/CORE_CHANGES.md) |
 
 ### 第三梯队：高频实用与兴趣延伸（复用 C6 底座 + `night_digest`，3 个）
@@ -50,7 +50,7 @@
 >
 > **生效前提**：`c7_enabled=true` + 本 Mod `enabled: true`（默认关闭） + 宿主只读视图可用；任一不满足即零候选、零模型调用、零写入。**候选仍必须过四道滤网与未回复熔断**（睡眠静音、睡前过渡、醒来补课、离线时段、情绪收着 / 偏闷、对话冷却、主动间隔一律优先，手动扫描也不穿透），开口仍走 `request_proactive` 统一主动回合。**不写内核表**：对 `reminded` 只读，去重完全由本地账本承担（同一 `fact_id` 默认只提醒一次、跨重启不重复）。事后跟进为可选能力、默认关闭，开启后仍走同一套滤网 + 独立长冷却且每条最多一次；视图为空时不从历史快照跟进。
 >
-> **遗留缺口**：`mods/mind_spark/commands.py` 尚未接入 `/spark reminders` / `/spark scan_reminders` / `/spark reset_reminders`（不带参数；清空账本但保留熔断与主动冷却），QQ 侧暂无法直接联调提醒清单；真实节奏与真实模型效果未跑（`@pytest.mark.integration`）；未纳入 M12 离线联调。详见 [DEV_ORDER.md](./DEV_ORDER.md) §四「M7 `mind_spark` C7d 交付状态与遗留缺口」与 [DESIGN.md](./mind_spark/DESIGN.md) §七。
+> **遗留缺口**：`mods/mind_spark/commands.py` **已接入** `/spark reminders` / `/spark scan_reminders` / `/spark reset_reminders`；真实白天送达节奏与真实模型效果未跑（`@pytest.mark.integration`）；未纳入 M12 离线联调。详见 [DEV_ORDER.md](./DEV_ORDER.md) §四「M7 `mind_spark` C7d 交付状态与遗留缺口」与 [DESIGN.md](./mind_spark/DESIGN.md) §七。
 
 > **M10 `link_reader` 正文代读启用条件**：`config/mods/link_reader.yaml` 设置 `enabled: true`（默认关闭）和 `network: true`；同时开启 `mod_host.enabled`、`mod_host.url_body_enabled`（默认关闭）、`mod_host.gate_enabled`、`mod_host.inject_enabled`，并保证 Mod 后台通道可用（`async_worker.enabled` 或 `async_worker.mod_jobs_enabled` 至少开启一个）。**当前服务器 `gate_enabled=false`，须改为 `true` 并核对其余条件。**
 >
@@ -116,7 +116,7 @@
 
 **本轮暴露的口径冲突（第 2 / 3 条已由 `22b706fd` 修复；第 1 条仍未处理，不得当作已验证）**
 
-1. **裁决 2 的口径冲突**：`routine_keeper` 的提醒**不经过** `mind_spark` 的 `spark_signal` 通道（其 `engine._blocked` 只读 `sleep_rhythm` / `life_calendar`，从不读 `mind_spark`），而 `MOD_LINKAGE.md` §四.6 明确「单次提醒契约 > 未回复熔断 / 睡眠静音」。因此联调**未**断言「熔断期间 `routine_keeper` 提醒不开口」，该冲突留待 L1 拍板。
+1. **裁决 2 的口径冲突 —— 已拍板（2026-12-24）**：用户确认 **`routine_keeper` 单次强托付提醒的回复优先级高于 `mind_spark` 未回复熔断**，与 `MOD_LINKAGE.md` §四.6 及当前实现（不经 `mind_spark` 拦截）保持一致，不再作为待拍板冲突。
 2. **裁决 5 的实现缺口 —— 已修复（`22b706fd`）**：`mood_climate.on_event` 现同时消费 `mind_spark` 广播的 `on_proactive_outcome`：`engaged` → 粘人度正向微调、`unanswered` → 负向回撤（只动粘人度、心情轴不动、不推进 cursor），原因取 `payload.reason`（截断 60 字，缺失 / 非 printable 用固定客观文案），经 `runtime.commit` 落盘，落盘失败只记 1 条 WARNING；事件异常自捕获不抛宿主；非法 payload（`非 dict / 缺 outcome / 缺 at / 取值非法`）静默忽略、零状态变更；`on_woke_up` 行为不变。定向覆盖见 `tests/test_mod_mood_climate.py`。
 3. **跨 Mod 粘人度刻度不一致 —— 已修复（`22b706fd`）**：`sleep_rhythm._clinginess()` 现以 `mood_climate.exposed_state()` 同时暴露的 `clinginess_base` 为锚，把 0–100 归一化为 0–1（`0.5 + (value - base) / (2 * base)`，clamp 到 [0, 1]：基线 → 0.5、贴近 → > 0.5、收着 → < 0.5；基线缺失 / 非法时退化为 `value / 100`；无基线且值已在 [0, 1] 的旧口径仍原样接受；`None` / 非法值仍回 `None`）。冷却调制真实生效，「最晚硬上限恒优先」语义不变。定向覆盖见 `tests/test_mod_sleep_rhythm.py`。
 4. **M12 联调用例的历史口径注释尚未同步**：`tests/mods/test_m12_conflicts.py` / `tests/mods/test_m12_state_combo.py` 的 docstring 与部分断言仍写「刻度不一致 / 无事件驱动实现、只验证两半」，属联调当时的记录；生产代码已按第 2 / 3 条修复，真实链路回归以 `tests/test_mod_mood_climate.py` 与 `tests/test_mod_sleep_rhythm.py` 的定向用例为准，不得据此认为跨 Mod 真实链路已在 M12 组合测试中验证。
