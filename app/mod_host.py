@@ -776,6 +776,21 @@ class ModHost:
         with self._state_cache.lock:
             return {name: dict(entry) for name, entry in self._recent_errors.items()}
 
+    def settlement_status(self) -> dict[str, object] | None:
+        """Read-only DailySettlement snapshot (returns idle snapshot when C7e is enabled before first trigger)."""
+        with self._state_cache.lock:
+            settlement = self._daily_settlement
+            if settlement is not None:
+                return settlement.status()
+            if c7e_enabled(self._config):
+                return {
+                    "closed": bool(self._state_closed),
+                    "pending_days": (),
+                    "done_days": (),
+                    "in_flight": 0,
+                }
+            return None
+
     def mod_config_path(self, name: str) -> Path:
         return self._root / self._config.mod_host.config_dir / f"{name}.yaml"
 
