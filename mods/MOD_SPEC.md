@@ -32,7 +32,7 @@
 
 ## 3. 接口契约（**B5.1 / B5.2 已落地；签名以本节 §3.2～§3.5 为准**）
 
-接口层必须提供以下挂钩，mod 只能通过它们与主项目交互。**规格出处**：`PLAN.md` §10.4（挂钩表）+ §10.2.12（B5.1 详细规格）+ §10.2.13（B5.2 详细规格，**已定稿并验收**）；**实现出处**：`app/mod_host.py`（宿主）、`app/cli_chat.py`（`build_core()` / `main()` 接线）、`app/session.py`（协调层闸门 / 注入 / 生命周期 / 出站）。
+接口层必须提供以下挂钩，mod 只能通过它们与主项目交互。**实现出处**：`app/mod_host.py`（宿主）、`app/cli_chat.py`（`build_core()` / `main()` 接线）、`app/session.py`（协调层闸门 / 注入 / 生命周期 / 出站）。
 
 | # | 挂钩 | 用途 | 约束 | 落地批次 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -162,7 +162,7 @@
 | **模板生成** | 文件不存在 → mod 用默认值**原子写出一份带中文注释的模板**（每键上方一行 `# 说明（默认 X）`），并使用默认值。 |
 | **容错** | 只接受已知键；未知键 → 忽略 + 1 条 WARNING；类型 / 范围不符 → 该键回退默认 + 1 条 WARNING；文件损坏 → 全部回退默认；**任何情况不抛异常**。 |
 | **快照** | `.yaml` 在扩展名白名单内、体积极小、**禁密钥** → L0 必收，不写 `snapshot_exclude`。 |
-| **历史说明（已删除）** | 上述参数外置机制最初由四个初代标杆 mod 落地验证：`heartbeat_mind`（11 键：`send_threshold`=7 / `min_ideas`=5 / `min_outbound_gap_sec`=21600 …）· `human_state`（5 键：睡眠 0–8 / 熬夜 0–6 / 静默 5400s）· `ambient_context`（7 键：`lat`=39.90 / `lon`=116.40 示例城市 / 天气 TTL 900s …）· `mood_state`（16 键）。**这四个 mod 已于 2026-12-14 删除，仓库中不再存在，代码与参数口径仅可从 Git 历史追溯**；机制本身（`modsdata/<name>/params.yaml`）对新一代 Mod 继续有效。 |
+| **历史说明（已删除）** | 上述参数外置机制最初由四个初代标杆 mod 落地验证：`heartbeat_mind`（11 键：`send_threshold`=7 / `min_ideas`=5 / `min_outbound_gap_sec`=21600 …）· `human_state`（5 键：睡眠 0–8 / 熬夜 0–6 / 静默 5400s）· `ambient_context`（7 键：经纬度 / 天气 TTL 900s …）· `mood_state`（16 键）。**这四个 mod 已于 2026-12-14 删除，仓库中不再存在，代码与参数口径仅可从 Git 历史追溯**；机制本身（`modsdata/<name>/params.yaml`）对新一代 Mod 继续有效。 |
 
 ### 3.5 宿主侧限制与开关（mod 必须知道的硬约束）
 
@@ -188,7 +188,7 @@
 
 ## 4. 快照义务（**硬要求**）
 
-mod 的配置与数据**整目录进快照**（`config/` + `modsdata/`，见 `PLAN.md` §9.5/§9.6），宿主机械执行 + 安全网兜底。
+mod 的配置与数据**整目录进快照**（`config/` + `modsdata/`，由 `app/snapshot.py` 统一采集），宿主机械执行 + 安全网兜底。
 
 ### 4.1 目录与默认口径
 
@@ -249,8 +249,7 @@ mod 的配置与数据**整目录进快照**（`config/` + `modsdata/`，见 `PL
 | `night_digest` | `params.yaml`、`impressions.json`（近几日客观印象与游标）、`history.jsonl`（控体积） | `modsdata/night_digest/cache`（中间临时文件） |
 | `routine_keeper` | `params.yaml`、`reminders.yaml`（单次提醒/周期习惯/预制关联词表） | 无 |
 | `shared_shelf` | `params.yaml`、`shelf.yaml`（书影音游表、别名与预制精炼词条） | 无 |
-| `web_surfer` | `params.yaml`（关心方向/白名单源）、`seen.json`（去重历史与分享冷却） | `modsdata/web_surfer/cache`（外部抓取正文与顺嘴池缓存，**防密钥误报**） |
-| `emoji_tone` | `params.yaml`（频率档位/风格/黑名单） | 无 |
+| `web_surfer`（暂搁置） | `params.yaml`（关心方向/白名单源）、`seen.json`（去重历史与分享冷却） | `modsdata/web_surfer/cache`（外部抓取正文与顺嘴池缓存，**防密钥误报**） |
 | `link_reader` | `params.yaml`（代读策略配置） | `modsdata/link_reader/cache`（外部网页/字幕临时缓存，**防密钥误报**） |
 
 ## 5. 验收标准（每个 mod 必须满足）

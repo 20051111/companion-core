@@ -171,6 +171,8 @@ def test_real_delegate_injects_body_or_host_placeholder(build, reader, env, outc
         assert reader.delegate_url_read_request(TurnInfo((2,), "刚才那篇呢？", 124)) == ()
 
     assert env.url_client.call_args_list[0].kwargs["timeout_seconds"] == 60
+    # P1-7：当轮已提交 url_body 代读，不得再重复触发 mode="search" 撞 60s 限流。
+    env.client.assert_not_called()
     if outcome == "rejected":
         env.url_client.return_value.chat.assert_not_called()
     else:

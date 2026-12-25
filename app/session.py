@@ -397,7 +397,7 @@ class TurnCoordinator:
         if not notifying and threading.current_thread() is not self._worker:
             self._idle.wait()
 
-    def close(self) -> None:
+    def close(self, *, abort: bool = False) -> None:
         release_delegate = False
         with self._lock:
             self._stop = True
@@ -406,9 +406,18 @@ class TurnCoordinator:
             notifying = threading.get_ident() in self._submissions.active
             self._flush_locked()
             rejected, self._host_jobs = self._host_jobs, deque()
-            release_delegate = self._release_delegate_pending()
-            if self._state == "HOST" and self._cancel is not None:
+            if abort:
+                self._submissions = _Submissions()
+                for _, _, msg_id in self._buffer:
+                    self._notes.pop(msg_id, None)
+                self._buffer.clear()
+                self._delegate_blocks = ()
+                self._delegate_resolved = False
+                if self._cancel is not None:
+                    self._cancel.set()
+            elif self._state == "HOST" and self._cancel is not None:
                 self._cancel.set()
+            release_delegate = self._release_delegate_pending()
             if self._cancel is None and not self._buffer and not self._submissions.active:
                 self._idle.set()
         self._wakeup.set()
@@ -1159,7 +1168,14 @@ class TurnCoordinator:
             now=self._now(),
         )
         refs = self._delegate_request(turn, rows) if describe is not None else ()
-        requests = self._delegate_url_requests(turn, urls) if urls else {}
+        url_allowed = True
+        if urls and self._gate is not None:
+            try:
+                url_allowed = bool(self._gate(turn))
+            except Exception:
+                logger.error("Turn gate failed during URL delegate check; allowing delegate", exc_info=True)
+                url_allowed = True
+        requests = self._delegate_url_requests(turn, urls) if (urls and url_allowed) else {}
         if not refs and not requests:
             return
         # Only a real request opens the protected suspension. A missing backend or an empty
@@ -1497,28 +1513,28 @@ class TurnCoordinator:
         self, batch: list[tuple[str, list[str] | None, int]],
     ) -> None:
         """Queue C3 background short descriptions for direct-read media refs (zero turn latency)."""
-        describer = getattr(self._core, "_media_describer", None)
-        if not callable(describer) or not self._media_enabled():
-            return
-        library = self._resolve_media_library()
-        if library is None:
-            return
-        memory_dir = getattr(getattr(self._core.config, "paths", None), "memory_dir", None)
-        if not isinstance(memory_dir, str) or not memory_dir:
-            return
-        refs = tuple(
-            self._local_reference(library, ref)
-            for _, media, _ in batch for ref in (media or ())
-            if isinstance(ref, str) and ref
-        )
-        if not refs:
-            return
-        log = MediaDescriptionLog(memory_dir, clock=self._now)
-
-        def _run() -> int:
-            return record_direct_media_descriptions(library, refs, describer=describer, log=log)
-
         try:
+            describer = getattr(self._core, "_media_describer", None)
+            if not callable(describer) or not self._media_enabled():
+                return
+            library = self._media_library
+            if library is None:
+                return
+            memory_dir = getattr(getattr(self._core.config, "paths", None), "memory_dir", None)
+            if not isinstance(memory_dir, str) or not memory_dir:
+                return
+            refs = tuple(
+                self._local_reference(library, ref)
+                for _, media, _ in batch for ref in (media or ())
+                if isinstance(ref, str) and ref
+            )
+            if not refs:
+                return
+            log = MediaDescriptionLog(memory_dir, clock=self._now)
+
+            def _run() -> int:
+                return record_direct_media_descriptions(library, refs, describer=describer, log=log)
+
             from app.fast_worker_queue import get_fast_worker_queue
 
             get_fast_worker_queue().submit(_run, priority="low")

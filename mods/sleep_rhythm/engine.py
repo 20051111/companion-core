@@ -464,16 +464,42 @@ def _wake_event(plan: object, has_pending: bool, pending: int, offline_from: flo
     )
 
 
-def _enter_sleep(current: object, plan: object, stamp: float, pending: int, reason: str,
-                 bilateral_farewell: bool) -> tuple[object, tuple, int]:
+def _enter_sleep(current: object, plan: object, params: object, stamp: float, pending: int, reason: str,
+                 bilateral_farewell: bool) -> tuple[object, object, tuple, int]:
     schedule = _sibling("schedule")
     try:
-        late = int(schedule.late_offset_minutes(stamp, getattr(plan, "planned_bedtime", 0.0)))
+        late = max(0, int(schedule.late_offset_minutes(stamp, getattr(plan, "planned_bedtime", 0.0))))
     except Exception:
         late = 0
-    updated = _replace_state(current, state=SLEEPING, state_since=stamp, pending_count=pending,
-                             last_night_late_minutes=max(0, late), manual_wake_until=0.0)
-    return updated, (_sleep_event(plan, max(0, late), reason, bilateral_farewell),), max(0, late)
+    try:
+        comp = max(0, int(schedule.late_compensation_minutes(late, params)))
+    except Exception:
+        comp = 0
+    existing_comp = getattr(current, "compensation_minutes", 0)
+    existing_comp = existing_comp if type(existing_comp) is int and existing_comp > 0 else 0
+    current_wake = _float_or_none(getattr(current, "planned_wake", 0.0)) or 0.0
+    changes: dict[str, object] = {
+        "state": SLEEPING,
+        "state_since": stamp,
+        "pending_count": pending,
+        "last_night_late_minutes": late,
+        "manual_wake_until": 0.0,
+    }
+    if comp > existing_comp and current_wake > 0.0:
+        # 熬夜单次补偿即时顺延次日早晨 planned_wake，避免错位到 24 小时后的后天早晨。
+        delta = comp - existing_comp
+        changes["planned_wake"] = current_wake + delta * 60.0
+        changes["compensation_minutes"] = comp
+    updated = _replace_state(current, **changes)
+    updated_plan = plan
+    if "planned_wake" in changes:
+        try:
+            rebuilt = schedule.plan_from_state(updated, params, rest_day=getattr(plan, "rest_day", None))
+            if rebuilt is not None:
+                updated_plan = rebuilt
+        except Exception:
+            pass
+    return updated, updated_plan, (_sleep_event(updated_plan, late, reason, bilateral_farewell),), late
 
 
 def _enter_wake(current: object, plan: object, params: object, stamp: float, pending: int) -> tuple[object, tuple, bool]:
@@ -577,8 +603,8 @@ def advance(state: object, params: object, now: object = None, *,
                     target, reason = SLEEPING, idle_reason
 
         if target == SLEEPING and name != SLEEPING:
-            current, events, late = _enter_sleep(current, plan, stamp, pending, reason or REASON_IDLE,
-                                                 bilateral_farewell)
+            current, plan, events, late = _enter_sleep(current, plan, params, stamp, pending,
+                                                       reason or REASON_IDLE, bilateral_farewell)
         elif target == WINDING_DOWN and name != WINDING_DOWN:
             current = _replace_state(current, state=WINDING_DOWN, state_since=stamp, pending_count=pending)
             events = (_wind_event(plan),)
@@ -641,10 +667,14 @@ def manual_wind(state: object, params: object, now: object = None, *,
     """``/sleep wind``：立刻切入 ``WINDING_DOWN``（无需等到深夜），并广播进入睡前过渡事件。"""
     try:
         schedule = _sibling("schedule")
+        state_module = _sibling("state")
+        current = state if state is not None else state_module.DEFAULT_STATE
         stamp = _epoch(now)
-        pending = coerce_pending_count(pending_count, getattr(state, "pending_count", 0))
-        plan, resampled = schedule.resolve_plan(stamp, params, state, rng=None)
-        updated = _replace_state(state, state=WINDING_DOWN, state_since=stamp, pending_count=pending,
+        pending = coerce_pending_count(pending_count, getattr(current, "pending_count", 0))
+        plan, resampled = schedule.resolve_plan(stamp, params, current, rng=None)
+        if resampled:
+            current = state_module.adopt_plan(current, plan, sampled_at=stamp)
+        updated = _replace_state(current, state=WINDING_DOWN, state_since=stamp, pending_count=pending,
                                  manual_wake_until=0.0)
         return Decision(state=updated, plan=plan, changed=_state_name(state) != WINDING_DOWN, dirty=True,
                         events=(_wind_event(plan),), gate=None,
@@ -658,10 +688,15 @@ def manual_sleep(state: object, params: object, now: object = None, *,
     """``/sleep sleep``：立刻切入 ``SLEEPING``（便于测试静默入队与防破窗），并广播入睡事件。"""
     try:
         schedule = _sibling("schedule")
+        state_module = _sibling("state")
+        current = state if state is not None else state_module.DEFAULT_STATE
         stamp = _epoch(now)
-        pending = coerce_pending_count(pending_count, getattr(state, "pending_count", 0))
-        plan, resampled = schedule.resolve_plan(stamp, params, state, rng=None)
-        updated, events, late = _enter_sleep(state, plan, stamp, pending, REASON_MANUAL, bilateral_farewell)
+        pending = coerce_pending_count(pending_count, getattr(current, "pending_count", 0))
+        plan, resampled = schedule.resolve_plan(stamp, params, current, rng=None)
+        if resampled:
+            current = state_module.adopt_plan(current, plan, sampled_at=stamp)
+        updated, plan, events, late = _enter_sleep(current, plan, params, stamp, pending,
+                                                   REASON_MANUAL, bilateral_farewell)
         return Decision(state=updated, plan=plan, changed=_state_name(state) != SLEEPING, dirty=True,
                         events=events, gate=GATE_SLEEPING, late_minutes=late, resampled=resampled)
     except Exception:
@@ -673,10 +708,14 @@ def manual_wake_catchup(state: object, params: object, now: object = None, *,
     """``/sleep wake_catchup``：立刻走一次完整的 ``WAKING_UP`` 通读补课流程（走真实事件与补课请求）。"""
     try:
         schedule = _sibling("schedule")
+        state_module = _sibling("state")
+        current = state if state is not None else state_module.DEFAULT_STATE
         stamp = _epoch(now)
-        pending = coerce_pending_count(pending_count, getattr(state, "pending_count", 0))
-        plan, resampled = schedule.resolve_plan(stamp, params, state, rng=None)
-        updated, events, request_catchup = _enter_wake(state, plan, params, stamp, pending)
+        pending = coerce_pending_count(pending_count, getattr(current, "pending_count", 0))
+        plan, resampled = schedule.resolve_plan(stamp, params, current, rng=None)
+        if resampled:
+            current = state_module.adopt_plan(current, plan, sampled_at=stamp)
+        updated, events, request_catchup = _enter_wake(current, plan, params, stamp, pending)
         updated = _replace_state(updated, manual_wake_until=_manual_wake_deadline(params, stamp))
         return Decision(state=updated, plan=plan, changed=True, dirty=True, events=events,
                         request_catchup=request_catchup, gate=gate_state(_state_name(updated)),

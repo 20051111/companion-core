@@ -716,6 +716,25 @@ def test_store_rejects_forbidden_paths_and_non_whitelisted_suffixes(tmp_path, ca
     assert not (tmp_path / "memory").exists() and not (tmp_path / "data").exists()
 
 
+def test_store_allows_workspace_under_data_parent_dir(tmp_path, caplog):
+    """P0-3：工作区建在 tmp_path/data/ws 下时，night_digest 参数/状态/历史/槽位均正常持久化。"""
+    module = importlib.import_module("mods.night_digest")
+    data_dir = tmp_path / "data" / "ws" / "modsdata" / "night_digest"
+    caplog.clear()
+    params = module.load_params(data_dir / "params.yaml")
+    assert (data_dir / "params.yaml").is_file()
+    state = module.DigestState(impression=IMPRESSION, cursor=4, last_digest_at=NOW)
+    assert module.save_state(data_dir / "impressions.json", state) is True
+    assert module.load_state(data_dir / "impressions.json") == state
+    assert module.save_slot_result(data_dir, "calendar", {"items": ["周六出行"]}) is True
+    rec = {"at": NOW, "start_id": 1, "end_id": 4, "summary": IMPRESSION, "slots": ["calendar"], "dropped": []}
+    assert module.save_history(data_dir / "history.jsonl", [rec]) is True
+    assert len(module.load_history(data_dir / "history.jsonl")) == 1
+    assert params.digest_hour == 3
+    # modsdata 内越界仍拒绝
+    assert module.save_state(data_dir / ".." / "memory" / "impressions.json", state) is False
+
+
 # --- 真实宿主加载回归（app.mod_host 真加载 mods.night_digest，零 mock 宿主加载链） ---
 
 

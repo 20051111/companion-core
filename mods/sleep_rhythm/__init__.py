@@ -75,7 +75,10 @@ __all__ = (
 
 # --------------------------------------------------------------------------- 模块级运行态（零 IO）
 
-#: 宿主注入句柄与运行态（单次引用读取语义）。
+#: 保护全局运行态（``_state`` / ``_plan`` / ``_catchup_future`` / 落盘）的可重入并发锁。
+_lock = __import__("_thread").RLock()
+
+#: 宿主注入句柄与运行态。
 _view: object = None
 _peer: object = None
 _host_turn: object = None
@@ -255,49 +258,51 @@ def on_process_start() -> None:
     任何失败 → 记 1 条脱敏 WARNING，本 mod 保持**未激活**（全部钩子返回安全默认值）。
     """
     global _params, _state, _plan, _data_dir, _state_path, _catchup_future, _bridged_cycle
-    _params = None
-    _state = None
-    _plan = None
-    _data_dir = None
-    _state_path = None
-    _catchup_future = None
-    _bridged_cycle = None
-    try:
-        from pathlib import Path
-
-        root = find_repo_root(Path(__file__))
-        if root is None:
-            _warn("sleep_rhythm: repository root not found; module stays inactive")
-            return
-        data_dir = root / "modsdata" / MOD_NAME
-        params_module = _module("params")
-        state_module = _module("state")
-        params = params_module.load_params(data_dir / params_module.PARAMS_FILE_NAME)
-        state_path = data_dir / state_module.STATE_FILE_NAME
-        state = state_module.load_state(state_path)
-        _data_dir = data_dir
-        _state_path = state_path
-        _params = params
-        _state = state
-        _plan = _restore_plan(state, params)
-    except Exception as exc:
+    with _lock:
         _params = None
         _state = None
+        _plan = None
         _data_dir = None
         _state_path = None
-        _warn("sleep_rhythm: initialization failed (error=%s); module stays inactive", _type_name(exc))
+        _catchup_future = None
+        _bridged_cycle = None
+        try:
+            from pathlib import Path
+
+            root = find_repo_root(Path(__file__))
+            if root is None:
+                _warn("sleep_rhythm: repository root not found; module stays inactive")
+                return
+            data_dir = root / "modsdata" / MOD_NAME
+            params_module = _module("params")
+            state_module = _module("state")
+            params = params_module.load_params(data_dir / params_module.PARAMS_FILE_NAME)
+            state_path = data_dir / state_module.STATE_FILE_NAME
+            state = state_module.load_state(state_path)
+            _data_dir = data_dir
+            _state_path = state_path
+            _params = params
+            _state = state
+            _plan = _restore_plan(state, params)
+        except Exception as exc:
+            _params = None
+            _state = None
+            _data_dir = None
+            _state_path = None
+            _warn("sleep_rhythm: initialization failed (error=%s); module stays inactive", _type_name(exc))
 
 
 def on_process_stop() -> None:
     """进程结束：释放运行态引用（不做任何 IO、不打日志）。"""
     global _params, _state, _plan, _data_dir, _state_path, _catchup_future, _bridged_cycle
-    _params = None
-    _state = None
-    _plan = None
-    _data_dir = None
-    _state_path = None
-    _catchup_future = None
-    _bridged_cycle = None
+    with _lock:
+        _params = None
+        _state = None
+        _plan = None
+        _data_dir = None
+        _state_path = None
+        _catchup_future = None
+        _bridged_cycle = None
 
 
 # --------------------------------------------------------------------------- 只读宿主数据
@@ -484,14 +489,15 @@ def _calendar_state() -> dict:
 
 def _save() -> None:
     """把当前状态原子写回 ``state.json``（``state.save_state`` 永不抛异常）。"""
-    path = _state_path
-    current = _state
-    if path is None or current is None:
-        return
-    try:
-        _module("state").save_state(path, current)
-    except Exception as exc:
-        _warn("sleep_rhythm: state save failed (error=%s)", _type_name(exc))
+    with _lock:
+        path = _state_path
+        current = _state
+        if path is None or current is None:
+            return
+        try:
+            _module("state").save_state(path, current)
+        except Exception as exc:
+            _warn("sleep_rhythm: state save failed (error=%s)", _type_name(exc))
 
 
 def _publish(name: object, payload: object) -> bool:
@@ -513,42 +519,44 @@ def _publish(name: object, payload: object) -> bool:
 def _request_catchup() -> None:
     """经宿主句柄请求一次通读补课；句柄缺失 / 请求失败一律静默降级（由引擎 stale 回落兜底）。"""
     global _catchup_future
-    if _catchup_future is not None:
-        return  # 已有在途请求，绝不重复触发
-    handle = _host_turn
-    request = getattr(handle, "request_catchup", None) if handle is not None else None
-    if not callable(request):
-        return
-    try:
-        future = request()
-    except Exception as exc:
-        _warn("sleep_rhythm: catchup request failed (error=%s)", _type_name(exc))
-        return
-    if future is not None and callable(getattr(future, "done", None)):
-        _catchup_future = future
+    with _lock:
+        if _catchup_future is not None:
+            return  # 已有在途请求，绝不重复触发
+        handle = _host_turn
+        request = getattr(handle, "request_catchup", None) if handle is not None else None
+        if not callable(request):
+            return
+        try:
+            future = request()
+        except Exception as exc:
+            _warn("sleep_rhythm: catchup request failed (error=%s)", _type_name(exc))
+            return
+        if future is not None and callable(getattr(future, "done", None)):
+            _catchup_future = future
 
 
 def _poll_catchup() -> None:
     """轮询在途补课回执；完成后平滑转 ``AWAKE``（**不起线程、不阻塞**）。"""
     global _catchup_future, _state
-    future = _catchup_future
-    if future is None:
-        return
-    done = getattr(future, "done", None)
-    try:
-        if not callable(done) or not done():
+    with _lock:
+        future = _catchup_future
+        if future is None:
             return
-    except Exception as exc:
-        _warn("sleep_rhythm: catchup receipt unreadable (error=%s)", _type_name(exc))
+        done = getattr(future, "done", None)
+        try:
+            if not callable(done) or not done():
+                return
+        except Exception as exc:
+            _warn("sleep_rhythm: catchup receipt unreadable (error=%s)", _type_name(exc))
+            _catchup_future = None
+            return
         _catchup_future = None
-        return
-    _catchup_future = None
-    try:
-        _state = _module("engine").finish_catchup(_state, _now(), pending_count=0)
-    except Exception as exc:
-        _warn("sleep_rhythm: catchup completion failed (error=%s)", _type_name(exc))
-        return
-    _save()
+        try:
+            _state = _module("engine").finish_catchup(_state, _now(), pending_count=0)
+        except Exception as exc:
+            _warn("sleep_rhythm: catchup completion failed (error=%s)", _type_name(exc))
+            return
+        _save()
 
 
 def _apply(decision: object) -> int:
@@ -556,50 +564,69 @@ def _apply(decision: object) -> int:
     global _state, _plan
     if decision is None:
         return 0
-    state = getattr(decision, "state", None)
-    if state is not None:
-        _state = state
-    plan = getattr(decision, "plan", None)
-    if plan is not None:
-        _plan = plan
-    if getattr(decision, "dirty", False) is True:
-        _save()
+    with _lock:
+        state = getattr(decision, "state", None)
+        if state is not None:
+            _state = state
+        plan = getattr(decision, "plan", None)
+        if plan is not None:
+            _plan = plan
+        if getattr(decision, "dirty", False) is True:
+            _save()
+        events = getattr(decision, "events", ())
+        need_catchup = getattr(decision, "request_catchup", False) is True
     published = 0
-    events = getattr(decision, "events", ())
     if isinstance(events, (tuple, list)):
         for item in events:
             if isinstance(item, tuple) and len(item) == 2 and _publish(item[0], item[1]):
                 published += 1
-    if getattr(decision, "request_catchup", False) is True:
+    if need_catchup:
         _request_catchup()
     return published
 
 
 def _step(now: object = None) -> tuple:
     """推进一次四态并落地副作用；返回 ``(decision, 上次对话时间, 实质积压条数)``，失败返回 ``None``。"""
-    params = _params
-    if params is None or _state is None:
-        return None
-    try:
-        engine = _module("engine")
-        rows = _window()
-        last = _last_message_at(rows)
-        pending = _pending(rows, params)
-        stamp = now if now is not None else _now()
-        decision = engine.advance(
-            _state,
-            params,
-            stamp,
-            last_message_at=last,
-            bilateral_farewell=_bilateral_farewell(rows),
-            clinginess=_clinginess(),
-            pending_count=pending,
-            calendar_state=_calendar_state(),
-        )
-    except Exception as exc:
-        _warn("sleep_rhythm: state advance failed (error=%s)", _type_name(exc))
-        return None
-    _apply(decision)
+    global _state, _plan
+    with _lock:
+        params = _params
+        if params is None or _state is None:
+            return None
+        try:
+            engine = _module("engine")
+            rows = _window()
+            last = _last_message_at(rows)
+            pending = _pending(rows, params)
+            stamp = now if now is not None else _now()
+            decision = engine.advance(
+                _state,
+                params,
+                stamp,
+                last_message_at=last,
+                bilateral_farewell=_bilateral_farewell(rows),
+                clinginess=_clinginess(),
+                pending_count=pending,
+                calendar_state=_calendar_state(),
+            )
+        except Exception as exc:
+            _warn("sleep_rhythm: state advance failed (error=%s)", _type_name(exc))
+            return None
+        state = getattr(decision, "state", None)
+        if state is not None:
+            _state = state
+        plan = getattr(decision, "plan", None)
+        if plan is not None:
+            _plan = plan
+        if getattr(decision, "dirty", False) is True:
+            _save()
+        events = getattr(decision, "events", ())
+        need_catchup = getattr(decision, "request_catchup", False) is True
+    if isinstance(events, (tuple, list)):
+        for item in events:
+            if isinstance(item, tuple) and len(item) == 2:
+                _publish(item[0], item[1])
+    if need_catchup:
+        _request_catchup()
     return decision, last, pending
 
 
@@ -712,16 +739,18 @@ def dynamic_blocks(turn: object) -> tuple:
         if plan is None:
             return ()
         engine = _module("engine")
-        bridge = engine.bridge_block(
-            _turn_now(turn) if _turn_now(turn) is not None else _now(),
-            plan,
-            last,
-            pending_count=pending,
-            already_bridged=_bridged_cycle == getattr(plan, "cycle_id", None),
-        )
-        if isinstance(bridge, str) and bridge.strip():
-            _bridged_cycle = getattr(plan, "cycle_id", None)
-            blocks.append(bridge)
+        with _lock:
+            already = _bridged_cycle == getattr(plan, "cycle_id", None)
+            bridge = engine.bridge_block(
+                _turn_now(turn) if _turn_now(turn) is not None else _now(),
+                plan,
+                last,
+                pending_count=pending,
+                already_bridged=already,
+            )
+            if isinstance(bridge, str) and bridge.strip():
+                _bridged_cycle = getattr(plan, "cycle_id", None)
+                blocks.append(bridge)
         return tuple(blocks)
     except Exception as exc:
         _warn("sleep_rhythm: dynamic block failed (error=%s)", _type_name(exc))
@@ -730,10 +759,13 @@ def dynamic_blocks(turn: object) -> tuple:
 
 def exposed_state() -> dict:
     """挂钩：纯 JSON 只读状态（四态 / 进入时间 / 已采样计划 / 晚睡偏移 / 积压水位）；未激活返回空 dict。"""
-    if _params is None or _state is None:
-        return {}
+    with _lock:
+        if _params is None or _state is None:
+            return {}
+        current_state = _state
+        current_plan = _plan
     try:
-        state = _module("engine").exposed(_state, _plan)
+        state = _module("engine").exposed(current_state, current_plan)
     except Exception as exc:
         _warn("sleep_rhythm: exposed_state failed (error=%s)", _type_name(exc))
         return {}
@@ -758,41 +790,66 @@ def _command(argument: object) -> str:
 
 
 def _dispatch(argument: object) -> str:
-    params = _params
-    if params is None or _state is None:
-        return "sleep_rhythm 未激活"
+    global _state, _plan
     text = argument if isinstance(argument, str) else ""
     stripped = text.strip()
     if not stripped:
+        with _lock:
+            if _params is None or _state is None:
+                return "sleep_rhythm 未激活"
         return USAGE
     action = stripped.split()[0].lower()
     if action not in ("status", "wake", "wind", "sleep", "wake_catchup"):
+        with _lock:
+            if _params is None or _state is None:
+                return "sleep_rhythm 未激活"
         return USAGE
 
     engine = _module("engine")
-    rows = _window()
-    pending = _pending(rows, params)
-    now = _now()
+    with _lock:
+        params = _params
+        if params is None or _state is None:
+            return "sleep_rhythm 未激活"
+        rows = _window()
+        pending = _pending(rows, params)
+        now = _now()
 
-    if action == "status":
-        lines = [engine.status_text(_state, _plan, now)]
-        lines.append(f"实质积压：{pending} 条（纯礼貌道别回声不计入）")
-        lines.append("在途补课：" + ("有" if _catchup_future is not None else "无"))
-        return "\n".join(lines)
+        if action == "status":
+            lines = [engine.status_text(_state, _plan, now)]
+            lines.append(f"实质积压：{pending} 条（纯礼貌道别回声不计入）")
+            lines.append("在途补课：" + ("有" if _catchup_future is not None else "无"))
+            return "\n".join(lines)
 
-    if action == "wake":
-        decision = engine.manual_wake(_state, params, now, pending_count=pending)
-    elif action == "wind":
-        decision = engine.manual_wind(_state, params, now, pending_count=pending)
-    elif action == "sleep":
-        decision = engine.manual_sleep(_state, params, now, pending_count=pending,
-                                       bilateral_farewell=_bilateral_farewell(rows))
-    else:
-        decision = engine.manual_wake_catchup(_state, params, now, pending_count=pending)
+        if action == "wake":
+            decision = engine.manual_wake(_state, params, now, pending_count=pending)
+        elif action == "wind":
+            decision = engine.manual_wind(_state, params, now, pending_count=pending)
+        elif action == "sleep":
+            decision = engine.manual_sleep(_state, params, now, pending_count=pending,
+                                           bilateral_farewell=_bilateral_farewell(rows))
+        else:
+            decision = engine.manual_wake_catchup(_state, params, now, pending_count=pending)
 
-    published = _apply(decision)
+        state = getattr(decision, "state", None)
+        if state is not None:
+            _state = state
+        plan = getattr(decision, "plan", None)
+        if plan is not None:
+            _plan = plan
+        if getattr(decision, "dirty", False) is True:
+            _save()
+        events = getattr(decision, "events", ())
+        need_catchup = getattr(decision, "request_catchup", False) is True
+
+    published = 0
+    if isinstance(events, (tuple, list)):
+        for item in events:
+            if isinstance(item, tuple) and len(item) == 2 and _publish(item[0], item[1]):
+                published += 1
+    if need_catchup:
+        _request_catchup()
     name = getattr(getattr(decision, "state", None), "state", "未知")
     return "\n".join((
         f"/sleep {action}：当前状态 {name}",
-        f"广播事件：{published} 条｜补课请求：{'已发起' if getattr(decision, 'request_catchup', False) else '无'}",
+        f"广播事件：{published} 条｜补课请求：{'已发起' if need_catchup else '无'}",
     ))

@@ -446,15 +446,19 @@ def test_s11_client_config_failure_disables_worker(digest_core, summary_path, fa
 
 
 def test_build_digest_client_uses_loaded_config(fake_config):
+    from app.async_worker import RedlineGuardClient
+
     client = digest.build_digest_client(fake_config)
 
-    assert isinstance(client, AgyCliClient)
+    assert isinstance(client, RedlineGuardClient)
+    inner = client._client
+    assert isinstance(inner, AgyCliClient)
     assert client.model == fake_config.models.fast_worker_a
-    assert client._result_key == "digest"
-    assert client._json_schema == digest.DIGEST_JSON_SCHEMA
-    assert client._tail == digest.DIGEST_AGY_TAIL
-    assert client._effort == fake_config.models.fast_worker_a_effort
-    assert client._timeout_seconds == fake_config.purify_backend.timeout_seconds
+    assert inner._result_key == "digest"
+    assert inner._json_schema == digest.DIGEST_JSON_SCHEMA
+    assert inner._tail == digest.DIGEST_AGY_TAIL
+    assert inner._effort == fake_config.models.fast_worker_a_effort
+    assert inner._timeout_seconds == fake_config.purify_backend.timeout_seconds
 
 
 @pytest.mark.parametrize("raw,expected", [("a<b>c</b>", "ac"), (" \t a\r\n|||\t  b  ", "a b"), ("  x  ", "x")])

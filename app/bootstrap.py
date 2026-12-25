@@ -39,14 +39,21 @@ class Runtime:
         self._close_lock = threading.RLock()
         self._closed = False
 
-    def close(self) -> None:
-        """Drain accepted work and release the workspace. Concurrent callers wait for completion."""
+    def close(self, abort_in_flight: bool = False) -> None:
+        """Drain accepted work and release the workspace. Concurrent callers wait for completion.
+
+        Pass ``abort_in_flight=True`` to immediately cancel any in-flight turn rather than waiting
+        for it to finish; underlying HTTP clients are also closed to release connection pools.
+        """
         with self._close_lock:
             if self._closed:
                 return
             self._closed = True
             if self.coordinator is not None:
-                _cleanup("coordinator", self.coordinator.close)
+                if abort_in_flight:
+                    _cleanup("coordinator", lambda: self.coordinator.close(abort=True))
+                else:
+                    _cleanup("coordinator", self.coordinator.close)
 
             timers = (("idle digest", self.digest_stop), ("purify drain", self.timer_stop))
             for name, stop in timers:
@@ -71,6 +78,16 @@ class Runtime:
                 # C7e's lifecycle closes the host in a finally block, even on hook failure.
                 if not (isinstance(lifecycle, cli_chat._CoreLifecycle) and lifecycle._close_on_stop):
                     _cleanup("mod host", host.close)
+            for label, attr in (
+                ("main client", "client"),
+                ("fallback client", "fallback_client"),
+                ("purify client", "purify_client"),
+                ("describer client", "_media_describer_client"),
+            ):
+                client = getattr(self.core, attr, None)
+                closer = getattr(client, "close", None)
+                if callable(closer):
+                    _cleanup(label, closer)
             _cleanup("store", self.core.store.close)
             if self._commit_on_close and self.worker is not None:
                 _cleanup("memory commit", self.worker._commit_memory)
@@ -113,15 +130,16 @@ def build_runtime(
             media_library=media_library, delegate_read=delegate_read, delegate_timeout=delegate_timeout,
         )
         is_busy = runtime.coordinator.is_busy
-        runtime.timer_stop = cli_chat._start_purify_drain_timer(core.pager)
         # The CLI factory also binds explicit profile/settlement backups, even when
         # automatic scheduling is off. Only a scheduled worker needs stop/join.
         worker = cli_chat.AsyncWorker(core, is_busy=is_busy)
         cfg = core.config.async_worker
+        if not cfg.enabled:
+            runtime.timer_stop = cli_chat._start_purify_drain_timer(core.pager)
         if cfg.enabled or cfg.mod_jobs_enabled:
             runtime.worker = worker
             worker.start()
-        if not session_digest.digest_disabled_for(core.config):
+        if not cfg.enabled and not session_digest.digest_disabled_for(core.config):
             runtime.digest_stop = session_digest.start_idle_digest(core, is_busy=is_busy)
         runtime._commit_on_close = cfg.enabled and cfg.git_commit_interval_seconds > 0
         return runtime

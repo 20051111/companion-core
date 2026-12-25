@@ -1,6 +1,6 @@
 """``weather_sense`` 的启动期参数（``modsdata/weather_sense/params.yaml``）。
 
-口径与 ``mods/mood_climate/params.py`` / ``mods/emoji_tone/params.py`` 一致：
+口径与 ``mods/mood_climate/params.py`` 一致：
 
 - **模块级零文件 IO**：只有 ``load_params`` 会碰磁盘，且只应在 ``on_process_start`` 调用（不热重载）。
 - **缺失即写模板**：文件不存在 → 用默认值原子写出一份带中文注释的模板（每键上方一行
@@ -45,9 +45,9 @@ WEATHER_CODE_MAX = 99
 class Params:
     """外置参数全集（坐标 / 网络与缓存 / 四类异动阈值 / 冷却与防复读）。"""
 
-    # —— 坐标（默认示例城市）——
-    latitude: float = 39.90
-    longitude: float = 116.40
+    # —— 坐标（默认未配置；按所在城市填写，例如北京 39.90 / 116.40）——
+    latitude: float | None = None
+    longitude: float | None = None
     # —— 缓存与网络 ——
     cache_ttl_seconds: int = 900
     refresh_interval_seconds: int = 900
@@ -68,8 +68,8 @@ class Params:
 DEFAULTS = Params()
 
 _DESCRIPTIONS: dict[str, str] = {
-    "latitude": "用户所在地纬度（-90–90，默认示例城市）",
-    "longitude": "用户所在地经度（-180–180，默认示例城市）",
+    "latitude": "用户所在地纬度（-90–90，例如北京 39.90；未配置时静默关闭联网，请按所在城市填写）",
+    "longitude": "用户所在地经度（-180–180，例如北京 116.40；未配置时静默关闭联网，请按所在城市填写）",
     "cache_ttl_seconds": "本地气象缓存有效期（秒，过期即视为无数据）",
     "refresh_interval_seconds": "后台静默刷新间隔（秒，必须 > 0）",
     "request_timeout_seconds": "单次气象请求超时（秒，必须 > 0 且 ≤ 60）",
@@ -94,40 +94,46 @@ def _is_int(value: object) -> bool:
     return type(value) is int
 
 
-def _bounded_number(low: float, high: float, *, low_open: bool = False, high_open: bool = False):
-    def parse(value: object) -> float | int | None:
+_INVALID = object()
+
+
+def _bounded_number(low: float, high: float, *, low_open: bool = False, high_open: bool = False,
+                    allow_none: bool = False):
+    def parse(value: object) -> object:
+        if value is None:
+            return None if allow_none else _INVALID
         if not _is_number(value):
-            return None
+            return _INVALID
         if (value <= low) if low_open else (value < low):
-            return None
+            return _INVALID
         if (value >= high) if high_open else (value > high):
-            return None
+            return _INVALID
         return value
 
     return parse
 
 
 def _bounded_int(low: int, high: int):
-    def parse(value: object) -> int | None:
-        return value if _is_int(value) and low <= value <= high else None
+    def parse(value: object) -> object:
+        return value if _is_int(value) and low <= value <= high else _INVALID
 
     return parse
 
 
-def _parse_weather_codes(value: object) -> tuple[int, ...] | None:
+def _parse_weather_codes(value: object) -> object:
     if type(value) is not list or len(value) > SEVERE_WEATHER_CODE_MAX_ITEMS:
-        return None
+        return _INVALID
     codes: set[int] = set()
     for entry in value:
         if not _is_int(entry) or not (WEATHER_CODE_MIN <= entry <= WEATHER_CODE_MAX):
-            return None
+            return _INVALID
         codes.add(entry)
     return tuple(sorted(codes))
 
 
 _PARSERS = {
-    "latitude": _bounded_number(-90, 90),
-    "longitude": _bounded_number(-180, 180),
+    "latitude": _bounded_number(-90, 90, allow_none=True),
+    "longitude": _bounded_number(-180, 180, allow_none=True),
     "cache_ttl_seconds": _bounded_int(1, 604800),
     "refresh_interval_seconds": _bounded_int(1, 604800),
     "request_timeout_seconds": _bounded_number(0, 60, low_open=True),
@@ -143,8 +149,8 @@ _PARSERS = {
 }
 
 _EXPECTED: dict[str, str] = {
-    "latitude": "finite number in [-90, 90]",
-    "longitude": "finite number in [-180, 180]",
+    "latitude": "finite number in [-90, 90] or null",
+    "longitude": "finite number in [-180, 180] or null",
     "cache_ttl_seconds": "int in [1, 604800]",
     "refresh_interval_seconds": "int in [1, 604800]",
     "request_timeout_seconds": "finite number in (0, 60]",
@@ -164,6 +170,8 @@ _EXPECTED: dict[str, str] = {
 
 
 def _describe_default(value: object) -> str:
+    if value is None:
+        return "未配置"
     if isinstance(value, tuple):
         return " ".join(str(item) for item in value) if value else "空"
     return str(value)
@@ -239,7 +247,7 @@ def load_params(path: Path | str, defaults: Params = DEFAULTS) -> Params:
                            key)
             continue
         parsed = _PARSERS[key](raw[key])
-        if parsed is None:
+        if parsed is _INVALID:
             logger.warning("weather_sense: invalid params.yaml key %s; expected %s; using default",
                            key, _EXPECTED[key])
             continue

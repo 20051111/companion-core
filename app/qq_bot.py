@@ -1,6 +1,7 @@
 """QQ gateway entry point: assemble the core and run the OneBot adapter."""
 
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 if not __package__:
@@ -11,6 +12,7 @@ from app.async_worker import AsyncWorker
 from app.cli_chat import (
     _bind_profile_backup,
     _configure_logging,
+    _parse_config_arg,
     _start_purify_drain_timer,
     build_core,
 )
@@ -21,13 +23,19 @@ from app.session_digest import start_idle_digest
 from app.store import StoreError
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     try:
-        cfg = load_config("config.yaml")
+        config_arg = _parse_config_arg(argv, description="Companion Core QQ 网关入口")
+        config_path = Path(config_arg).resolve() if config_arg else None
+        cfg = (
+            load_config("config.yaml")
+            if config_path is None
+            else load_config(config_path, repo_root=config_path.parent)
+        )
         if not cfg.qq.enabled:
             sys.stdout.write("QQ 网关未启用（qq.enabled=false）\n")
             return 0
-        core = build_core()
+        core = build_core() if config_path is None else build_core(config_path)
         with core.store:
             _configure_logging(core.config.logging)
             host = getattr(core, "mod_host", None)
@@ -36,11 +44,12 @@ def main() -> int:
             gateway = QQGateway(core, core.config)
             # Real gateways expose coordinator.is_busy; test doubles without it degrade to "not busy".
             is_busy = getattr(getattr(gateway, "coordinator", None), "is_busy", None)
-            digest_stop = start_idle_digest(core, is_busy=is_busy)
+            async_enabled = bool(getattr(getattr(core.config, "async_worker", None), "enabled", False))
+            digest_stop = None if async_enabled else start_idle_digest(core, is_busy=is_busy)
             worker = AsyncWorker(core, is_busy=is_busy)
             _bind_profile_backup(core, worker)
             pager = getattr(core, "pager", None)
-            timer_stop = _start_purify_drain_timer(pager) if pager is not None else None
+            timer_stop = None if (async_enabled or pager is None) else _start_purify_drain_timer(pager)
             rc = 0
             try:
                 worker.start()
@@ -50,7 +59,8 @@ def main() -> int:
             finally:
                 if timer_stop is not None:
                     timer_stop.set()
-                digest_stop.set()
+                if digest_stop is not None:
+                    digest_stop.set()
                 worker.stop()
                 if host is not None:
                     core.lifecycle("on_session_end", ())

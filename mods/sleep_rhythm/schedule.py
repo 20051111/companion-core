@@ -236,7 +236,11 @@ def resolve_plan(now: object = None, params: Params = Params(), state: object = 
         reused = plan_from_state(state, params, rest_day=decided_rest)
         if reused is not None:
             return reused, False
-    late_minutes = getattr(state, "last_night_late_minutes", 0) if state is not None else 0
+    raw_late = getattr(state, "last_night_late_minutes", 0) if state is not None else 0
+    already_comp = getattr(state, "compensation_minutes", 0) if state is not None else 0
+    # 昨晚入睡时已即时将熬夜补偿顺延到今早 planned_wake（compensation_minutes > 0），
+    # 跨入新周期采样时不再重复叠加到次日早晨。
+    late_minutes = 0 if (type(already_comp) is int and already_comp > 0) else raw_late
     plan = sample_plan(now, params, rest_day=decided_rest, late_minutes=late_minutes, rng=rng)
     return plan, True
 

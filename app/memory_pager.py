@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from functools import lru_cache
@@ -28,7 +28,7 @@ import tiktoken
 
 from app.embedder import Embedder
 from app.hard_facts import HardFactStore
-from app.llm import NON_RETRYABLE_KINDS, ChatClient, LLMError
+from app.llm import NON_RETRYABLE_KINDS, ChatClient, LLMError, parse_json_lenient
 from app.media_descriptions import render_purify_media_line
 from app.profile_queue import ProfileQueue
 from app.profile_settlement import settle_profiles
@@ -237,6 +237,9 @@ def _zone(name: str) -> ZoneInfo:
         raise PagerError(f"invalid timezone {name!r}: {exc}") from exc
 
 
+_DEFAULT_REDLINE = object()
+
+
 class MemoryPager:
     def __init__(
         self,
@@ -251,7 +254,7 @@ class MemoryPager:
         alert_callback: Callable[[str], None] | None = None,
         probe: Callable[[], bool] | None = None,
         sleep: Callable[[float], None] | None = None,
-        redline: Callable[[str], str | None] | None = None,
+        redline: Any = _DEFAULT_REDLINE,
         media_library: Any | None = None,
         descriptions: Any | None = None,
         host_active: Callable[[], bool] | None = None,
@@ -269,7 +272,12 @@ class MemoryPager:
         self._alert_callback = alert_callback
         self._probe = default_connectivity_probe if probe is None else probe
         self._sleep = time.sleep if sleep is None else sleep
-        self._redline = redline
+        if redline is _DEFAULT_REDLINE:
+            from app.async_worker import scan_redline
+
+            self._redline: Callable[[str], str | None] | None = scan_redline
+        else:
+            self._redline = redline
         # Optional injected predicate for "host/gate currently open". ``None`` keeps the pure
         # attribute read on ``config.mod_host`` below; either way the check costs no IO.
         self._host_active = host_active
@@ -627,13 +635,23 @@ class MemoryPager:
             entry.update(term=term, aliases=list(dict.fromkeys(aliases)), definition=definition)
         return entry
 
-    def _purify_with_attempts(self, chunk: list[RawMessage]) -> _PurifyOutcome:
+    def _read_active_hard_facts(self, *, separate_conn: bool) -> list[Any]:
+        assert self._v8 is not None
+        store_path = getattr(self._store, "path", None)
+        if separate_conn and store_path is not None and str(store_path) != ":memory:":
+            with closing(sqlite3.connect(store_path, timeout=15.0)) as conn:
+                return HardFactStore(conn).list_active(limit=ACTIVE_LIMIT)
+        lock = getattr(self._store, "_lock", None)
+        with (lock if lock is not None else nullcontext()):
+            return self._v8.hard_facts.list_active(limit=ACTIVE_LIMIT)
+
+    def _purify_with_attempts(self, chunk: list[RawMessage], *, separate_conn: bool = False) -> _PurifyOutcome:
         serialized = self._purify_material(chunk)
         context = None
         if self._v8 is not None:
             # Freeze both the prompt and its ID allowlist across all attempts for this chunk.
             context = render_context(
-                self._v8.hard_facts.list_active(limit=ACTIVE_LIMIT),
+                self._read_active_hard_facts(separate_conn=separate_conn),
                 now=datetime.fromtimestamp(self._clock(), _zone(self._config.timezone)),
             )
             serialized = f"{context.text}\n\n{serialized}"
@@ -647,7 +665,7 @@ class MemoryPager:
                     history=[],
                     user_text=serialized,
                 )
-                parsed = json.loads(response)
+                parsed = parse_json_lenient(response)
                 if not isinstance(parsed, list):
                     raise ValueError("purification response must be a JSON array")
                 if context is None:
@@ -929,6 +947,13 @@ class MemoryPager:
                     logger.warning("profile settlement poll failed: %s", type(exc).__name__)
 
     def _drain_if_reachable(self) -> tuple[int, int]:
+        if not self._pending_archives():
+            return (0, 0)
+        if (
+            self._probe is default_connectivity_probe
+            and getattr(getattr(self._config, "purify_backend", None), "kind", "") == "openai"
+        ):
+            return self.drain_pending()
         try:
             reachable = self._probe()
         except Exception as exc:
@@ -965,7 +990,7 @@ class MemoryPager:
         ]
         if not chunk:
             raise PagerError("pending archive contains no messages")
-        outcome = self._purify_with_attempts(chunk)
+        outcome = self._purify_with_attempts(chunk, separate_conn=True)
         if not outcome.ok:
             self._backfill(
                 entry.path, purify_raw=outcome.raw, facts=payload.get("facts", []),
@@ -985,11 +1010,12 @@ class MemoryPager:
             if self._v8 is not None:
                 self._log_v8_dispatch(outcome, blocked=True)
             return True
+        vectors = self._precompute_embeddings(outcome.facts, chunk)
         # The timer may run during a turn. Do not share that turn's SQLite
         # transaction (e.g. Store.mark_accessed could otherwise commit it early).
-        with closing(sqlite3.connect(self._store.path)) as conn:
+        with closing(sqlite3.connect(self._store.path, timeout=15.0)) as conn:
             with self._transaction(conn, begin="BEGIN IMMEDIATE"):
-                _, _, fact_records = self._dispatch_facts(conn, outcome.facts, chunk)
+                _, _, fact_records = self._dispatch_facts(conn, outcome.facts, chunk, vectors=vectors)
         if self._v8 is not None:
             self._log_v8_dispatch(outcome)
         self._backfill(
@@ -1045,13 +1071,21 @@ class MemoryPager:
 
     def _evict(self, *, force: bool) -> EvictResult:
         if not force:
+            tokens = self.window_tokens()
+            hard_limit = self._config.window.hard_limit_tokens
             if self._suppress_threshold_evict is not None:
-                try:
-                    if self._suppress_threshold_evict():
-                        return EvictResult(None, 0, (), (), True, "nightly_managed", None)
-                except Exception:
-                    logger.warning("nightly eviction suppression check failed", exc_info=True)
-            if not self.should_evict():
+                if tokens >= 2 * hard_limit:
+                    logger.warning(
+                        "active window (%d tokens) exceeded 2x hard limit (%d); forcing threshold eviction",
+                        tokens, hard_limit,
+                    )
+                else:
+                    try:
+                        if self._suppress_threshold_evict():
+                            return EvictResult(None, 0, (), (), True, "nightly_managed", None)
+                    except Exception:
+                        logger.warning("nightly eviction suppression check failed", exc_info=True)
+            if tokens < hard_limit:
                 return EvictResult(None, 0, (), (), True, "below_threshold", None)
 
         try:
@@ -1120,7 +1154,11 @@ class MemoryPager:
         except OSError as exc:
             raise PagerError(f"cannot prune archive backups: {exc}") from exc
 
-        outcome = self._purify_with_attempts(chunk)
+        outcome = (
+            self._purify_with_attempts(chunk, separate_conn=True)
+            if separate_conn
+            else self._purify_with_attempts(chunk)
+        )
         rule = self._scan_outcome(outcome)
         if rule is not None:
             self._backfill_redline(backup_path, rule)
@@ -1138,6 +1176,7 @@ class MemoryPager:
                 },
             )
 
+        vectors = self._precompute_embeddings(outcome.facts, chunk) if (outcome.ok and rule is None) else None
         store_path = getattr(self._store, "path", None)
         use_separate = separate_conn and store_path is not None and str(store_path) != ":memory:"
         inserted: list[str] = []
@@ -1146,25 +1185,31 @@ class MemoryPager:
         if use_separate:
             if getattr(self._store, "closed", False):
                 raise PagerError("store is closed")
-            with closing(sqlite3.connect(store_path)) as conn:
+            with closing(sqlite3.connect(store_path, timeout=15.0)) as conn:
                 with self._transaction(conn, begin="BEGIN IMMEDIATE"):
                     if outcome.ok and rule is None:
-                        inserted, updated, fact_records = self._dispatch_facts(conn, outcome.facts, chunk)
+                        inserted, updated, fact_records = self._dispatch_facts(
+                            conn, outcome.facts, chunk, vectors=vectors,
+                        )
                     conn.execute(
                         "INSERT OR REPLACE INTO system_state (key, value) VALUES ('active_cursor_id', ?)",
                         (str(cut.cut_msg_id),),
                     )
         else:
-            conn = self._store._conn
-            if conn is None:
-                raise PagerError("store is closed")
-            with self._transaction(conn):
-                if outcome.ok and rule is None:
-                    inserted, updated, fact_records = self._dispatch_facts(conn, outcome.facts, chunk)
-                conn.execute(
-                    "INSERT OR REPLACE INTO system_state (key, value) VALUES ('active_cursor_id', ?)",
-                    (str(cut.cut_msg_id),),
-                )
+            lock = getattr(self._store, "_lock", None)
+            with (lock if lock is not None else nullcontext()):
+                conn = self._store._conn
+                if conn is None:
+                    raise PagerError("store is closed")
+                with self._transaction(conn):
+                    if outcome.ok and rule is None:
+                        inserted, updated, fact_records = self._dispatch_facts(
+                            conn, outcome.facts, chunk, vectors=vectors,
+                        )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO system_state (key, value) VALUES ('active_cursor_id', ?)",
+                        (str(cut.cut_msg_id),),
+                    )
 
         if not outcome.ok:
             self._check_pending_alert()
@@ -1262,13 +1307,44 @@ class MemoryPager:
     def _fact_ts(chunk: list[RawMessage]) -> int:
         return next((message.ts for message in reversed(chunk) if message.role == "user"), chunk[-1].ts)
 
-    def _upsert_glossary(
-        self, conn: sqlite3.Connection, fact: dict[str, Any], fact_ts: int,
-    ) -> tuple[str, str, str]:
+    @staticmethod
+    def _glossary_text(fact: dict[str, Any]) -> tuple[str, str]:
         term = fact["term"].strip()
         aliases_text = "、".join(fact["aliases"]) or "（无）"
-        text = f"词条：{term}｜别名：{aliases_text}｜定义：{fact['definition']}".strip()
-        vector = np.asarray(self._embedder.embed([text])[0], dtype=np.float32)
+        return term, f"词条：{term}｜别名：{aliases_text}｜定义：{fact['definition']}".strip()
+
+    def _precompute_embeddings(
+        self, facts: list[dict[str, Any]] | V8Batch, chunk: list[RawMessage],
+    ) -> list[np.ndarray]:
+        """Compute all episode/glossary embeddings before opening any SQLite write transaction."""
+        episodes = facts.episodes if isinstance(facts, V8Batch) else facts
+        if not episodes:
+            return []
+        fact_ts = self._fact_ts(chunk)
+        vectors: list[np.ndarray] = []
+        for fact in episodes:
+            if fact["channel"] == "glossary":
+                _, text = self._glossary_text(fact)
+            else:
+                text = self._stamp_date(fact["fact"], fact_ts)
+            try:
+                vector = np.asarray(self._embedder.embed([text])[0], dtype=np.float32)
+            except PagerError:
+                raise
+            except Exception as exc:
+                raise PagerError(f"memory paging embedding failed: {exc}") from exc
+            if vector.ndim != 1 or vector.size == 0:
+                raise PagerError("embedding must be a non-empty one-dimensional array")
+            vectors.append(vector)
+        return vectors
+
+    def _upsert_glossary(
+        self, conn: sqlite3.Connection, fact: dict[str, Any], fact_ts: int,
+        *, vector: np.ndarray | None = None,
+    ) -> tuple[str, str, str]:
+        term, text = self._glossary_text(fact)
+        if vector is None:
+            vector = np.asarray(self._embedder.embed([text])[0], dtype=np.float32)
         if vector.ndim != 1 or vector.size == 0:
             raise PagerError("embedding must be a non-empty one-dimensional array")
         aliases_json = json.dumps(fact["aliases"], ensure_ascii=False)
@@ -1304,10 +1380,11 @@ class MemoryPager:
 
     def _dispatch_facts(
         self, conn: sqlite3.Connection, facts: list[dict[str, Any]] | V8Batch, chunk: list[RawMessage],
+        *, vectors: Sequence[np.ndarray] | None = None,
     ) -> tuple[list[str], list[str], list[dict[str, Any]]]:
         """Write a validated batch inside the caller's cursor or pending-drain transaction."""
         if not isinstance(facts, V8Batch):
-            return self._store_facts(conn, facts, self._fact_ts(chunk))
+            return self._store_facts(conn, facts, self._fact_ts(chunk), vectors=vectors)
 
         # A pending drain owns a separate connection; never write through the foreground store there.
         stores = self._v8 if conn is self._store._conn else _V8Stores(conn)
@@ -1331,20 +1408,22 @@ class MemoryPager:
         # EvictResult IDs still refer exclusively to the vector store.
         if not facts.episodes:
             return [], [], records
-        inserted, updated, episodes = self._store_facts(conn, facts.episodes, self._fact_ts(chunk))
+        inserted, updated, episodes = self._store_facts(conn, facts.episodes, self._fact_ts(chunk), vectors=vectors)
         records.extend({"route": "episode", **record} for record in episodes)
         return inserted, updated, records
 
     def _store_facts(
         self, conn: sqlite3.Connection, facts: list[dict[str, Any]], fact_ts: int,
+        *, vectors: Sequence[np.ndarray] | None = None,
     ) -> tuple[list[str], list[str], list[dict[str, Any]]]:
         inserted: list[str] = []
         updated: list[str] = []
         fact_records: list[dict[str, Any]] = []
         chunk_id = uuid.uuid4().hex
-        for fact in facts:
+        for index, fact in enumerate(facts):
+            precomputed = vectors[index] if vectors is not None else None
             if fact["channel"] == "glossary":
-                identifier, text, dedup = self._upsert_glossary(conn, fact, fact_ts)
+                identifier, text, dedup = self._upsert_glossary(conn, fact, fact_ts, vector=precomputed)
                 (inserted if dedup == "insert" else updated).append(identifier)
                 fact_records.append({**fact, "stamped": text, "inserted_id": identifier, "dedup": dedup, "chunk_id": None})
                 continue
@@ -1362,7 +1441,11 @@ class MemoryPager:
                 ts = fact_ts
                 logger.warning("invalid or missing memory fact ts %r; using chunk timestamp %d", ts_raw, fact_ts)
             text = self._stamp_date(fact["fact"], fact_ts)
-            vector = np.asarray(self._embedder.embed([text])[0], dtype=np.float32)
+            vector = (
+                precomputed
+                if precomputed is not None
+                else np.asarray(self._embedder.embed([text])[0], dtype=np.float32)
+            )
             existing = conn.execute(
                 "SELECT m.id, m.embedding FROM memories AS m "
                 "LEFT JOIN memory_archive AS a ON a.memory_id = m.id "

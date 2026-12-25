@@ -190,14 +190,16 @@ class _Runtime:
         return self.commit(settled)
 
     # ------------------------------------------------------------------ 评估
-    def watermark(self) -> int:
-        """有效游标：已落盘游标与内存态放弃水位取大者。"""
+    def watermark(self, *, force: bool = False) -> int:
+        """有效游标：已落盘游标与内存态放弃水位取大者；``force=True`` 忽略内存态放弃水位。"""
         state = self.state
+        if force:
+            return state.cursor
         blocked = self.blocked_end_id
         return state.cursor if state.cursor >= blocked else blocked
 
-    def has_new(self, window: tuple) -> bool:
-        limit = self.watermark()
+    def has_new(self, window: tuple, *, force: bool = False) -> bool:
+        limit = self.watermark(force=force)
         for message in window:
             msg_id = getattr(message, "msg_id", None)
             if type(msg_id) is int and msg_id > limit:
@@ -210,7 +212,7 @@ class _Runtime:
         params = self.params
         return select_batch(
             window,
-            cursor=self.watermark(),
+            cursor=self.watermark(force=force),
             now=now,
             last_eval_at=max(state.last_eval_at, state.updated_at),
             cooldown_seconds=params.cooldown_seconds,
@@ -301,7 +303,7 @@ class _Runtime:
             return window_status
         if not window:
             return "empty_window"
-        if not self.has_new(window):
+        if not self.has_new(window, force=force):
             return "no_new"
         # 投递前就绪预检：纯函数、零模型调用、零写盘、零日志；未就绪则队列保持为空。
         # 预检与任务内用**完全相同**的参数（force 档位一致），因此不会误报「已提交」。
@@ -431,7 +433,7 @@ def dynamic_blocks(turn: object) -> tuple[str, ...]:
 
 
 def exposed_state() -> dict:
-    """纯 JSON 只读状态；``mood`` / ``clinginess`` 为姿态标签（兼容 ``emoji_tone`` 只读消费）。"""
+    """纯 JSON 只读状态；``mood`` / ``clinginess`` 为姿态标签（供其它 Mod 只读消费）。"""
     try:
         runtime = _runtime
         if runtime is None:

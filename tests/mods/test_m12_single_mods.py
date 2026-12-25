@@ -2,7 +2,7 @@
 
 覆盖口径（对齐 mods/DEV_ORDER.md 第五节与 mods/AGENTS.md）：
 
-- 逐个**单独启用** 9 个已交付 Mod（其余全关、甚至不复制进临时仓库），用真实
+- 逐个**单独启用** 8 个已交付 Mod（其余全关、甚至不复制进临时仓库），用真实
   ``app.mod_host.ModHost`` 验证：宿主成功加载、默认行为安全降级、异常隔离、
   管理员 ``/指令`` 注册、快照声明合法、运行期只写 ``tmp_path/modsdata/<name>/``。
 - **零真实网络 / LLM / embedding / 子进程 / 线程**：全部由 ``tests/mods/m12_harness.py``
@@ -31,9 +31,7 @@ try:  # 仓库根在 sys.path 上时走包路径；否则退回 pytest 预置的
 except ImportError:  # pragma: no cover - 仅在导入根不同时命中
     from m12_harness import MOD_NAMES, REAL_REPO_ROOT, m12_harness  # noqa: F401
 
-#: 实现了 ``bind_commands`` 的 8 个 Mod → 宿主侧应出现的唯一管理员命令名（CC-03）。
-#: ``emoji_tone`` 不在表内：DEV_ORDER M0 行已记录「CC-03 管理员 ``/emoji`` 指令本轮未实现、
-#: 未交付」，属**已知缺口**，本轮只断言它「未注册任何命令」，绝不改生产代码补命令。
+#: 8 个 Mod 各自实现的唯一管理员命令名（CC-03）。
 EXPECTED_COMMANDS: dict[str, str] = {
     "mood_climate": "/mood",
     "night_digest": "/night_digest",
@@ -191,13 +189,6 @@ def test_admin_command_registered(m12_harness, name):
     assert m12_harness.command(command, STATUS_ARGUMENT, is_admin=False) is None
     # 未注册的名字不命中。
     assert m12_harness.command("/m12_unknown", STATUS_ARGUMENT, is_admin=True) is None
-
-
-def test_emoji_tone_registers_no_command(m12_harness):
-    """``emoji_tone`` 未实现 ``bind_commands``（DEV_ORDER M0 已记录的已知缺口，不改生产代码）。"""
-    m12_harness.build_host(["emoji_tone"])
-    names = set(m12_harness.command_names()) - {"/match"}  # /match 是宿主保留扩展位
-    assert names == set(), f"emoji_tone 不应注册任何 mod 命令（实际：{sorted(names)}）"
 
 
 # --------------------------------------------------------------------------- 4) 快照声明

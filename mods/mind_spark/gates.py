@@ -25,7 +25,7 @@ class GateDecision:
 def _goodnight(rows: tuple[Line, ...], local: datetime, payload: dict) -> str:
     if payload.get('bilateral_farewell') or payload.get('suppress_goodnight'):
         return 'farewell'
-    start = local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    start = local.timestamp() - 18 * 3600
     last = {r.role: r.text for r in rows if r.ts >= start and r.text.strip()}
     if len(last) < 2:
         return 'no_chat_today'

@@ -507,12 +507,16 @@ def test_purify_and_digest_paths_are_unchanged_while_the_net_channel_exists(
     assert llm._AGY_DEFAULT_SETTINGS == baseline_before
     assert llm._AGY_DEFAULT_SETTINGS == _BASELINE_AGY_SETTINGS
 
+    from app.async_worker import RedlineGuardClient
+
     digest_client = session_digest.build_digest_client(config)
-    assert isinstance(digest_client, llm.AgyCliClient)
-    assert digest_client._settings is llm._AGY_DEFAULT_SETTINGS
-    assert digest_client._workdir == Path(_backend(tmp_path).workdir)
-    assert digest_client._workdir != _net_workdir(tmp_path)
-    assert digest_client._result_key == "digest"
+    assert isinstance(digest_client, RedlineGuardClient)
+    inner_digest = digest_client._client
+    assert isinstance(inner_digest, llm.AgyCliClient)
+    assert inner_digest._settings is llm._AGY_DEFAULT_SETTINGS
+    assert inner_digest._workdir == Path(_backend(tmp_path).workdir)
+    assert inner_digest._workdir != _net_workdir(tmp_path)
+    assert inner_digest._result_key == "digest"
     assert not Path(_backend(tmp_path).workdir).exists()
     assert not _net_workdir(tmp_path).exists()
 

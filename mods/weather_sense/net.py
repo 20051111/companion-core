@@ -19,6 +19,7 @@ import json
 import logging
 import math
 import re
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -215,13 +216,32 @@ class _GuardedRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _build_ssl_context() -> ssl.SSLContext:
+    """构建 HTTPS 校验上下文：系统/环境变量缺失 CA 路径时自动回退到 certifi。"""
+    paths = ssl.get_default_verify_paths()
+    if paths.cafile is None and paths.capath is None:
+        try:
+            import certifi
+
+            cafile = certifi.where()
+            if cafile:
+                return ssl.create_default_context(cafile=cafile)
+        except Exception:
+            pass
+    return ssl.create_default_context()
+
+
 def _default_opener():
     # 显式禁用代理：代理会把请求带到未经审批的出口。
     # 注：空 proxies 的 ProxyHandler 不暴露任何 <scheme>_open 方法，因此不会被
     # OpenerDirector 登记进 opener.handlers；但它仍会顶掉 build_opener 的默认
     # ProxyHandler（代理确实被禁用）。单测请断言传入 build_opener 的 handler 元组，
     # 不要依赖 opener.handlers 的登记实现细节。
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _GuardedRedirectHandler())
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _GuardedRedirectHandler(),
+        urllib.request.HTTPSHandler(context=_build_ssl_context()),
+    )
 
 
 def _open(request, timeout):

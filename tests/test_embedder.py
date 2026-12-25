@@ -276,6 +276,9 @@ def test_embedding_lock_survives_restart_and_rejects_same_width_model(local_conf
     for _ in range(2):
         with build_core(local_config, embedder=FakeEmbedder(4)).store as store:
             assert _lock(store) == ("test-local-model", "4")
+    # Non-empty store must still reject a same-width model switch until /reembed runs.
+    with _open_store(local_config) as store:
+        store.insert("已有记忆", FakeEmbedder(4).embed(["已有记忆"])[0])
 
     changed = embedding_config(_REMOTE)
     with pytest.raises(CoreError, match="Re-embed") as exc:

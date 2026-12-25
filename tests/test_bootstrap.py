@@ -104,10 +104,14 @@ def test_runtime_switches_workspaces_with_real_turns(workspace, mods_root, event
             threads = [coordinator._worker]
             if enabled:
                 assert isinstance(runtime.worker, AsyncWorker)
-                threads.extend([runtime.worker._thread, runtime.digest_stop._thread])
+                assert runtime.digest_stop is None
+                assert runtime.timer_stop is None
+                threads.append(runtime.worker._thread)
             else:
                 assert runtime.worker is None
                 assert runtime.digest_stop is None
+                assert runtime.timer_stop is not None
+                threads.append(runtime.timer_stop._thread)
             assert all(thread.is_alive() for thread in threads)
             assert not core.raw_log.read_all()
             coordinator.submit(name)
@@ -146,8 +150,9 @@ def test_concurrent_close_orders_resources_once(workspace, mods_root, events, mo
         runtime.close()
 
     try:
+        assert runtime.digest_stop is None
+        assert runtime.timer_stop is None
         record(runtime.coordinator, "close", "coordinator")
-        record(runtime.digest_stop, "set", "digest")
         record(runtime.worker, "stop", "worker")
         record(runtime.core.mod_host, "close", "host")
         record(runtime.core.store, "close", "store")
@@ -157,7 +162,7 @@ def test_concurrent_close_orders_resources_once(workspace, mods_root, events, mo
                 future.result(timeout=10)
     finally:
         runtime.close()
-    expected = ["coordinator", "digest", "worker", "host", "store"]
+    expected = ["coordinator", "worker", "host", "store"]
     if git_interval:
         expected.append("git")
     assert events == expected

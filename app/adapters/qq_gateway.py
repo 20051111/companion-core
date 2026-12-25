@@ -126,7 +126,13 @@ class QQGateway:
         )
         # The existing QQ entry point need not know about individual commands.
         if snapshot_service is None:
-            snapshot_service = build_snapshot_service(core, Path(__file__).resolve().parents[2])
+            workspace_root = getattr(core, "_workspace_root", None)
+            if workspace_root is None:
+                workspace_root = getattr(getattr(core, "mod_host", None), "_root", None)
+            if workspace_root is None:
+                memory_dir = getattr(getattr(cfg, "paths", None), "memory_dir", None)
+                workspace_root = Path(memory_dir).resolve().parent if memory_dir else Path(__file__).resolve().parents[2]
+            snapshot_service = build_snapshot_service(core, workspace_root)
         self._snapshot_service = snapshot_service
         self._commands: CommandRegistry = build_default_registry(self._handle_snapshot)
         logger.info("snapshot: %s", "已配置" if snapshot_service is not None and snapshot_service.is_configured else "未配置")

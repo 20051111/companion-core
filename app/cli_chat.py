@@ -1,5 +1,6 @@
 """Terminal adapter and production assembly for Companion Core."""
 
+import argparse
 import ctypes
 import hashlib
 import json
@@ -193,10 +194,60 @@ def _default_client_factory(cfg: Config, *, capabilities: frozenset[str] = froze
             base_url=cfg.endpoints.gemini, provider="gemini",
             disable_thinking_kwargs=cfg.models.disable_thinking_kwargs,
             capabilities=capabilities,
-            web_search=cfg.models.main_chat_web_search,
+            web_search=False,
             web_search_form=cfg.models.main_chat_web_search_form,
         )
     return client
+
+
+def _build_media_describer_client(cfg: Config, *, capabilities: frozenset[str]) -> ChatClient | None:
+    """Build an independent, thinking-off client for C3 direct-media short descriptions."""
+    if not capabilities:
+        return None
+    api_key = getattr(getattr(cfg, "api_keys", None), "gemini", "")
+    if not isinstance(api_key, str) or not api_key.strip():
+        return None
+    if cfg.models.main_chat_protocol == "google":
+        return GeminiClient(
+            api_key=api_key, model=cfg.models.main_chat, endpoint=cfg.endpoints.gemini,
+            capabilities=capabilities,
+        )
+    return OpenAICompatClient(
+        api_key=api_key, model=cfg.models.main_chat,
+        base_url=cfg.endpoints.gemini, provider="gemini",
+        disable_thinking_kwargs=True,
+        capabilities=capabilities,
+        web_search=False,
+    )
+
+
+def _night_digest_channel_available(mod_host: object, cfg: Config) -> bool:
+    """Whether night_digest has both a background driver and a usable background model channel."""
+    worker = getattr(cfg, "async_worker", None)
+    if not (bool(getattr(worker, "enabled", False)) or bool(getattr(worker, "mod_jobs_enabled", False))):
+        return False
+    has_loaded = getattr(mod_host, "has_loaded", None)
+    if not callable(has_loaded) or not has_loaded("night_digest"):
+        return False
+    mod_openai = getattr(mod_host, "_mod_openai_backend", None)
+    if callable(mod_openai) and mod_openai():
+        try:
+            kwargs = background_openai_kwargs(cfg)
+            return bool(str(kwargs.get("api_key", "")).strip())
+        except Exception:
+            return False
+    get_backend = getattr(mod_host, "_mod_backend", None)
+    backend = get_backend() if callable(get_backend) else getattr(cfg, "purify_backend", None)
+    if backend is None or getattr(backend, "kind", None) != "agy_cli":
+        return False
+    models = getattr(cfg, "models", None)
+    values = (
+        getattr(backend, "command", ""),
+        getattr(backend, "workdir", ""),
+        getattr(models, "fast_worker_a", ""),
+        getattr(models, "fast_worker_a_effort", ""),
+    )
+    return all(isinstance(v, str) and bool(v.strip()) for v in values)
 
 
 class _CoreRemoteEmbedder(OpenAICompatEmbedder):
@@ -315,13 +366,16 @@ def build_core(
         max_image_pixels=cfg.media.max_image_pixels, max_audio_seconds=cfg.media.max_audio_seconds,
     ) if cfg.media.enabled else None
     # C3: wire the short-description log when a mod registered ``media.describe`` OR when the
-    # kernel's own default describer (backed by multimodal ``client.chat_rich``) is available.
+    # kernel's own default describer (backed by an independent thinking-off multimodal client) is available.
     # Mod-owned backend_registry stays untouched so C0 capability equality is preserved.
     kernel_describer = None
+    describer_client = None
     media_descriptions = None
     if cfg.media.enabled:
         input_caps = negotiate(declared_capabilities(cfg), getattr(client, "capabilities", frozenset()))
-        kernel_describer = build_kernel_media_describer(client, capabilities=input_caps)
+        describer_client = _build_media_describer_client(cfg, capabilities=input_caps)
+        if describer_client is not None:
+            kernel_describer = build_kernel_media_describer(describer_client, capabilities=input_caps)
         try:
             service = getattr(mod_host, "media_service", None)
             has_mod_describer = callable(getattr(service, "has", None)) and service.has(MEDIA_DESCRIBE)
@@ -371,7 +425,7 @@ def build_core(
         )
         pager_extra: dict = dict(descriptions_kwargs)
         if nightly_replaces:
-            pager_extra["suppress_threshold_evict"] = lambda: mod_host.has_loaded("night_digest")
+            pager_extra["suppress_threshold_evict"] = lambda: _night_digest_channel_available(mod_host, cfg)
         pager = MemoryPager(
             raw_log=raw_log, store=store, embedder=embedder, client=purify_client,
             config=cfg, clock=_now, purify_instruction=purify_instruction,
@@ -408,6 +462,9 @@ def build_core(
         )
         if kernel_describer is not None:
             core._media_describer = kernel_describer
+        if describer_client is not None:
+            core._media_describer_client = describer_client
+        core._workspace_root = repo_root
         # Reading existing facts is independent of the agy-only v8 extraction contract.
         upcoming_facts = None
         if getattr(cfg, "c7_enabled", False) is True:
@@ -1211,31 +1268,47 @@ def _start_purify_drain_timer(pager: MemoryPager) -> _PurifyDrainStop:
     return stop_event
 
 
-def main() -> int:
+def _parse_config_arg(argv: Sequence[str] | None, *, description: str) -> str | None:
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--config", default=None, help="配置文件路径（默认使用 config.yaml）")
+    if argv is None:
+        args, _ = parser.parse_known_args()
+    else:
+        args = parser.parse_args(argv)
+    return args.config
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     try:
-        core = build_core()
+        config_arg = _parse_config_arg(argv, description="Companion Core 终端聊天入口")
+        config_path = Path(config_arg).resolve() if config_arg else None
+        core = build_core() if config_path is None else build_core(config_path)
+        workspace_root = find_repo_root() if config_path is None else config_path.parent
         with core.store:
             _configure_logging(core.config.logging)
             set_interactive(sys.stdout.isatty())
             host = getattr(core, "mod_host", None)
             if host is not None:
                 host.call_hook("on_process_start")
-            timer_stop = _start_purify_drain_timer(core.pager)
+            async_enabled = bool(getattr(getattr(core.config, "async_worker", None), "enabled", False))
+            timer_stop = None if async_enabled else _start_purify_drain_timer(core.pager)
             worker = AsyncWorker(core, is_busy=lambda: False)
             digest_stop = None
             try:
                 worker.start()
-                digest_stop = start_idle_digest(core)
+                if not async_enabled:
+                    digest_stop = start_idle_digest(core)
                 run_repl(
                     core,
                     replay=20,
                     assistant_name=read_assistant_name(core.config.paths.memory_dir),
                     user_name=read_user_name(core.config.paths.memory_dir),
                     base_window=2.0,
-                    snapshot_service=build_snapshot_service(core, find_repo_root()),
+                    snapshot_service=build_snapshot_service(core, workspace_root),
                 )
             finally:
-                timer_stop.set()
+                if timer_stop is not None:
+                    timer_stop.set()
                 if digest_stop is not None:
                     digest_stop.set()
                 worker.stop()

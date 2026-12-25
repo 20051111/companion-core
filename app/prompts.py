@@ -196,19 +196,59 @@ PURIFY_V8_JSON_SCHEMA: dict = _v8_object(
 def purify_v8_api_schema() -> dict:
     """v8 契约在 **API 提纯通道** 使用的提示词 Schema。
 
-    与 :data:`PURIFY_V8_JSON_SCHEMA` 的唯一差别是去掉 ``oneOf``：严格子集校验器
-    （:func:`app.agy_schema.validate_agy_schema`）不接受该关键字，而各家 ``response_format``
-    对它的支持也不一致。分支级字段约束**不靠**这份提示词 Schema，而是由
-    :func:`validate_purify_v8_batch` 统一强制——两条提纯通道的硬约束因此完全相同。
+    去掉 ``oneOf``（严格子集校验器 :func:`app.agy_schema.validate_agy_schema` 不接受该关键字，
+    各家 ``response_format`` 支持也不一致），同时把 ``_V8_BRANCHES`` 各分支的 ``properties``
+    合并为扁平宽松并集放入 ``items.properties``，确保 API 模型清楚看到全部分支的字段名与基本类型。
+    分支级互斥与必填约束仍由 :func:`validate_purify_v8_batch` 统一强制。
     """
-    def strip(node):
-        if isinstance(node, dict):
-            return {key: strip(value) for key, value in node.items() if key != "oneOf"}
-        if isinstance(node, list):
-            return [strip(value) for value in node]
-        return node
+    field_specs: dict[str, list[dict]] = {}
+    for route_branches in _V8_BRANCHES.values():
+        for branch in route_branches.values():
+            for name, spec in branch["properties"].items():
+                field_specs.setdefault(name, []).append(spec)
 
-    return strip(PURIFY_V8_JSON_SCHEMA)
+    merged_properties: dict[str, dict] = {}
+    for name, specs in field_specs.items():
+        types: list[str] = []
+        for spec in specs:
+            raw_type = spec["type"]
+            for t in (raw_type if isinstance(raw_type, list) else [raw_type]):
+                if t not in types:
+                    types.append(t)
+        entry: dict = {"type": types[0] if len(types) == 1 else types}
+        if all("enum" in spec for spec in specs):
+            enums: list[object] = []
+            for spec in specs:
+                for value in spec["enum"]:
+                    if value not in enums:
+                        enums.append(value)
+            entry["enum"] = enums
+        if all("format" in spec for spec in specs):
+            formats = {spec["format"] for spec in specs}
+            if len(formats) == 1:
+                entry["format"] = next(iter(formats))
+        if "integer" in types:
+            mins = [spec["minimum"] for spec in specs if "minimum" in spec]
+            maxs = [spec["maximum"] for spec in specs if "maximum" in spec]
+            if mins:
+                entry["minimum"] = min(mins)
+            if maxs:
+                entry["maximum"] = max(maxs)
+        if "array" in types:
+            entry["items"] = {"type": "string"}
+        merged_properties[name] = entry
+
+    return _v8_object(
+        ("facts",),
+        facts={
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["route"],
+                "properties": merged_properties,
+            },
+        },
+    )
 
 
 def _check_v8_field(value: object, spec: dict, path: str) -> None:

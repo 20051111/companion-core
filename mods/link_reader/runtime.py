@@ -218,6 +218,7 @@ class Runtime:
         self._hit_domain = ""
         self._turn_index = 0
         self._delegate_ids: tuple[int, ...] = ()
+        self._delegate_urls: frozenset[str] = frozenset()
         self._delegated = False
         self._hit = False
         self._hit_key: object = None
@@ -301,24 +302,42 @@ class Runtime:
         except Exception as exc:
             self._warn("rule hit handling failed", exc)
 
-    def note_delegate(self, turn: object) -> None:
-        """代读先于回合开始；仅暂存消息编号，不保留链接或正文。"""
+    def note_delegate(self, turn: object, urls: object = ()) -> None:
+        """代读先于回合开始；暂存消息编号与当轮已代读的 URL 集合，避免同轮重复提交 search 撞限流。"""
         key = _turn_key(turn)
         self._delegate_ids = (key[0] or ()) if key else ()
+        self._delegate_urls = frozenset(u for u in (urls or ()) if isinstance(u, str) and u)
 
     def on_turn_start(self, turn: object = None) -> None:
-        """当轮开始：先做一次非阻塞轮询，再只对**当轮文本里的首条 URL** 提交一次探索。"""
+        """当轮开始：先做一次非阻塞轮询，再只对**当轮文本里的首条未代读 URL** 提交一次探索。"""
         try:
             self.poll()
             key = _turn_key(turn)
             # 挂起后时间戳会变化，合批还可能追加消息，按原批次消息编号匹配。
             ids = (key[0] or ()) if key else ()
             self._delegated = bool(self._delegate_ids) and set(self._delegate_ids).issubset(ids)
+            delegated_urls = self._delegate_urls if self._delegated else frozenset()
             self._delegate_ids = ()
+            self._delegate_urls = frozenset()
             self._turn_index += 1
             urls = extract_urls(_field(turn, "text"))
             if urls:
-                self._start_request(urls, key)
+                if self._delegated and (not delegated_urls or urls[0] in delegated_urls):
+                    # 当轮已提交宿主 url_body 代读：跳过同批 URL 的 mode="search" 提交，避免自撞 60s 限流。
+                    self._remember_hosts(urls)
+                    self._current = {
+                        "key": _cache_key(urls[0]),
+                        "display_url": redact(urls[0]),
+                        "state": STATE_REJECTED,
+                        "reason": REASON_NOT_SUBMITTED,
+                        "results": (),
+                        "unread": tuple(urls[1:]),
+                        "turn_key": key,
+                        "submitted_turn": self._turn_index,
+                        "delegated": True,
+                    }
+                else:
+                    self._start_request(urls, key)
         except Exception as exc:
             self._warn("turn start failed", exc)
 

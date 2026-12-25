@@ -30,6 +30,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from app.llm import LLMError, _chat_request
 from app.web_tools import (
     EXTRA_TOOLS,
     default_encyclopedia_executor,
@@ -229,6 +230,40 @@ def search_configured() -> bool:
     return provider in ("serper", "tavily") and bool(api_key)
 
 
+def _check_cancelled() -> None:
+    cancel = getattr(_chat_request, "cancel", None)
+    if cancel is not None and cancel.is_set():
+        raise LLMError("tool search cancelled", kind="cancelled")
+
+
+def _is_tool_protocol_error(exc: Exception) -> bool:
+    """Return True only for 400/422 tool-protocol incompatibility errors.
+
+    Auth, quota, rate-limit, timeout, network, 5xx and cancellation errors must propagate to
+    the upper fallback / cancellation handler rather than silently falling back to plain chat.
+    """
+    if isinstance(exc, LLMError) and exc.kind in ("cancelled", "auth", "quota", "region", "timeout", "not_found"):
+        return False
+    for candidate in (exc, exc.__cause__):
+        status = getattr(candidate, "status_code", None)
+        if isinstance(status, int):
+            return status in (400, 422)
+    text = str(exc).lower()
+    non_protocol_markers = (
+        "401", "403", "429", "500", "502", "503", "504",
+        "unauthorized", "forbidden", "rate limit", "quota",
+        "timeout", "timed out", "cancelled", "canceled",
+        "connection error", "connection refused",
+    )
+    if any(marker in text for marker in non_protocol_markers):
+        return False
+    protocol_markers = (
+        "400", "422", "bad request", "unprocessable", "invalid_request_error",
+        "tool_choice", "tool_calls", "tools", "function", "unsupported", "not supported",
+    )
+    return any(marker in text for marker in protocol_markers)
+
+
 def run_tool_search(
     client: Any,
     *,
@@ -283,6 +318,7 @@ def run_tool_search(
     text = ""
     try:
         for round_index in range(max(1, int(max_rounds))):
+            _check_cancelled()
             text, calls = complete(messages, tools=tools)
             if not calls:
                 return ToolSearchResult(
@@ -307,6 +343,7 @@ def run_tool_search(
                 ],
             })
             for index, call in enumerate(calls):
+                _check_cancelled()
                 call_id = call.get("id") or f"call_{round_index}_{index}"
                 name = call.get("name")
                 label = ""
@@ -364,9 +401,13 @@ def run_tool_search(
                 })
 
         # 轮数用尽：再问一次且不再给工具，强制模型定稿（端点偶发拒绝时重试一次）。
+        _check_cancelled()
         try:
             text, _ = complete(messages)
         except Exception as exc:
+            if not _is_tool_protocol_error(exc):
+                raise
+            _check_cancelled()
             logger.warning("tool-search final call failed (%s); retrying once", type(exc).__name__)
             text, _ = complete(messages)
         return ToolSearchResult(
@@ -374,14 +415,15 @@ def run_tool_search(
             queries=tuple(queries), fetched=tuple(fetched),
         )
     except Exception as exc:
-        # 工具链路是**增强**而非主链路：任何失败（端点 422 / 超时 / 协议不认）都退回普通 chat，
-        # 绝不能让整轮没有回复（实测 2026-12-23：一次 422 让回合静默消失）。
+        if not _is_tool_protocol_error(exc):
+            raise
+        # 工具链路仅在 400/422 协议不兼容时退回普通 chat，避免整轮静默丢失。
         logger.warning("tool-calling path failed (%s); falling back to plain chat", type(exc).__name__)
         reply = client.chat(
             system_instruction=system_instruction, history=history, user_text=user_text,
         )
         return ToolSearchResult(
-            text=reply, used=bool(queries or fetched), supported=False,
+            text=reply, used=False, supported=False,
             queries=tuple(queries), fetched=tuple(fetched),
         )
 

@@ -55,7 +55,16 @@ AUDIO_DESCRIBE_INSTRUCTION = (
     "你是客观语音标注器。请用一句简洁中文（不超过120字）客观概括这段语音里说到的主要内容，"
     "不要编造未出现的上下文或揣测用户意图，不要输出任何 XML 标签、Markdown 或寒暄。"
 )
-_BASE64_BLOB_RE = re.compile(r"(?:data:[^;\s]+;base64,|base64,|[A-Za-z0-9+/]{128,}={0,2})", re.IGNORECASE)
+_BASE64_BLOB_RE = re.compile(
+    r"(?:data:[a-z0-9.+-]+/[a-z0-9.+-]+;base64,|base64,|[A-Za-z0-9+/]{128,}={0,2})",
+    re.IGNORECASE,
+)
+_BASE64_MARKER_RE = re.compile(
+    r"(?:data:[a-z0-9.+-]+/[a-z0-9.+-]+;base64,|base64,)",
+    re.IGNORECASE,
+)
+_THINK_CLOSE_RE = re.compile(r"</think\s*>", re.IGNORECASE)
+_BUBBLE_TAG_RE = re.compile(r"</?bubble\s*>", re.IGNORECASE)
 
 MAX_REF_CHARS = 200
 MAX_KIND_CHARS = 32
@@ -63,7 +72,6 @@ MAX_TEXT_CHARS = 500
 MAX_RECORDS = 2000
 
 RECORD_FIELDS = ("ref", "kind", "ts", "source", "text", "note")
-_BASE64_MARKERS = ("data:", "base64,")
 _APPEND_LOCK = threading.RLock()
 
 
@@ -93,8 +101,7 @@ def descriptions_path(memory_dir: str | Path) -> Path:
 
 
 def _has_base64_marker(value: str) -> bool:
-    lowered = value.lower()
-    return any(marker in lowered for marker in _BASE64_MARKERS)
+    return _BASE64_MARKER_RE.search(value) is not None
 
 
 def _validate_inline(value: Any, field: str, max_chars: int, *, allow_empty: bool = False) -> str:
@@ -264,11 +271,18 @@ class MediaDescriptionLog:
 
 
 def _sanitize_description_text(raw: Any, *, max_chars: int = MAX_TEXT_CHARS) -> str:
-    """Collapse whitespace/control chars and reject empty or Base64-like payloads."""
+    """Strip reasoning/bubble tags, collapse whitespace/control chars, reject Base64-like payloads."""
     if not isinstance(raw, str):
         return ""
+    text = raw
+    tail_start = 0
+    for close in _THINK_CLOSE_RE.finditer(text):
+        tail_start = close.end()
+    if tail_start:
+        text = text[tail_start:]
+    text = _BUBBLE_TAG_RE.sub("", text)
     cleaned = " ".join(
-        "".join(ch if (ord(ch) >= 0x20 and not (0xD800 <= ord(ch) <= 0xDFFF)) else " " for ch in raw).split()
+        "".join(ch if (ord(ch) >= 0x20 and not (0xD800 <= ord(ch) <= 0xDFFF)) else " " for ch in text).split()
     )
     if not cleaned or _BASE64_BLOB_RE.search(cleaned):
         return ""

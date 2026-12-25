@@ -1,6 +1,6 @@
 # Mod 开发铁律（mods/AGENTS.md）
 
-> 叠加在 `~/.pi/agent/AGENTS.md` + `<repo_root>/AGENTS.md` 之上。
+> 叠加在 `<repo_root>/AGENTS.md` 之上。
 > 本文件是**红线清单**，违反即停手上报 L1，不得自行解释放宽。
 
 ---

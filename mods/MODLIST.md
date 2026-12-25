@@ -16,7 +16,7 @@
 | 序 | Mod | 核心定位 | 内核前置 | 专属文档 |
 | :--- | :--- | :--- | :--- | :--- |
 | 1 | **`weather_sense`** | 纯规则零 LLM 异常气象感知（断崖温差/体感背离/恶劣降水/久阴骤晴）+ 按需问天气 | C6a 公共口（CC-03 / CC-11 规则匹配）+ 天气 API 白名单 | [DESIGN](./weather_sense/DESIGN.md) · [LINKAGE](./weather_sense/LINKAGE.md) |
-| 2 | **`emoji_tone`** | 动态区灵活调控 Emoji 频率/风格/黑名单（不改 `SOUL.md`，可随情绪退回纯文字） | 无（可选 CC-03 调试口） | [DESIGN](./emoji_tone/DESIGN.md) · [LINKAGE](./emoji_tone/LINKAGE.md) |
+| 2 | **`emoji_tone`** · 🗑️ 已移出 v0.3.1 发行版 | 动态区灵活调控 Emoji 频率/风格/黑名单（源码、声明模板与单测已于 v0.3.1 移出发行版） | 无（可选 CC-03 调试口） | — |
 | 3 | **`life_calendar`** · ✅ 已交付（A + B） | 法定节假日与调休补班 + 个人重大事件与纪念日（三段式时间感，手动清单独立可用）。**M3-A 已交付，验收提交号 Stage 1 `54c56c9b` / Stage 2 `37967b0b`（历史记录保留）；M8-B 夜间自动提取与行程改期/取消回传代码已交付（`527989d7` / `aad4ffea`），生产自动挂卡已由宿主 `927db78` 的通用钩子 `_bind_digest_cards` 接通（`on_night_digest_done` 回传同时在位），真实节奏联调未跑** | C6a 公共口（CC-03 / CC-11 规则匹配；自动提取运行期仍需 `night_digest` 与本 Mod 同时启用，挂卡由宿主自动完成） | [DESIGN](./life_calendar/DESIGN.md) · [LINKAGE](./life_calendar/LINKAGE.md) |
 
 ### 第二梯队：活人感核心底座与夜间大脑（需 v0.3 末期 C6a / C6b，4 个）
@@ -34,7 +34,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | 8 | **`routine_keeper`** | 托付即守约的准点单次提醒 + 预制详尽词表防智障的周期习惯守护（独立不耦合 `mind_spark`） | C6a（CC-03/06/07/11）+ C6b（CC-04） | [DESIGN](./routine_keeper/DESIGN.md) · [LINKAGE](./routine_keeper/LINKAGE.md) · [CORE](./routine_keeper/CORE_CHANGES.md) |
 | 9 | **`shared_shelf`** · ✅ 代码已交付 | 夜间预制精炼词条与常用别名、白天经 CC-11 规则匹配直接拼接的共同书影音游架。**M9 代码已交付（提交号待合入后回填），生产自动挂卡已由宿主 `927db78` 的通用钩子 `_bind_digest_cards` 接通（本轮终端实测 `/shelf card` 与 `/night_digest status` 均显示已挂载）；真实节奏与真实模型效果联调未跑** | 依赖 `night_digest` + C6a（CC-03/11；自动建表运行期仍需 `night_digest` 与本 Mod 同时启用，挂卡由宿主自动完成） | [DESIGN](./shared_shelf/DESIGN.md) · [LINKAGE](./shared_shelf/LINKAGE.md) |
-| 10 | **`web_surfer`** | 可配关心方向 + 总结线索极低频自发联网冲浪，严选去重递交 `mind_spark` 或进短期顺嘴池 | C6a（CC-03/06/07/11）+ C6c（CC-08） | [DESIGN](./web_surfer/DESIGN.md) · [LINKAGE](./web_surfer/LINKAGE.md) · [CORE](./web_surfer/CORE_CHANGES.md) |
+| 10 | **`web_surfer`** · **`[规划中 / 暂搁置，未实装]`** | 可配关心方向 + 总结线索极低频自发联网冲浪，严选去重递交 `mind_spark` 或进短期顺嘴池（当前版本未实装） | C6a（CC-03/06/07/11）+ C6c（CC-08） | [DESIGN](./web_surfer/DESIGN.md) · [LINKAGE](./web_surfer/LINKAGE.md) · [CORE](./web_surfer/CORE_CHANGES.md) |
 
 ### 第四梯队：v0.3 多模态与内容代读（1 个）
 
@@ -90,7 +90,7 @@
 
 ## 四、M12 离线联调结论（2026-12-17）
 
-> **范围**：`DEV_ORDER.md` §五 第 1～6 项的**离线**回归（`tmp_path` + Fake/Mock，注入假时钟；零真实网络 / LLM / embedding，零读写真实 `memory/` · `data/` · `modsdata/`）。覆盖对象为当时已交付的 9 个 Mod：`emoji_tone` / `mood_climate` / `night_digest` / `weather_sense` / `life_calendar` / `sleep_rhythm` / `routine_keeper` / `mind_spark` / `shared_shelf`（联调当时 `link_reader` / `web_surfer` 未开工，不在本轮范围；**`link_reader` MVP 已于 2026-12-17 另行交付，但未纳入本轮 M12 联调**，`web_surfer` 仍未开工）。**该轮联调只新增测试与文档，未改动任何 Mod 生产代码；其暴露的口径缺口（粘人度刻度不一致、未回复 → 粘人度回撤无事件驱动）已由 `22b706fd` 修复，见文末「缺口修复」小节。**
+> **范围**：`DEV_ORDER.md` §五 第 1～6 项的**离线**回归（`tmp_path` + Fake/Mock，注入假时钟；零真实网络 / LLM / embedding，零读写真实 `memory/` · `data/` · `modsdata/`）。覆盖对象为 8 个已实装且纳入 M12 的 Mod：`mood_climate` / `night_digest` / `weather_sense` / `life_calendar` / `sleep_rhythm` / `routine_keeper` / `mind_spark` / `shared_shelf`（`emoji_tone` 已于 v0.3.1 移出发行版；`link_reader` MVP 已另行交付；`web_surfer` 为 **`[规划中 / 暂搁置，未实装]`**）。**该轮联调暴露的口径缺口（粘人度刻度不一致、未回复 → 粘人度回撤无事件驱动）已由 `22b706fd` 修复，见文末「缺口修复」小节。**
 
 **已由 `tests/mods/test_m12_*.py` 覆盖并通过的条目**
 
@@ -112,7 +112,7 @@
 4. **真实 QQ 网关下的 `/指令` 端到端联调**：本轮只验证宿主统一管理员命令口（CC-03）本身，未在真实 QQ 网关侧端到端跑过。
 5. **生产自动挂卡 —— 已接通，真实节奏联调未跑**：`life_calendar` B 与 `shared_shelf` 的夜间任务卡已由宿主 `927db78` 的通用钩子 `ModHost._bind_digest_cards()` 自动挂载（`on_process_start` 后自动调用各 Mod 的 `bind_digest_card(night_digest.register_digest_card)`），`on_night_digest_done` 回传同时接通，本轮终端实测 `/shelf card` 与 `/night_digest status` 均显示已挂载；测试侧显式装配与 Fake 注册回调属历史测试口径。**仍未覆盖**：宿主自动挂卡路径未纳入本轮 M12 离线组合测试，真实节奏（§五 第 5 项）与真实模型效果联调未跑，且依赖 `night_digest` 与对应 Mod 同时启用（默认均关闭）。
 6. **真实模型效果联调**：属 `@pytest.mark.integration`，本轮未执行；`life_calendar` M8-B 与 `shared_shelf` M9 的「真实节奏与真实模型效果联调未跑」缺口表述**继续有效**。
-7. **已知缺口保留（待 L1 拍板）**：`emoji_tone` 的 CC-03 管理员 `/emoji` 指令本轮仍未实现、未交付（`DEV_ORDER.md` M0 行已记录），联调仅断言它「未注册任何命令」，未改生产代码补命令。
+7. **已移出项说明**：`emoji_tone` 已于 v0.3.1 移出发行版（源码、声明模板、单测及 M12 入口均已移除）。
 
 **本轮暴露的口径冲突（第 2 / 3 条已由 `22b706fd` 修复；第 1 条仍未处理，不得当作已验证）**
 

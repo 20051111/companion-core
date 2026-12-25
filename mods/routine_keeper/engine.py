@@ -6,8 +6,9 @@ view / rules / peer / host_turn 为宿主公开句柄，submit / factory 分别�
 from __future__ import annotations
 
 import logging
+import re
 from _thread import RLock
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from . import analysis, schedule, vocab
 from .params import DEFAULTS, Params
@@ -15,6 +16,21 @@ from .state import Reminder, ReminderStore
 
 logger = logging.getLogger(__name__)
 _STALE = object()
+_NO_CLIENT = object()
+
+#: 失败指数退避阶梯（秒）：5m → 15m → 60m，达到当日上限后当天不再重试。
+_BACKOFF_SECONDS: tuple[int, ...] = (300, 900, 3600)
+_MAX_DAILY_FAILURES = 5
+
+#: 自然语言答复「继续 / 不用暂停」与明确「暂停 / 取消」判定。
+_CONTINUE_ASKED_RE = re.compile(
+    r"(?:不用暂停|不要暂停|别暂停|不暂停|别停|不要停|不用停|"
+    r"继续提醒|继续督促|继续打卡|继续坚持|继续吧|接着提醒|"
+    r"保留习惯|保留这个习惯|保留提醒|还要提醒|还想继续|恢复提醒|恢复习惯)"
+)
+_STOP_ASKED_RE = re.compile(
+    r"(?:^|[^不别没])(?:暂停|先停|停掉|停一停|取消|删除|删掉|算了|放弃)"
+)
 
 
 def _spec(item: Reminder) -> schedule.TimeSpec:
@@ -39,6 +55,7 @@ class ReminderEngine:
         self.params, self.clock = params, clock
         self.lock = lock if lock is not None else RLock()
         self._pending: set[str] = set()
+        self._failures: dict[str, tuple[str, int, float]] = {}
         self._closed = False
 
     def close(self) -> None:
@@ -90,6 +107,89 @@ class ReminderEngine:
         with self.lock:
             self._pending.discard(item.id)
 
+    def _record_failure(self, item_id: str, now=None) -> None:
+        moment = schedule.coerce_now(self.clock() if now is None else now)
+        day = moment.date().isoformat()
+        with self.lock:
+            prev = self._failures.get(item_id)
+            count = (prev[1] + 1) if (prev is not None and prev[0] == day) else 1
+            if count >= _MAX_DAILY_FAILURES:
+                next_day = moment.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+                next_ts = next_day.timestamp()
+            else:
+                delay = _BACKOFF_SECONDS[min(count - 1, len(_BACKOFF_SECONDS) - 1)]
+                next_ts = moment.timestamp() + delay
+            self._failures[item_id] = (day, count, next_ts)
+
+    def _clear_failure(self, item_id: str) -> None:
+        with self.lock:
+            self._failures.pop(item_id, None)
+
+    def _in_backoff(self, item_id: str, now: datetime, day: str) -> bool:
+        with self.lock:
+            rec = self._failures.get(item_id)
+            if rec is None:
+                return False
+            rec_day, count, next_ts = rec
+            if rec_day != day:
+                self._failures.pop(item_id, None)
+                return False
+            return count >= _MAX_DAILY_FAILURES or now.timestamp() < next_ts
+
+    def _try_recover_asked(self, item: Reminder, now: datetime) -> Reminder:
+        """若用户在询问暂停后提及该习惯或明确答复继续，自然解除 asked 冻结态。"""
+        if not (item.recurring and item.last_result == 'asked' and item.ignored_count):
+            return item
+        if self.view is None:
+            return item
+        asked_ts = 0.0
+        if item.last_handled:
+            try:
+                asked_ts = datetime.fromisoformat(f'{item.last_handled}T{item.time}').timestamp()
+            except ValueError:
+                asked_ts = 0.0
+        end = now.timestamp()
+        user_texts: list[str] = []
+        for row in self.view.active_window() or ():
+            ts, role, text = _field(row, 'ts'), _field(row, 'role'), _field(row, 'text')
+            if (role == 'user' and isinstance(ts, (int, float))
+                    and asked_ts < ts <= end and isinstance(text, str) and text.strip()):
+                user_texts.append(text.strip())
+        if not user_texts:
+            return item
+        with self.lock:
+            awaiting_count = sum(
+                1 for other in self.store.list()
+                if other.active and other.recurring and other.last_result == 'asked' and other.ignored_count
+            )
+        rule_id = vocab.HABIT_RULE_PREFIX + item.id
+        rule_hits: set[int] = set()
+        if self.rules is not None and callable(getattr(self.rules, 'scan_history', None)):
+            try:
+                matches = self.rules.scan_history(user_texts)
+            except Exception:
+                matches = ()
+            for index, group in enumerate(matches):
+                if any(_field(hit, 'rule_id') == rule_id for hit in group):
+                    rule_hits.add(index)
+        words = tuple(w.casefold() for w in (item.text, *item.keywords) if isinstance(w, str) and w.strip())
+        recovered = False
+        for index, text in enumerate(user_texts):
+            lowered = text.casefold()
+            mentions_habit = index in rule_hits or any(word in lowered for word in words)
+            if _CONTINUE_ASKED_RE.search(text) and (mentions_habit or awaiting_count == 1):
+                recovered = True
+                break
+            if mentions_habit and not _STOP_ASKED_RE.search(text):
+                recovered = True
+                break
+        if not recovered:
+            return item
+        with self.lock:
+            if not self._closed and self.store.get(item.id) == item:
+                return self.store.update(item.id, ignored_count=0, last_result='sent')
+        return item
+
     def _current(self, item, day):
         with self.lock:
             if self._closed or self.store.get(item.id) != item or not item.active:
@@ -112,6 +212,12 @@ class ReminderEngine:
         try:
             now = schedule.coerce_now(self.clock())
             day = now.date().isoformat()
+            recovered_asked = False
+            if not force and item.recurring and item.last_result == 'asked' and item.ignored_count:
+                updated = self._try_recover_asked(item, now)
+                if updated != item:
+                    item = updated
+                    recovered_asked = True
             reason = self._blocked(item, now, day, force)
             if reason:
                 self._release(item)
@@ -119,6 +225,8 @@ class ReminderEngine:
             if not item.recurring:
                 return self._send(item, day, 0)
             rows, hits, ignored = self._scan(item, now)
+            if recovered_asked:
+                ignored = 0
             if not hits:
                 return self._send(item, day, ignored)
             if not self.submit or not self.factory:
@@ -131,17 +239,21 @@ class ReminderEngine:
                 client = self.factory(json_schema=analysis.build_check_task_card(),
                                       result_key=analysis.CHECK_RESULT_KEY,
                                       tail=analysis.CHECK_TASK_TAIL)
+                if client is None:
+                    return _NO_CLIENT
                 system, prompt = analysis.build_check_prompt(item.text, rows, matched_words=hits)
                 raw = client.chat(system_instruction=system, history=[], user_text=prompt)
                 return analysis.normalize_check_result(raw)
 
             future = self.submit(check)
             if future is None:
+                self._record_failure(item.id, now)
                 self._release(item)
                 return 'rejected'
             future.add_done_callback(lambda f: self._checked(item, day, ignored, f))
             return 'checking'
         except Exception:
+            self._record_failure(item.id)
             self._release(item)
             logger.warning('routine_keeper: reminder dispatch failed')
             return 'failed'
@@ -154,6 +266,8 @@ class ReminderEngine:
                 return 'awaiting_response'
             if not force and day < item.date:
                 return schedule.NOT_YET
+        if not force and self._in_backoff(item.id, now, day):
+            return 'backoff'
         if not force:
             if calendar is None and item.repeat in ('workday', 'weekend'):
                 calendar = self._peer('life_calendar')
@@ -201,6 +315,11 @@ class ReminderEngine:
     def _checked(self, item, day, ignored, future):
         try:
             result = future.result()
+            if result is _NO_CLIENT:
+                self._record_failure(item.id)
+                logger.warning('routine_keeper: habit verification client unavailable')
+                self._release(item)
+                return
             if result is _STALE or not self._current(item, day):
                 self._release(item)
                 return
@@ -209,10 +328,12 @@ class ReminderEngine:
                 with self.lock:
                     if not self._closed and self.store.get(item.id) == item:
                         self.store.mark_handled(item.id, day, status)
+                self._clear_failure(item.id)
                 self._release(item)
                 return
             self._send(item, day, ignored)
         except Exception:
+            self._record_failure(item.id)
             self._release(item)
             logger.warning('routine_keeper: habit verification failed')
 
@@ -220,6 +341,11 @@ class ReminderEngine:
         if not self._current(item, day):
             self._release(item)
             return 'stale'
+        if self.host_turn is None or not callable(getattr(self.host_turn, 'request_proactive', None)):
+            self._record_failure(item.id)
+            self._release(item)
+            logger.warning('routine_keeper: proactive host_turn unavailable')
+            return 'no_host_turn'
         ask = item.recurring and ignored >= self.params.ignore_threshold
         if ask:
             instruction = '只温和询问是否想先暂停这个习惯，不催促，不猜原因，未经同意不暂停。'
@@ -238,6 +364,7 @@ class ReminderEngine:
         try:
             outcome = future.result()
             if outcome.status != 'ok':
+                self._record_failure(item.id)
                 logger.warning('routine_keeper: proactive turn not delivered')
                 return outcome.status
             with self.lock:
@@ -248,8 +375,10 @@ class ReminderEngine:
                                       ignored_count=ignored)
                 else:
                     self.store.mark_handled(item.id, day)
+            self._clear_failure(item.id)
             return 'delivered'
         except Exception:
+            self._record_failure(item.id)
             logger.warning('routine_keeper: receipt processing failed')
             return 'failed'
         finally:

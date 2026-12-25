@@ -1744,7 +1744,10 @@ def test_turn_usage_logs_elapsed_rich_web_and_b6_observation(
         monotonic=lambda: next(ticks),
     )
     _enable_turn_diagnostics(core)
-    core.client.web_search = web_search
+    core.config = replace(
+        core.config,
+        models=replace(core.config.models, main_chat_web_search=web_search),
+    )
     core.client.last_reasoning_seen = True
     caplog.set_level(logging.INFO, logger="app.core")
 

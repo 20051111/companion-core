@@ -25,8 +25,8 @@
 | **`night_digest`** | ✅ 已定稿 | [night_digest/LINKAGE.md](./night_digest/LINKAGE.md) | 最近夜间反刍时间、最新“近几日客观阶段印象”、覆盖游标区间 | 监听 `sleep_rhythm` 入睡触发全天一次分析；接收各 Mod 提示词插入挂载并分发回传；广播 `on_night_digest_done` |
 | **`routine_keeper`** | ✅ 已定稿 | [routine_keeper/LINKAGE.md](./routine_keeper/LINKAGE.md) | 当前活跃单次提醒数与最近待触发时间、当前启用周期习惯列表 | 无广播（发声独立复用宿主 CC-04，不经过 `mind_spark`） |
 | **`shared_shelf`** | ✅ 已定稿 | [shared_shelf/LINKAGE.md](./shared_shelf/LINKAGE.md) | 按类别整理的书架作品摘要与用户喜好倾向 | 向 `night_digest` 挂载书影音词条提取槽位（不主动向 `mind_spark` 推骚扰消息） |
-| **`web_surfer`** | ✅ 已定稿 | [web_surfer/LINKAGE.md](./web_surfer/LINKAGE.md) | 最近探索/分享时间、短期顺嘴池有效条目数 | 广播：严选新鲜精品向 `mind_spark` 递交 `spark_signal`；消费 `shared_shelf` / `night_digest` 作为兴趣线索 |
-| **`emoji_tone`** | ✅ 已定稿 | [emoji_tone/LINKAGE.md](./emoji_tone/LINKAGE.md) | 无（纯终端表达微调层） | 消费 `mood_climate` / `sleep_rhythm` 动态调节 Emoji 频率与退回纯文字 |
+| **`web_surfer`** | **`[规划中 / 暂搁置，未实装]`** | [web_surfer/LINKAGE.md](./web_surfer/LINKAGE.md) | 最近探索/分享时间、短期顺嘴池有效条目数 | 广播：严选新鲜精品向 `mind_spark` 递交 `spark_signal`；消费 `shared_shelf` / `night_digest` 作为兴趣线索 |
+| **`emoji_tone`** | 🗑️ 已移出 v0.3.1 发行版 | — | 无（源码与模板已移出发行版） | 原设计消费 `mood_climate` / `sleep_rhythm` 动态调节 Emoji 频率（已移出） |
 | **`link_reader`** | ✅ 核心定稿（部分待 v0.3） | [link_reader/LINKAGE.md](./link_reader/LINKAGE.md) | 近期代读链接/视频的极简客观标题与主题元数据（标明外部来源） | 无主动广播（供 `night_digest` 与 `web_surfer` 只读引用） |
 
 > 后续每完成一个 Mod 的 `DESIGN.md` 与 `LINKAGE.md` 定稿，即同步补全本表与下方联动矩阵。
@@ -41,7 +41,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | ✅ 已定稿 | `mood_climate` | 状态：粘人度（`clinginess`） | `sleep_rhythm` | 调节 `WINDING_DOWN` 睡前过渡期的冷却容忍时长：粘人度高时更舍不得立刻下线，低时聊完很快收工离线（**不突破最晚硬上限**） |
 | ✅ 已定稿 | `mood_climate` | 状态：粘人度（`clinginess`）+ 心情姿态 + `reason` | `mind_spark` | 调制长静默发酵频率、开口严格度与语气分寸；低粘人或心情偏闷时大幅克制沉默，体现社交自尊心 |
-| ✅ 已定稿 | `mood_climate` | 状态：心情姿态与粘人度姿态 | `emoji_tone` | 偏暖/高粘人时略微灵动；偏闷/低粘人（收着点）时自动降档或退回纯文字（禁用 emoji） |
+| 🗑️ 已移出 | `mood_climate` | 状态：心情姿态与粘人度姿态 | `emoji_tone`（已移出 v0.3.1） | 偏暖/高粘人时略微灵动；偏闷/低粘人（收着点）时自动降档或退回纯文字（禁用 emoji） |
 
 ### 3.2 睡眠节律驱动其它 Mod（`sleep_rhythm` → 其它）
 
@@ -65,7 +65,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | ✅ 已定稿 | `weather_sense` | 事件：`spark_signal`（明显异常天气 / 久阴骤晴，带独立长冷却） | `mind_spark` | 统一作为真实外部锚点进入四道活人滤网评估，绝不播报普通日常天气 |
 | ✅ 已定稿 | `life_calendar` | 事件：`spark_signal`（生日 / 重要纪念日 / 大节 / 个人大事） | `mind_spark` | 统一作为真实外部锚点进入四道活人滤网评估，绝不 00:00 打卡 |
-| ✅ 已定稿 | `web_surfer` | 事件：`spark_signal`（严选合口味新内容 / 独立音乐，带 2–4 天长冷却与去重） | `mind_spark` | 统一作为真实外部锚点进入四道活人滤网评估，未发出可暂存短期顺嘴池 |
+| ⏸️ 暂搁置 | `web_surfer`（`[规划中 / 暂搁置，未实装]`） | 事件：`spark_signal`（严选合口味新内容 / 独立音乐，带 2–4 天长冷却与去重） | `mind_spark` | 统一作为真实外部锚点进入四道活人滤网评估，未发出可暂存短期顺嘴池 |
 | ⏳ 预留 | 未来其它素材 Mod | 事件：`spark_signal`（客观发现/动态） | `mind_spark` | 统一递纸条投递，无需修改 `mind_spark` 本体 |
 
 ### 3.5 其它已定稿与预留联动槽位
@@ -75,10 +75,10 @@
 | ✅ 已定稿 | `life_calendar` | 状态：法定节假日与调休补班标记 | `sleep_rhythm` | 法定节假日自动切入周末作息基准，周末调休补班自动切回工作日作息基准 |
 | ✅ 已定稿 | `life_calendar` | 状态：法定节假日与调休补班标记 | `routine_keeper` | “工作日”周期习惯在法定节假日自动放假不打扰，在周末调休补班时照常提醒 |
 | ✅ 已定稿 | `sleep_rhythm` | 状态：当前作息四态 | `routine_keeper` | 单次强托付提醒落在睡眠期允许守约穿透静音送达（发完继续离线不闲聊）；普通周期习惯尊重睡眠边界 |
-| ✅ 已定稿 | `sleep_rhythm` | 状态：当前作息四态 | `emoji_tone` | 处于 `WINDING_DOWN` 睡前过渡期时自动放轻，不发亢奋表情 |
+| 🗑️ 已移出 | `sleep_rhythm` | 状态：当前作息四态 | `emoji_tone`（已移出 v0.3.1） | 处于 `WINDING_DOWN` 睡前过渡期时自动放轻，不发亢奋表情 |
 | ✅ 已定稿 | `sleep_rhythm` | 事件：`on_entering_sleep` | `night_digest` | 彻底入睡后触发全天双边对话统一一次分析，向 `life_calendar` 等挂载 Mod 分发提取结果 |
 | ✅ 已定稿 | `night_digest` | 提示词插入槽位与结果回传 | `life_calendar`、`shared_shelf`（及后续低频 Mod） | 各低频 Mod 插入提取提示词片段，由 `night_digest` 统一调用 `fast_worker` 一次分析后定向回传数据 |
-| ✅ 已定稿 | `shared_shelf`、`night_digest`、`link_reader` | 状态：书架喜好摘要 + 近几日客观印象 + 近期代读标题/主题 | `web_surfer` | 提供鲜活的近期兴趣线索，配合用户手动配置方向做极低频自发搜索 |
+| ⏸️ 暂搁置 | `shared_shelf`、`night_digest`、`link_reader` | 状态：书架喜好摘要 + 近几日客观印象 + 近期代读标题/主题 | `web_surfer`（`[规划中 / 暂搁置，未实装]`） | 提供鲜活的近期兴趣线索，配合用户手动配置方向做极低频自发搜索 |
 | ✅ 已定稿 | `link_reader` | 状态：当天代读链接/视频的极简标题与客观主题 | `night_digest` | 夜间反刍读到裸 URL 时补全对应作品/主题上下文，防止复盘断片并协助 `shared_shelf` 记准作品 |
 
 ---

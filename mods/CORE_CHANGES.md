@@ -34,7 +34,7 @@
 
 | 编号 | 改造项 | 来源 / 依赖方 | 现状核查 | 目标表现概要 |
 | :--- | :--- | :--- | :--- | :--- |
-| **CC-08** | 受控的带联网搜索后台探索通道 | `link_reader`、`web_surfer`（搁置） | ✅ **已完成（C6c，`0014103` + `a3f6e64` + `2e4cb1b`）**：`app/net_explore.py` + `mod_host.net_explore_client`（审批唯一来源为 `config/mods/<name>.yaml` 的 `network` 键；`url_body` 已改为宿主受控只读 HTTP(S) 抓取 + certifi CA 回退） | 在维持其它 Mod 默认禁网隔离的前提下，为显式获批联网权限的 Mod 提供受控的后台联网搜索/正文抓取能力（频次/超时保护、强防 Prompt Injection），纳入 CC-07 低优先级串行执行 |
+| **CC-08** | 受控的带联网搜索后台探索通道 | `link_reader`、`web_surfer`（`[规划中 / 暂搁置，未实装]`） | ✅ **已完成（C6c，`0014103` + `a3f6e64` + `2e4cb1b`）**：`app/net_explore.py` + `mod_host.net_explore_client`（审批唯一来源为 `config/mods/<name>.yaml` 的 `network` 键；`url_body` 已改为宿主受控只读 HTTP(S) 抓取 + certifi CA 回退） | 在维持其它 Mod 默认禁网隔离的前提下，为显式获批联网权限的 Mod 提供受控的后台联网搜索/正文抓取能力（频次/超时保护、强防 Prompt Injection），纳入 CC-07 低优先级串行执行 |
 | **CC-09** | 提纯源头剔除玩笑愿望 + 过期记忆安全归档 | 原 `memory_extractor`（已移出 Mod 清单转归内核） | ✅ **已完成（C6d，`a3918a3` + `e1cb1c4`）**：`app/prompts.py` 区分事实与玩笑 + `app/store.py` / `app/memory_pager.py` / `app/retrieval.py` 过期记忆归档与召回隔离（默认关）；`tests/test_c6d_purify_contract.py` + `tests/test_c6d_memory_hygiene.py` | ① 在内核 `PURIFY_INSTRUCTION` 源头显式区分客观事实与玩笑/假设/随口愿望；② 在内核记忆库层补齐安全可控的过期/失效记忆归档或覆盖机制 |
 
 ### 1.4 已被 v0.3 既有批次覆盖 + 远期留白
@@ -52,7 +52,7 @@
 - `mind_spark`：[mind_spark/CORE_CHANGES.md](./mind_spark/CORE_CHANGES.md)（CC-01 / CC-04 / CC-05 / CC-06 / CC-07 / CC-11）
 - `night_digest`：[night_digest/CORE_CHANGES.md](./night_digest/CORE_CHANGES.md)（CC-01 / CC-06 / CC-07）
 - `routine_keeper`：[routine_keeper/CORE_CHANGES.md](./routine_keeper/CORE_CHANGES.md)（CC-03 / CC-04 / CC-06 / CC-07 / CC-11）
-- `web_surfer`：[web_surfer/CORE_CHANGES.md](./web_surfer/CORE_CHANGES.md)（CC-06 / CC-07 / CC-08 / CC-11）
+- `web_surfer`（`[规划中 / 暂搁置，未实装]`）：[web_surfer/CORE_CHANGES.md](./web_surfer/CORE_CHANGES.md)（CC-06 / CC-07 / CC-08 / CC-11）
 - `link_reader`：[link_reader/CORE_CHANGES.md](./link_reader/CORE_CHANGES.md)（CC-10 / CC-11，衔接 v0.3 C3 / C4'）
 - **仅复用公共 CC-11 规则匹配总线（及可选 CC-03 调试口，无专属业务内核改造）**：`weather_sense`、`life_calendar`、`shared_shelf`；
-- **零内核改造 Mod**：`emoji_tone`（仅可选 CC-03 调试切换）。
+- **已移出 v0.3.1 发行版**：`emoji_tone`（原零内核改造 Mod，源码与模板已移出）。

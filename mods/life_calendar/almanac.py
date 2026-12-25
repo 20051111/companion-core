@@ -404,7 +404,7 @@ _HOLIDAY_TABLE: dict[int, dict[str, object]] = {
             (_d(9, 15), _d(9, 17), HOLIDAY_MID_AUTUMN),
             (_d(10, 1), _d(10, 7), HOLIDAY_NATIONAL_DAY),
         ],
-        "makeup": [_d(2, 6), _d(2, 13)],
+        "makeup": [_d(2, 13)],
     },
 }
 

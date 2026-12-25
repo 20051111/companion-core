@@ -223,10 +223,67 @@ def test_check_failure_does_not_block_other_reminders(setup_engine):
     ports.jobs.pop()[1].set_exception(RuntimeError())
     ports.settle()
     assert store.get('2').archived and not store.get('1').last_result
+    # 失败后进入指数退避（5 分钟内不再狂刷重试）；推进时间越过退避后恢复检查。
+    assert engine.tick()['1'] == 'backoff'
+    ports.now += timedelta(minutes=6)
     engine.submit = lambda callback: None
     assert engine.tick()['1'] == 'rejected'
+    assert engine.tick()['1'] == 'backoff'
+    ports.now += timedelta(minutes=16)
     engine.submit = ports.submit
     assert engine.tick()['1'] == 'checking'
+
+
+def test_null_client_and_null_host_turn_backoff_without_storm(setup_engine):
+    """P1-1：client 为 None 与 host_turn 为 None 时安全退避，且按 5m→15m→60m 指数退避并在当日封顶。"""
+    engine, store, ports = setup_engine
+    store.add(text='运动', date=DAY, time='09:00', repeat='daily')
+    store.add(text='买票', date=DAY, time='09:00')
+    ports.message('user', '今天想运动')
+
+    # client is None → 不抛 AttributeError，记录失败并进入 5m 退避
+    engine.factory = lambda **kwargs: None
+    engine.host_turn = None
+    res = engine.tick()
+    assert res == {'1': 'checking', '2': 'no_host_turn'}
+    ports.run()
+    assert store.get('1').last_handled is None
+
+    # 10 秒后 tick（模拟 tick_seconds=10）一律命中退避，不再重复派发
+    ports.now += timedelta(seconds=10)
+    assert engine.tick() == {'1': 'backoff', '2': 'backoff'}
+    assert not ports.jobs
+
+    # 连续失败阶梯：5m → 15m → 60m → 60m → 达到当日上限（5 次）当天不再重试
+    for wait_minutes in (6, 16, 61, 61):
+        ports.now += timedelta(minutes=wait_minutes)
+        assert engine.tick()['2'] == 'no_host_turn'
+        assert engine.tick()['2'] == 'backoff'
+    # 已达 5 次当日上限，即便再推进 2 小时仍被当天退避拦截
+    ports.now += timedelta(hours=2)
+    assert engine.tick()['2'] == 'backoff'
+    # 跨到次日自动解除当日上限
+    ports.now += timedelta(days=1)
+    assert engine.tick()['2'] == 'no_host_turn'
+
+
+def test_asked_habit_recovers_naturally_on_keyword_or_continue_reply(setup_engine):
+    """P1-6：处于 asked 冻结态的习惯，在用户后续提及习惯关键词或自然语言答复继续时自动解除冻结。"""
+    engine, store, ports = setup_engine
+    store.add(text='运动', date=DAY, time='09:00', repeat='daily')
+    for _ in range(3):
+        assert engine.tick()['1'] == 'submitted'
+        ports.settle()
+        ports.now += timedelta(days=1)
+    assert store.get('1').last_result == 'asked'
+    assert engine.tick()['1'] == 'awaiting_response'
+
+    # 用户说「不用暂停，继续提醒吧」→ 自动重置 ignored_count=0、last_result='sent'，恢复发送
+    ports.message('user', '不用暂停，继续吧')
+    assert engine.tick()['1'] == 'submitted'
+    ports.settle()
+    item = store.get('1')
+    assert item.ignored_count == 0 and item.last_result == 'sent'
 
 
 def test_ask_once_after_ignored_then_wait_for_response(setup_engine):

@@ -223,6 +223,7 @@ def test_routine_keeper_pending_receipt_does_not_repeat(m12_harness):
     m12_harness.turns.settle(HOST_TURN_OK)
     m12_harness.tick()
     assert len(m12_harness.turns.requests) == 1, "单次托付送达后不得再追发"
+    _refresh(m12_harness)
     assert m12_harness.peer_state("routine_keeper").get("active_once_count") == 0
     assert host.collect_outbound() == ()
     m12_harness.assert_no_outside_writes()

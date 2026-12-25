@@ -50,6 +50,9 @@ def ensure_embedding_lock(
         reason = f"旧库向量维度为 {sorted(dimensions)}"
     elif (old_model, old_dim) == (model, str(dim)):
         return
+    elif store.count() == 0:
+        _save_lock(store, model, dim)
+        return
     else:
         reason = f"库内模型为 {old_model}，维度为 {old_dim}"
 

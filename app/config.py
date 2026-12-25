@@ -281,12 +281,16 @@ class Config:
 
 
 def find_repo_root(start: Path | None = None) -> Path:
-    """Find the nearest ancestor containing both project marker files."""
+    """Find the nearest ancestor containing both project marker files, or cwd with config.yaml."""
     try:
         directory = Path(__file__).resolve().parent.parent if start is None else start.resolve()
         for candidate in (directory, *directory.parents):
             if (candidate / "ARCHITECTURE.md").is_file() and (candidate / "config.example.yaml").is_file():
                 return candidate
+        if start is None:
+            cwd = Path.cwd().resolve()
+            if (cwd / "config.yaml").is_file():
+                return cwd
     except (OSError, RuntimeError, ValueError) as exc:
         raise ConfigError(f"repo_root: {exc}") from exc
     raise ConfigError(f"repo_root: no directory with ARCHITECTURE.md and config.example.yaml above {directory}")

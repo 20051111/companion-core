@@ -381,3 +381,44 @@ def test_evaluate_isolates_internal_failure():
     assert not decision.speak and decision.reason == REASON_ERROR
     assert evaluate(SparkState(), Params(), moment(window=turn()),
                     scene=SCENE_GOODNIGHT).scene == SCENE_GOODNIGHT
+
+
+# ------------------------------------------------------------------ P1-4 回归：情绪标签对齐与跨零点早晚安
+
+
+def test_mood_climate_labels_cold_and_warm_aligned():
+    """P1-4：mood_climate 真实输出标签「收着」阻断主动，「贴近」判定偏暖。"""
+    old = turn(ts=NOW - 20 * 3600)
+    assert absolute_gate(SparkState(), Params(), moment(window=old, mood={'clinginess': '收着'})) == REASON_COLD
+    warm_morning = goodmorning(SparkState(), Params(), moment(window=old, mood={'clinginess': '贴近'}))
+    assert warm_morning.speak and warm_morning.scene == SCENE_GOODMORNING
+    assert '偏暖' in warm_morning.brief
+
+
+def test_goodnight_and_goodmorning_across_midnight():
+    """P1-4：跨零点晚睡（23:30 聊完 00:30 入睡）允许晚安；凌晨聊完后醒来（00:30 聊完 07:30 醒）不被当成醒来后已聊过。"""
+    late_chat = turn(ts=at(23, 30, day=1))
+    after_midnight_sleep = at(0, 30, day=2)
+    gn = goodnight(SparkState(), Params(), moment(now=after_midnight_sleep, window=late_chat))
+    assert gn.speak and gn.scene == SCENE_GOODNIGHT
+
+    # 凌晨 00:30 聊完后去睡，07:30 醒来：早于 wake_at 的同日凌晨对话不阻断早安
+    midnight_chat = turn(ts=at(0, 30, day=2))
+    wake_ts = at(7, 30, day=2)
+    gm = goodmorning(
+        SparkState(), Params(),
+        moment(now=wake_ts, window=midnight_chat, mood={'clinginess': '贴近'},
+               sleep={'state': 'AWAKE', 'state_since': wake_ts}),
+        event={'offline_to': wake_ts},
+    )
+    assert gm.speak and gm.scene == SCENE_GOODMORNING
+
+    # 醒来之后（07:35）若已互动，则正确拦截早安
+    after_wake = midnight_chat + turn(mid=3, ts=at(7, 35, day=2))
+    gm_after = goodmorning(
+        SparkState(), Params(),
+        moment(now=at(8, 20, day=2), window=after_wake, mood={'clinginess': '贴近'},
+               sleep={'state': 'AWAKE', 'state_since': wake_ts}),
+        event={'offline_to': wake_ts},
+    )
+    assert not gm_after.speak and gm_after.reason == REASON_TALKED_TODAY

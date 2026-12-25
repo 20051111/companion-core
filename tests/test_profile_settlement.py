@@ -162,13 +162,13 @@ def test_empty_poll_does_not_consume_day_but_idempotent_batch_does(env):
     assert env.git.commands == []
 
 
-def test_conflict_keeps_whole_batch_without_backup(env):
+def test_conflict_folds_tolerantly_without_poison_pill_deadlock(env):
     env.enqueue(ADD, ProfileDelta("Current_Context", "remove", "不存在"))
-    pending = env.queue.pending()
-    assert env.poll() == SettlementResult("conflict", 2, 0)
-    assert env.queue.pending() == pending
-    assert env.user.read_bytes() == ORIGINAL
-    assert env.git.commands == []
+    assert env.poll() == SettlementResult("updated", 2, 2)
+    assert env.queue.pending() == []
+    assert env.git.head == ORIGINAL
+    assert ADD.entry.encode() in env.user.read_bytes()
+    assert env.git.commands.count("commit") == 1
 
 
 @pytest.mark.parametrize("head", [None, b"previous revision"])

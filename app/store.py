@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+import threading
 import time
 import uuid
 from collections.abc import Sequence
@@ -124,12 +125,14 @@ class Store:
         self.categories = category_tuple
         self._clock = clock if clock is not None else lambda: int(time.time())
         self.path = Path(path)
+        self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self._conn = sqlite3.connect(self.path, check_same_thread=False)
+            self._conn = sqlite3.connect(self.path, check_same_thread=False, timeout=15.0)
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA busy_timeout=15000")
             self._conn.executescript(_SCHEMA)
             self._conn.commit()
             existing_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(memories)")}
@@ -188,8 +191,9 @@ class Store:
         match = " OR ".join(f'"{term}"' for term in terms if len(term) >= 3)
         if not match:
             return set()
-        rows = self._require_open().execute("SELECT id FROM memories_fts WHERE memories_fts MATCH ?", (match,))
-        return {row[0] for row in rows}
+        with self._lock:
+            rows = self._require_open().execute("SELECT id FROM memories_fts WHERE memories_fts MATCH ?", (match,))
+            return {row[0] for row in rows}
 
     @property
     def closed(self) -> bool:
@@ -250,38 +254,42 @@ class Store:
         if isinstance(timestamp, bool) or not isinstance(timestamp, int):
             raise StoreError("created_at must be an integer")
         identifier = memory_id if memory_id is not None else uuid.uuid4().hex
-        conn = self._require_open()
-        try:
-            conn.execute(
-                "INSERT INTO memories (id, fact_text, embedding, category, importance, "
-                "created_at, last_accessed, access_count, channel, chunk_id, ts, aliases, term) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
-                (identifier, fact_text, vector.tobytes(), category, importance, timestamp,
-                 timestamp, channel, chunk_id, ts, aliases, term),
-            )
-            conn.commit()
-        except sqlite3.Error as exc:
-            conn.rollback()
-            raise StoreError(f"cannot insert memory: {exc}") from exc
+        with self._lock:
+            conn = self._require_open()
+            try:
+                conn.execute(
+                    "INSERT INTO memories (id, fact_text, embedding, category, importance, "
+                    "created_at, last_accessed, access_count, channel, chunk_id, ts, aliases, term) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+                    (identifier, fact_text, vector.tobytes(), category, importance, timestamp,
+                     timestamp, channel, chunk_id, ts, aliases, term),
+                )
+                conn.commit()
+            except sqlite3.Error as exc:
+                conn.rollback()
+                raise StoreError(f"cannot insert memory: {exc}") from exc
         return identifier
 
     def get(self, memory_id: str) -> Memory | None:
-        row = self._require_open().execute(
-            f"{_MEMORY_SELECT} WHERE m.id = ?", (memory_id,)
-        ).fetchone()
+        with self._lock:
+            row = self._require_open().execute(
+                f"{_MEMORY_SELECT} WHERE m.id = ?", (memory_id,)
+            ).fetchone()
         return None if row is None else self._row_to_memory(row)
 
     def all_memories(self) -> list[Memory]:
-        rows = self._require_open().execute(
-            f"{_MEMORY_SELECT} ORDER BY m.created_at ASC, m.id ASC"
-        ).fetchall()
+        with self._lock:
+            rows = self._require_open().execute(
+                f"{_MEMORY_SELECT} ORDER BY m.created_at ASC, m.id ASC"
+            ).fetchall()
         return [self._row_to_memory(row) for row in rows]
 
     def active_memories(self) -> list[Memory]:
         """Return only non-archived rows, ordered exactly like :meth:`all_memories`."""
-        rows = self._require_open().execute(
-            f"{_MEMORY_SELECT} WHERE a.memory_id IS NULL ORDER BY m.created_at ASC, m.id ASC"
-        ).fetchall()
+        with self._lock:
+            rows = self._require_open().execute(
+                f"{_MEMORY_SELECT} WHERE a.memory_id IS NULL ORDER BY m.created_at ASC, m.id ASC"
+            ).fetchall()
         return [self._row_to_memory(row) for row in rows]
 
     @staticmethod
@@ -310,39 +318,41 @@ class Store:
             raise StoreError("archived_at must be an integer")
         if reason is not None and not isinstance(reason, str):
             raise StoreError("reason must be a string or None")
-        conn = self._require_open()
-        try:
-            with conn:
-                for memory_id in identifiers:
-                    if conn.execute("SELECT 1 FROM memories WHERE id = ?", (memory_id,)).fetchone() is None:
-                        raise StoreError(f"memory not found: {memory_id}")
-                    conn.execute(
-                        "INSERT OR REPLACE INTO memory_archive (memory_id, archived_at, archive_reason) "
-                        "VALUES (?, ?, ?)",
-                        (memory_id, timestamp, reason),
-                    )
-        except sqlite3.Error as exc:
-            raise StoreError(f"cannot archive memories: {exc}") from exc
+        with self._lock:
+            conn = self._require_open()
+            try:
+                with conn:
+                    for memory_id in identifiers:
+                        if conn.execute("SELECT 1 FROM memories WHERE id = ?", (memory_id,)).fetchone() is None:
+                            raise StoreError(f"memory not found: {memory_id}")
+                        conn.execute(
+                            "INSERT OR REPLACE INTO memory_archive (memory_id, archived_at, archive_reason) "
+                            "VALUES (?, ?, ?)",
+                            (memory_id, timestamp, reason),
+                        )
+            except sqlite3.Error as exc:
+                raise StoreError(f"cannot archive memories: {exc}") from exc
 
     def restore_memories(self, memory_ids: Sequence[str]) -> None:
         """Clear archive marks in one transaction."""
         identifiers = self._validated_ids(memory_ids)
-        conn = self._require_open()
-        try:
-            with conn:
-                for memory_id in identifiers:
-                    if conn.execute("SELECT 1 FROM memories WHERE id = ?", (memory_id,)).fetchone() is None:
-                        raise StoreError(f"memory not found: {memory_id}")
-                    conn.execute("DELETE FROM memory_archive WHERE memory_id = ?", (memory_id,))
-        except sqlite3.Error as exc:
-            raise StoreError(f"cannot restore memories: {exc}") from exc
+        with self._lock:
+            conn = self._require_open()
+            try:
+                with conn:
+                    for memory_id in identifiers:
+                        if conn.execute("SELECT 1 FROM memories WHERE id = ?", (memory_id,)).fetchone() is None:
+                            raise StoreError(f"memory not found: {memory_id}")
+                        conn.execute("DELETE FROM memory_archive WHERE memory_id = ?", (memory_id,))
+            except sqlite3.Error as exc:
+                raise StoreError(f"cannot restore memories: {exc}") from exc
 
     def count(self) -> int:
-        row = self._require_open().execute("SELECT COUNT(*) FROM memories").fetchone()
+        with self._lock:
+            row = self._require_open().execute("SELECT COUNT(*) FROM memories").fetchone()
         return int(row[0])
 
     def update_fact(self, memory_id: str, fact_text: str, embedding: np.ndarray | None = None) -> None:
-        conn = self._require_open()
         if not isinstance(fact_text, str):
             raise StoreError("fact_text must be a string")
         params: tuple[object, ...]
@@ -353,51 +363,57 @@ class Store:
             vector = self._vector(embedding)
             query = "UPDATE memories SET fact_text = ?, embedding = ? WHERE id = ?"
             params = (fact_text, vector.tobytes(), memory_id)
-        try:
-            with conn:
-                if conn.execute(query, params).rowcount != 1:
-                    raise StoreError(f"memory not found: {memory_id}")
-        except sqlite3.Error as exc:
-            raise StoreError(f"cannot update memory: {exc}") from exc
+        with self._lock:
+            conn = self._require_open()
+            try:
+                with conn:
+                    if conn.execute(query, params).rowcount != 1:
+                        raise StoreError(f"memory not found: {memory_id}")
+            except sqlite3.Error as exc:
+                raise StoreError(f"cannot update memory: {exc}") from exc
 
     def mark_accessed(self, memory_ids: Sequence[str], *, accessed_at: int | None = None) -> None:
-        conn = self._require_open()
         timestamp = self._clock() if accessed_at is None else accessed_at
         if isinstance(timestamp, bool) or not isinstance(timestamp, int):
             raise StoreError("accessed_at must be an integer")
-        try:
-            with conn:
-                for memory_id in memory_ids:
-                    cursor = conn.execute(
-                        "UPDATE memories SET last_accessed = ?, access_count = access_count + 1 WHERE id = ?",
-                        (timestamp, memory_id),
-                    )
-                    if cursor.rowcount != 1:
-                        raise StoreError(f"memory not found: {memory_id}")
-        except sqlite3.Error as exc:
-            raise StoreError(f"cannot mark memories accessed: {exc}") from exc
+        with self._lock:
+            conn = self._require_open()
+            try:
+                with conn:
+                    for memory_id in memory_ids:
+                        cursor = conn.execute(
+                            "UPDATE memories SET last_accessed = ?, access_count = access_count + 1 WHERE id = ?",
+                            (timestamp, memory_id),
+                        )
+                        if cursor.rowcount != 1:
+                            raise StoreError(f"memory not found: {memory_id}")
+            except sqlite3.Error as exc:
+                raise StoreError(f"cannot mark memories accessed: {exc}") from exc
 
     def delete(self, memory_id: str) -> None:
-        conn = self._require_open()
-        try:
-            conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
-            conn.execute("DELETE FROM memory_archive WHERE memory_id = ?", (memory_id,))
-            conn.commit()
-        except sqlite3.Error as exc:
-            conn.rollback()
-            raise StoreError(f"cannot delete memory: {exc}") from exc
+        with self._lock:
+            conn = self._require_open()
+            try:
+                conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+                conn.execute("DELETE FROM memory_archive WHERE memory_id = ?", (memory_id,))
+                conn.commit()
+            except sqlite3.Error as exc:
+                conn.rollback()
+                raise StoreError(f"cannot delete memory: {exc}") from exc
 
     def get_state(self, key: str) -> str | None:
         if not isinstance(key, str) or not key:
             raise StoreError("state key must be a non-empty string")
-        row = self._require_open().execute("SELECT value FROM system_state WHERE key = ?", (key,)).fetchone()
+        with self._lock:
+            row = self._require_open().execute("SELECT value FROM system_state WHERE key = ?", (key,)).fetchone()
         return None if row is None else row[0]
 
     def state_keys(self) -> tuple[str, ...]:
         """Read-only key list of the ``system_state`` table (no writes, no schema changes)."""
-        rows = self._require_open().execute(
-            "SELECT key FROM system_state ORDER BY key"
-        ).fetchall()
+        with self._lock:
+            rows = self._require_open().execute(
+                "SELECT key FROM system_state ORDER BY key"
+            ).fetchall()
         return tuple(str(row[0]) for row in rows)
 
     def set_state(self, key: str, value: str) -> None:
@@ -405,13 +421,14 @@ class Store:
             raise StoreError("state key must be a non-empty string")
         if not isinstance(value, str):
             raise StoreError("state value must be a string")
-        conn = self._require_open()
-        try:
-            conn.execute("INSERT OR REPLACE INTO system_state (key, value) VALUES (?, ?)", (key, value))
-            conn.commit()
-        except sqlite3.Error as exc:
-            conn.rollback()
-            raise StoreError(f"cannot set state: {exc}") from exc
+        with self._lock:
+            conn = self._require_open()
+            try:
+                conn.execute("INSERT OR REPLACE INTO system_state (key, value) VALUES (?, ?)", (key, value))
+                conn.commit()
+            except sqlite3.Error as exc:
+                conn.rollback()
+                raise StoreError(f"cannot set state: {exc}") from exc
 
     def get_active_cursor_and_pending_floor(self) -> tuple[int, int]:
         """Return ``(active cursor, earliest unanswered input id)`` in a single query.
@@ -421,9 +438,10 @@ class Store:
         statement keeps the eviction path at exactly one state query, so a build without any
         pending input pays no extra IO. A missing or unusable watermark means "no floor".
         """
-        rows = self._require_open().execute(
-            "SELECT key, value FROM system_state WHERE key IN ('active_cursor_id', 'pending_inbox')"
-        ).fetchall()
+        with self._lock:
+            rows = self._require_open().execute(
+                "SELECT key, value FROM system_state WHERE key IN ('active_cursor_id', 'pending_inbox')"
+            ).fetchall()
         values = {key: value for key, value in rows}
         cursor = 0
         if "active_cursor_id" in values:
@@ -443,16 +461,18 @@ class Store:
     def set_active_cursor(self, k: int) -> None:
         if isinstance(k, bool) or not isinstance(k, int) or k < 0:
             raise StoreError("active cursor must be a non-negative integer")
-        conn = self._require_open()
-        try:
-            conn.execute("INSERT OR REPLACE INTO system_state (key, value) VALUES ('active_cursor_id', ?)", (str(k),))
-            conn.commit()
-        except sqlite3.Error as exc:
-            conn.rollback()
-            raise StoreError(f"cannot set active cursor: {exc}") from exc
+        with self._lock:
+            conn = self._require_open()
+            try:
+                conn.execute("INSERT OR REPLACE INTO system_state (key, value) VALUES ('active_cursor_id', ?)", (str(k),))
+                conn.commit()
+            except sqlite3.Error as exc:
+                conn.rollback()
+                raise StoreError(f"cannot set active cursor: {exc}") from exc
 
     def get_active_cursor(self) -> int:
-        row = self._require_open().execute("SELECT value FROM system_state WHERE key = 'active_cursor_id'").fetchone()
+        with self._lock:
+            row = self._require_open().execute("SELECT value FROM system_state WHERE key = 'active_cursor_id'").fetchone()
         if row is None:
             return 0
         try:
@@ -461,9 +481,10 @@ class Store:
             raise StoreError("stored active cursor is invalid") from exc
 
     def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
 
     def __enter__(self) -> "Store":
         self._require_open()

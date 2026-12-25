@@ -1339,7 +1339,9 @@ def test_build_core_c0_capability_wiring_structure():
     # (optional on_outbound_media keyword, forwarded only in the enabled state) is an intended
     # contract change, not a deleted assertion. main is still the 7324135 baseline.
     ("run_repl", "3b9880c427f32ba438626d8de3df5f95270f0aa0e00cc1401921657307a25f8e"),
-    ("main", "86853dc0aa1d8f06fc77e43964d89ed771f832ac9a12c48b9208a452ec5b4e4f"),
+    # v0.3.1 re-baselines main: --config support + skipping duplicate background timers when
+    # async_worker.enabled=True.
+    ("main", "cf5936ff187aa32ccaaf88f3edf6416e15c315a2235419523ab6c58b8f646b0f"),
 ])
 def test_cli_c0_repl_and_main_source_matches_baseline(name, baseline_sha256):
     import ast

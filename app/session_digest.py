@@ -111,22 +111,26 @@ def clean_digest_text(raw: str) -> str:
 
 
 def build_digest_client(config: Config) -> ChatClient:
+    from app.async_worker import RedlineGuardClient
+
     backend = config.purify_backend
     if getattr(backend, "kind", "agy_cli") == "openai":
-        return build_background_openai_client(
+        inner: ChatClient = build_background_openai_client(
             config, json_schema=DIGEST_JSON_SCHEMA, tail=DIGEST_AGY_TAIL, result_key="digest",
         )
+        return RedlineGuardClient(inner)
     values = (backend.command, backend.workdir, config.models.fast_worker_a, config.models.fast_worker_a_effort)
     if not all(isinstance(value, str) and value.strip() for value in values):
         raise ConfigError(
             "session digest disabled: purify_backend.command/workdir or models.fast_worker_a(_effort) is empty"
         )
-    return AgyCliClient(
+    inner = AgyCliClient(
         command=backend.command, model=config.models.fast_worker_a,
         effort=config.models.fast_worker_a_effort, workdir=backend.workdir,
         timeout_seconds=backend.timeout_seconds, print_timeout=backend.print_timeout,
         json_schema=DIGEST_JSON_SCHEMA, tail=DIGEST_AGY_TAIL, result_key="digest",
     )
+    return RedlineGuardClient(inner)
 
 
 def load_summaries(path: str | Path) -> list[dict]:
@@ -194,6 +198,7 @@ def _append_summary(path: str | Path, record: dict) -> bool:
 
 _digest_threads: set[threading.Thread] = set()
 _digest_threads_lock = threading.Lock()
+_digest_run_lock = threading.Lock()
 
 
 def wait_for_digest_threads() -> None:
@@ -286,6 +291,11 @@ def digest_disabled_for(config) -> bool:
 
 def run_session_digest(core, *, client=None, raw_log=None, memory_dir=None) -> str:
     """Generate and persist one eligible digest; return its outcome as a reason code."""
+    with _digest_run_lock:
+        return _run_session_digest_locked(core, client=client, raw_log=raw_log, memory_dir=memory_dir)
+
+
+def _run_session_digest_locked(core, *, client=None, raw_log=None, memory_dir=None) -> str:
     try:
         if digest_disabled_for(getattr(core, "config", None)):
             return "disabled"

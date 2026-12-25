@@ -88,6 +88,7 @@ __all__ = (
 #: 宿主注入句柄与运行态（单次引用读取语义）。
 _view: object = None
 _peer: object = None
+_rule_handle: object = None
 _runtime: object = None
 _data_dir: object = None
 #: 本轮按需命中标记对应的回合指纹（防止标记跨轮残留）。
@@ -236,12 +237,12 @@ def _event_keywords(runtime: object) -> tuple:
     return tuple(names)
 
 
-def bind_rules(handle: object) -> None:
-    """CC-11 规则总线：注册唯一规则 ID（普通词表，宿主统一做字面安全转义）。
-
-    注册被拒或抛异常 → 记 1 条脱敏 WARNING，按需日历响应保持关闭；绝不向宿主抛异常。
-    """
-    register = getattr(handle, "register", None) if handle is not None else None
+def _refresh_rules() -> None:
+    """按当前清单与参数向保留的规则句柄热刷新关键词与 ``carry_turns``。"""
+    handle = _rule_handle
+    if handle is None:
+        return
+    register = getattr(handle, "register", None)
     if not callable(register):
         _warn("life_calendar: rule handle unavailable; on-demand matching stays off")
         return
@@ -262,6 +263,19 @@ def bind_rules(handle: object) -> None:
         return
     if not accepted:
         _warn("life_calendar: rule registration rejected; on-demand matching stays off")
+
+
+def bind_rules(handle: object) -> None:
+    """CC-11 规则总线：注册唯一规则 ID（普通词表，宿主统一做字面安全转义），保留句柄供热更新。
+
+    注册被拒或抛异常 → 记 1 条脱敏 WARNING，按需日历响应保持关闭；绝不向宿主抛异常。
+    """
+    global _rule_handle
+    _rule_handle = handle
+    if handle is None:
+        _warn("life_calendar: rule handle unavailable; on-demand matching stays off")
+        return
+    _refresh_rules()
 
 
 def bind_commands(register: object) -> None:
@@ -308,6 +322,7 @@ def on_process_start() -> None:
         runtime = runtime_module.Runtime(data_dir, params)
         _data_dir = data_dir
         _runtime = runtime
+        _refresh_rules()
     except Exception as exc:
         _runtime = None
         _data_dir = None
@@ -316,11 +331,12 @@ def on_process_start() -> None:
 
 def on_process_stop() -> None:
     """进程结束：释放运行态引用（不做任何 IO、不打日志）。"""
-    global _runtime, _data_dir, _hit_key, _discussed_day
+    global _runtime, _data_dir, _hit_key, _discussed_day, _rule_handle
     _runtime = None
     _data_dir = None
     _hit_key = None
     _discussed_day = None
+    _rule_handle = None
 
 
 # --------------------------------------------------------------------------- 后台低频本地 tick
@@ -539,8 +555,8 @@ def on_event(name: str, payload: dict) -> None:
         if name != bridge.DIGEST_DONE:
             return
         actions = bridge.verified_actions(payload, MOD_NAME, view, _module("digest_card").normalize_actions)
-        if actions:
-            runtime.apply_digest_actions(actions)
+        if actions and runtime.apply_digest_actions(actions):
+            _refresh_rules()
     except Exception as exc:
         _warn("life_calendar: digest delivery failed (error=%s)", _type_name(exc))
 
@@ -656,6 +672,7 @@ def _add(payload: str) -> str:
     )
     if not getattr(result, "ok", False):
         return "新增失败：" + (getattr(result, "reason", "") or "未知原因")
+    _refresh_rules()
     event = getattr(result, "event", None)
     return "已新增：{}（{}｜{}）".format(
         getattr(event, "id", ""),
@@ -667,14 +684,25 @@ def _add(payload: str) -> str:
 def _delete(payload: str) -> str:
     if not payload:
         return USAGE
+    token = payload.split()[0]
+    if token.startswith("auto_"):
+        if _data_dir is None:
+            return "删除失败：数据目录不可用"
+        auto_events = _module("auto_events")
+        ok, reason = auto_events.remove_auto_event(_data_dir, token)
+        if not ok:
+            return "删除失败：" + (reason or "未知原因")
+        _refresh_rules()
+        return f"已删除：{token}"
     path = _events_path()
     if path is None:
         return "删除失败：数据目录不可用"
     events = _module("events")
-    result = events.remove_event(path, payload.split()[0])
+    result = events.remove_event(path, token)
     if not getattr(result, "ok", False):
         return "删除失败：" + (getattr(result, "reason", "") or "未知原因")
-    return f"已删除：{payload.split()[0]}"
+    _refresh_rules()
+    return f"已删除：{token}"
 
 
 def _sim(runtime: object, payload: str) -> str:

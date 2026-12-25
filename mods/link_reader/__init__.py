@@ -288,7 +288,7 @@ def delegate_url_read_request(turn: object) -> tuple[str, ...]:
     try:
         candidates = _module("urls").delegate_urls(_field(turn, "text"))
         if candidates:
-            runtime.note_delegate(turn)
+            runtime.note_delegate(turn, candidates)
         return candidates
     except Exception as exc:
         _warn("link_reader: URL delegation failed (error=%s)", _type_name(exc))

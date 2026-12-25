@@ -35,6 +35,7 @@ _PROMPT_TAGS = ("soul", "user_profile", "recalled_memories", "turn_context")
 _REMINDER_PREFIXES = ("早点", "快去", "赶紧", "多穿", "回来跟我说", "回来再", "说一声", "跟我汇报", "回来汇报")
 _CJK_INNER_SPACES = re.compile(r"(?<=[\u4e00-\u9fff])[ \u3000]+(?=[\u4e00-\u9fff])")
 
+_THINK_OPEN = re.compile(r"<\s*think\b", re.IGNORECASE)
 _THINK_CLOSE = re.compile(r"</think\s*>", re.IGNORECASE)
 # Recognize malformed bubble markup too: it must not trigger the legacy fallback.
 _BUBBLE_TAG = re.compile(
@@ -166,6 +167,8 @@ def parse_guarded_reply(
         text = text[tail_start:]
         if not text.strip():
             return None  # Nothing but reasoning residue survived the truncation.
+    if _THINK_OPEN.search(text):
+        return None  # Unclosed <think> tag after truncation: treat as polluted.
 
     bodies: list[str] = []
     body_start: int | None = None
@@ -484,7 +487,12 @@ class CompanionCore:
         logging_cfg = getattr(self.config, "logging", None)
         if getattr(logging_cfg, "turn_diagnostics", False) is not True:
             return
-        usage = getattr(self.client, "last_usage", None)
+        active_client = (
+            self.fallback_client
+            if self.fallback_active == 1 and self.fallback_client is not None
+            else self.client
+        )
+        usage = getattr(active_client, "last_usage", None)
         if isinstance(usage, dict):
             prompt_tok = usage.get("prompt_tokens")
             cached_tok = usage.get("cached_tokens")
@@ -513,14 +521,14 @@ class CompanionCore:
             "cache_hit_ratio": hit_ratio,
             "elapsed_ms": elapsed_ms,
             "rich_items": self._turn_rich_items,
-            "web_search": bool(getattr(self.client, "web_search", False)),
+            "web_search": bool(getattr(getattr(self.config, "models", None), "main_chat_web_search", False)),
             "web_search_used": self._web_search_used,
             "web_search_queries": list(self._web_search_queries),
             "web_fetch_urls": list(self._web_fetch_urls),
             "web_search_supported": self._web_search_supported,
             "b6_l1_tagged": self._b6_l1_tagged,
             "b6_l1_fallback": self._b6_l1_fallback,
-            "b6_reasoning_seen": bool(getattr(self.client, "last_reasoning_seen", False)),
+            "b6_reasoning_seen": bool(getattr(active_client, "last_reasoning_seen", False)),
             "b6_think_truncated": self._b6_think_truncated,
         }, ensure_ascii=False))
 

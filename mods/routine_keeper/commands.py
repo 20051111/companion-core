@@ -92,7 +92,9 @@ _FIRE_TEXT = {
     "rejected": "宿主队列拒绝提交，未触发",
     "no_queue": "后台队列不可用（async_worker 未启用），未触发",
     "no_factory": "后台任务卡工厂不可用，未触发",
-    "awaiting_response": "上一轮提醒尚未回应，本次未追发",
+    "no_host_turn": "宿主主动回合通道不可用，未触发",
+    "backoff": "此前派发失败处于退避冷却中，本次未重复触发",
+    "awaiting_response": "等待确认是否暂停，本次未追发",
     _schedule.ALREADY_FIRED: "今天已经处理过，未重复触发",
     _schedule.NOT_YET: "还没到时间，未触发",
     _schedule.NOT_TODAY: "今天不在周期内，未触发",
@@ -172,10 +174,24 @@ def _today(runtime: object) -> str:
     return datetime.now().date().isoformat()
 
 
+def _is_awaiting_response(item: object) -> bool:
+    return (
+        bool(getattr(item, "recurring", False))
+        and not getattr(item, "archived", False)
+        and not getattr(item, "paused", False)
+        and getattr(item, "last_result", None) == "asked"
+        and bool(getattr(item, "ignored_count", 0))
+    )
+
+
 def _state_text(item: object) -> str:
     if getattr(item, "archived", False):
         return "已归档"
-    return "已暂停" if getattr(item, "paused", False) else "启用"
+    if getattr(item, "paused", False):
+        return "已暂停"
+    if _is_awaiting_response(item):
+        return "等待确认是否暂停"
+    return "启用"
 
 
 def _keywords_text(item: object) -> str:
@@ -282,6 +298,7 @@ def _status(runtime: object) -> str:
     once = sum(1 for item in active if not getattr(item, "recurring", False))
     recurring = len(active) - once
     paused = sum(1 for item in active if getattr(item, "paused", False))
+    awaiting = sum(1 for item in active if _is_awaiting_response(item))
     archived = len(everything) - len(active)
     intake = _part(runtime, "intake")
     busy = bool(getattr(intake, "busy", False)) if intake is not None else False
@@ -289,6 +306,7 @@ def _status(runtime: object) -> str:
     lines = [
         "routine_keeper 状态",
         f"未归档 {len(active)} 条（单次 {once} / 周期 {recurring}），其中暂停 {paused} 条；已归档 {archived} 条",
+        f"等待确认是否暂停：{awaiting} 条",
         f"待澄清托付：{'有' if pending is not None else '无'}",
         f"在途解析：{'有' if busy else '无'}",
         "明细见 /remind list",

@@ -78,10 +78,27 @@ def _time(value: object) -> bool:
     return type(value) is int or (type(value) is float and isfinite(value))
 
 
+def _scoped_parts(path: Path) -> tuple[str, ...]:
+    """仅检查相对 ``modsdata`` 根目录（或仓库根）的路径段，避免父部署路径含 ``data`` / ``memory`` 时误杀。"""
+    parts = path.parts
+    for index in range(len(parts) - 1, -1, -1):
+        if parts[index].casefold() == "modsdata":
+            return parts[index + 1:]
+    try:
+        for parent in path.parents:
+            if (parent / "ARCHITECTURE.md").is_file() and (parent / "config.example.yaml").is_file():
+                return path.relative_to(parent).parts
+    except Exception:
+        pass
+    return parts
+
+
 def _reject(path: Path, suffixes: tuple[str, ...]) -> str | None:
     if path.suffix.lower() not in suffixes:
         return "extension not allowed"
-    if any(part.casefold() in _FORBIDDEN for part in path.parts):
+    if ".." in path.parts:
+        return "protected path"
+    if any(part.casefold() in _FORBIDDEN for part in _scoped_parts(path)):
         return "protected path"
     return None
 

@@ -62,9 +62,8 @@ __all__ = (
 #: 真实仓库根（``tests/mods/m12_harness.py`` → parents[2]）。
 REAL_REPO_ROOT = Path(__file__).resolve().parents[2]
 
-#: M12 覆盖的 9 个已交付 Mod（不含因网络出口未审批而未开工的 link_reader / web_surfer）。
+#: M12 覆盖的 8 个已交付 Mod（emoji_tone 已移出 v0.3.1 发行版；link_reader 另行独立单测；web_surfer 暂搁置）。
 MOD_NAMES: tuple[str, ...] = (
-    "emoji_tone",
     "mood_climate",
     "night_digest",
     "weather_sense",

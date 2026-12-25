@@ -239,7 +239,8 @@ class AsyncWorker:
         if not messages or self._now() - messages[-1].ts < session_digest.SESSION_GAP_SECONDS:
             return True
         if self._digest_client is None:
-            self._digest_client = RedlineGuardClient(session_digest.build_digest_client(self._core.config))
+            built = session_digest.build_digest_client(self._core.config)
+            self._digest_client = built if isinstance(built, RedlineGuardClient) else RedlineGuardClient(built)
 
         def omit_guarded_failure(record: logging.LogRecord) -> bool:
             # run_session_digest already returns error:redline via its LLMError path.

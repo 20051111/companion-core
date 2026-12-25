@@ -1655,16 +1655,26 @@ def test_a21_background_adaptive_thinking_400_retries_only_once():
     assert "extra_body" not in calls[1]
 
 
-def test_a21_main_chat_adaptive_thinking_400_never_downgrades():
-    sdk, calls = _a21_raising_sdk([_a21_adaptive_thinking_400(), _a13_non_stream_response()])
+def test_a21_main_chat_adaptive_thinking_400_downgrades_to_low_floor_and_retries_once():
+    sdk, calls = _a21_raising_sdk([
+        _a21_adaptive_thinking_400(),
+        _a13_non_stream_response(),
+        _a13_non_stream_response(),
+    ])
     client = OpenAICompatClient(
         api_key="k", model="m", disable_thinking_kwargs=False, client_factory=lambda **_: sdk,
     )
     client.configure_main_chat(thinking_effort="none", reasoning_debug=False)
-    with pytest.raises(LLMError):
-        client.chat(**_a13_call_args())
-    assert len(calls) == 1
+    assert client.chat(**_a13_call_args()) == "ok"
+    assert len(calls) == 2
     assert calls[0]["reasoning_effort"] == "none"
+    assert calls[1]["reasoning_effort"] == "low"
+    assert "extra_body" not in calls[1]
+    # Sticky floor: next turn directly uses low instead of none.
+    assert client.chat(**_a13_call_args()) == "ok"
+    assert len(calls) == 3
+    assert calls[2]["reasoning_effort"] == "low"
+    assert "extra_body" not in calls[2]
 
 
 # --------------------------------------------------------------------------- A-21 (thinking tier)

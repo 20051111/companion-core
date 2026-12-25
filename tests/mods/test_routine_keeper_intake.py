@@ -1614,3 +1614,25 @@ def test_queued_hint_carries_false_confirmation_hard_ban(tmp_path):
     assert "未确认生效" in text
     assert "已设好" in text and "收到你的提醒" in text
     assert "还没确认生效" in text and "视为错误" in text
+
+
+def test_intake_recovers_asked_habit_on_keyword_or_continue_reply(tmp_path):
+    """P1-6：asked 冻结态下，用户后续对话命中习惯关键词或自然语言说继续/不用暂停，自动重置 ignored_count=0 与 last_result='sent'。"""
+    store = ReminderStore(tmp_path)
+    clock = Clock(datetime(2026, 12, 19, 20, 0, 0))
+    engine = intake.Intake(store, clock=clock)
+    item = store.add(text="运动", date="2026-12-10", time="09:00", repeat="daily",
+                     keywords=("运动", "跑步"))
+    store.update(item.id, last_handled="2026-12-18", last_result="asked", ignored_count=2)
+
+    # 1) 命中习惯关键词（无需意图规则）→ 自动解除冻结
+    engine.receive("今天去跑步了")
+    refreshed = store.get(item.id)
+    assert refreshed.ignored_count == 0 and refreshed.last_result == "sent"
+
+    # 2) 再次进入 asked → 用户自然语言答复「不用暂停，继续提醒」→ 解除冻结并给清晰反馈
+    store.update(item.id, last_handled="2026-12-19", last_result="asked", ignored_count=2)
+    outcome = engine.receive("不用暂停，继续提醒我")
+    refreshed = store.get(item.id)
+    assert refreshed.ignored_count == 0 and refreshed.last_result == "sent"
+    assert outcome.status == intake.STATUS_RESUMED and "已恢复" in outcome.feedback

@@ -98,7 +98,7 @@ def test_url_result_does_not_bypass_gate_or_follow_denied_text_into_next_turn(bu
         assert core.store.get_state(PENDING_INBOX_KEY) == "1"
         coordinator.submit("继续")
         coordinator.barrier()
-    assert len(host.requests) == 1 and core.client.calls == 1
+    assert len(host.requests) == 0 and core.client.calls == 1
     assert "本轮专属正文" not in core.client.call_log[0][2]
     assert core.store.get_state(PENDING_INBOX_KEY) == "0"
 

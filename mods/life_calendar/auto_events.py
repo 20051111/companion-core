@@ -65,6 +65,7 @@ __all__ = (
     "auto_events",
     "load_ledger",
     "merged_events",
+    "remove_auto_event",
 )
 
 #: 账本文件名（位于 ``modsdata/life_calendar/``）。
@@ -507,6 +508,40 @@ def apply_actions(data_dir: object, actions: object, manual_events: object = Non
         return True
     ledger[APPLIED_KEY] = applied[-MAX_APPLIED:]
     return _write_ledger(path, ledger)
+
+
+def remove_auto_event(data_dir: object, identifier: object) -> tuple[bool, str]:
+    """按 ``auto_*`` ID 手动删除（标为 cancelled）自动账本中的事件，保留幂等防复活。"""
+    directory = _as_dir(data_dir)
+    if directory is None:
+        return False, "数据目录不可用"
+    if not isinstance(identifier, str) or not identifier.strip():
+        return False, "事件编号无效"
+    target_id = identifier.strip()
+    path = directory / LEDGER_FILE_NAME
+    ledger, state = _load_ledger(path)
+    if ledger is None:
+        return False, "自动事件账本不可读或已损坏"
+    if state == "missing":
+        return False, f"未找到事件：{target_id}"
+    found = None
+    for entry in ledger[EVENTS_KEY]:
+        if entry.get("id") == target_id and entry.get("status", STATUS_ACTIVE) == STATUS_ACTIVE:
+            found = entry
+            break
+    if found is None:
+        return False, f"未找到事件：{target_id}"
+    found["status"] = STATUS_CANCELLED
+    _record(found, {
+        "action": ACTION_CANCEL,
+        "source_msg_id": "manual_del",
+        "date": found.get("date") or "",
+        "end_date": found.get("end_date") or "",
+        "old_date": "",
+    })
+    if not _write_ledger(path, ledger):
+        return False, "自动事件账本写入失败"
+    return True, ""
 
 
 # ---------------------------------------------------------------------- 合并视图

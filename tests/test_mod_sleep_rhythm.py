@@ -1063,7 +1063,9 @@ def test_active_gate_reports_objective_sleeping_state(active, host):
     signal = host.gate_signal(_turn(plan.hard_limit))
     assert isinstance(signal, app_host.GateSignal)
     assert signal.state == sr_host.GATE_SLEEPING
-    assert signal.wake_at == int(plan.planned_wake)
+    # hard_limit 晚睡触发次日即时熬夜补偿：wake_at 对齐顺延后的计划起床点
+    assert signal.wake_at == int(sr_host._plan.planned_wake)
+    assert signal.wake_at > int(plan.planned_wake)
 
 
 def test_sleeping_state_is_not_broken_by_ordinary_messages(active, host):
@@ -1101,7 +1103,7 @@ def test_wake_up_requests_catchup_and_finishes_into_awake(active, host):
     host.bind_host_turn(handle)
     _reach_sleeping(host)
 
-    host.gate_signal(_turn(WORKDAY_PLAN.planned_wake + 1))
+    host.gate_signal(_turn(sr_host._plan.planned_wake + 1))
     assert handle.calls == 1
     assert host.exposed_state()["state"] == sr_engine.WAKING_UP
 
@@ -1116,7 +1118,7 @@ def test_wake_up_without_host_handle_degrades_silently(active, host, logs):
     host.bind_view(view)
     _reach_sleeping(host)
 
-    host.gate_signal(_turn(WORKDAY_PLAN.planned_wake + 1))
+    host.gate_signal(_turn(sr_host._plan.planned_wake + 1))
     assert host.exposed_state()["state"] == sr_engine.WAKING_UP
     assert sr_host._catchup_future is None
     assert _warnings(logs) == []
@@ -1129,7 +1131,7 @@ def test_pure_farewell_echo_backlog_does_not_trigger_catchup(active, host):
     host.bind_host_turn(handle)
     _reach_sleeping(host)
 
-    assert host.gate_signal(_turn(WORKDAY_PLAN.planned_wake + 1)) is None
+    assert host.gate_signal(_turn(sr_host._plan.planned_wake + 1)) is None
     assert handle.calls == 0
     assert host.exposed_state()["state"] == sr_engine.AWAKE
 
@@ -1152,7 +1154,7 @@ def test_events_are_broadcast_to_subscribers(active, host):
     host.bind_peer(peer)
     host.gate_signal(_turn(BASE_TS))
     host.gate_signal(_turn(WORKDAY_PLAN.hard_limit))
-    host.gate_signal(_turn(WORKDAY_PLAN.planned_wake + 1))
+    host.gate_signal(_turn(sr_host._plan.planned_wake + 1))
     names = [name for name, _ in peer.events]
     assert sr_engine.EVENT_ENTERING_WINDING_DOWN in names
     assert sr_engine.EVENT_ENTERING_SLEEP in names
@@ -1466,7 +1468,7 @@ def test_broken_catchup_request_is_isolated(active, host, logs):
     host.bind_host_turn(_FakeHostTurn(error=RuntimeError("catchup-secret")))
     _reach_sleeping(host)
 
-    host.gate_signal(_turn(WORKDAY_PLAN.planned_wake + 1))
+    host.gate_signal(_turn(sr_host._plan.planned_wake + 1))
     assert host.exposed_state()["state"] == sr_engine.WAKING_UP
     messages = _messages(logs)
     assert "catchup request failed" in messages
@@ -1595,3 +1597,67 @@ def test_winding_down_after_planned_wake_recovers_to_awake():
     decision = sr_engine.advance(state, PARAMS, plan.planned_wake + 60, last_message_at=plan.planned_wake)
     assert decision.state.state == sr_engine.AWAKE
     assert decision.events == ()
+
+
+def test_manual_sleep_persists_plan_and_never_wakes_on_first_message(active, host, monkeypatch):
+    """P1-3：未曾采样计划时直接 /sleep sleep，必须持久化 cycle_id/计划，首条消息稳稳挂起绝不秒醒。"""
+    evening = datetime(2026, 3, 11, 21, 0).timestamp()
+    monkeypatch.setattr(sr_host, "_now", lambda: evening)
+    reply = host._command("sleep")
+    assert "SLEEPING" in reply
+    assert sr_host._state.cycle_id == "2026-03-11"
+    assert sr_host._state.planned_wake > evening
+
+    # 1 分钟后收到第一条用户消息：仍为 SLEEPING，闸门返回 sleeping 挂起
+    sig = host.gate_signal(_turn(evening + 60))
+    assert sig is not None and sig.state == sr_host.GATE_SLEEPING
+    assert host.exposed_state()["state"] == sr_engine.SLEEPING
+
+
+def test_late_sleep_compensates_next_morning_immediately_without_double_apply():
+    """P1-3：昨晚晚睡 60 分钟，即时顺延次日早晨 planned_wake +30m，且次日中午切新周期不重复叠加。"""
+    # 2026-03-11 21:00 采样本周期计划（23:30 睡 → 03-12 07:00 起）
+    first = sr_engine.advance(sr_state.DEFAULT_STATE, PARAMS, datetime(2026, 3, 11, 21, 0))
+    assert datetime.fromtimestamp(first.plan.planned_wake) == datetime(2026, 3, 12, 7, 0)
+
+    # 2026-03-12 00:30（晚睡 60 分钟）触发硬上限入睡 → 即时补偿 +30m 到 03-12 07:30
+    sleep_time = datetime(2026, 3, 12, 0, 30)
+    slept = sr_engine.advance(first.state, PARAMS, sleep_time, last_message_at=sleep_time.timestamp() - 60)
+    assert slept.state.state == sr_engine.SLEEPING
+    assert slept.state.last_night_late_minutes == 60
+    assert slept.state.compensation_minutes == 30
+    assert datetime.fromtimestamp(slept.state.planned_wake) == datetime(2026, 3, 12, 7, 30)
+    assert datetime.fromtimestamp(slept.plan.planned_wake) == datetime(2026, 3, 12, 7, 30)
+
+    # 03-12 07:05 仍处于睡眠（补偿已即时生效）
+    still_asleep = sr_engine.advance(slept.state, PARAMS, datetime(2026, 3, 12, 7, 5))
+    assert still_asleep.state.state == sr_engine.SLEEPING
+
+    # 03-12 07:30 到点醒来
+    woke = sr_engine.advance(still_asleep.state, PARAMS, datetime(2026, 3, 12, 7, 30))
+    assert woke.state.state == sr_engine.AWAKE
+
+    # 03-12 12:00 切入新周期 2026-03-12：不得再次叠加昨晚补偿
+    next_cycle = sr_engine.advance(woke.state, PARAMS, datetime(2026, 3, 12, 12, 0))
+    assert next_cycle.resampled is True
+    assert next_cycle.plan.compensation_minutes == 0
+    assert datetime.fromtimestamp(next_cycle.plan.planned_wake) == datetime(2026, 3, 13, 7, 0)
+
+
+def test_module_lock_guards_concurrent_state_access(active, host):
+    """P1-11：模块级可重入锁存在且并发读写 _state/_plan/落盘无异常。"""
+    import concurrent.futures
+
+    assert hasattr(sr_host, "_lock")
+    with sr_host._lock:
+        # 可重入验证
+        with sr_host._lock:
+            assert host.exposed_state()["state"] == sr_engine.AWAKE
+
+    def worker(idx: int):
+        host.gate_signal(_turn(BASE_TS + idx))
+        return host.exposed_state()["state"]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(worker, range(12)))
+    assert all(state in sr_engine.STATES for state in results)

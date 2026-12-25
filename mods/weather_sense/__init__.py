@@ -479,6 +479,12 @@ def _dispatch_command(argument: object) -> str:
         ))
 
     if action == "refresh":
+        has_loc = getattr(runtime, "has_location", None)
+        if callable(has_loc) and not has_loc():
+            return (
+                "未配置经纬度，跳过联网刷新；请在 modsdata/weather_sense/params.yaml 中配置 latitude 与 longitude"
+                "｜当前异动：无｜已投递引信：0 条"
+            )
         refreshed = bool(runtime.refresh())
         published = _publish_sparks(runtime)
         anomalies = runtime.evaluate()
@@ -526,7 +532,8 @@ def _sim_payload(kind: str, now: float) -> dict | None:
 
 def _simulate(runtime: object, kind: str) -> str:
     """条件模拟：临时替换内存气象 → 判定 → 预览注入块并投递引信 → **完整还原**，零残留。"""
-    now = _now()
+    now_fn = getattr(runtime, "_now", None)
+    now = now_fn() if callable(now_fn) else _now()
     payload = _sim_payload(kind, now)
     if payload is None:
         return "模拟失败：无法构造该类型的气象数据"

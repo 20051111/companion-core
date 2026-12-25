@@ -98,8 +98,8 @@ def test_new_optimization_config_leaves_validate(tmp_path, example_yaml_path):
 
 def test_nightly_suppression_skips_threshold_evict_but_allows_force_and_evict_up_to(tmp_path, example_yaml_path):
     cfg, _mem, raw_log, store = _setup_memory(tmp_path, example_yaml_path)
-    # Set tiny threshold so should_evict() would normally fire.
-    cfg = replace(cfg, window=replace(cfg.window, hard_limit_tokens=10, evict_target_tokens=5))
+    # Set threshold so window (~79 tokens) is above hard_limit (50) but below the 2x safety cap (100).
+    cfg = replace(cfg, window=replace(cfg.window, hard_limit_tokens=50, evict_target_tokens=20))
     purify = _FakePurifyClient()
     pager = MemoryPager(
         raw_log=raw_log, store=store, embedder=_FakeEmbedder(), client=purify,

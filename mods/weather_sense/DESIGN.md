@@ -54,7 +54,7 @@
 
 - **跨 Mod 联动**：独立维护于 [LINKAGE.md](./LINKAGE.md)（全局总览见 [MOD_LINKAGE.md](../MOD_LINKAGE.md)）。未启用任何其它 Mod 时，本 Mod 依然可独立提供异常天气被动背景感知与按需气象回答。
 - **内核改造要求**：**无专属业务内核改造**（复用公共宿主动态规则匹配总线 CC-11 与管理员调试口 CC-03，另需天气 API 网络出口白名单合规审批）。
-- **天气数据源（2026-12-17 用户授权 L1 选定，已批准）**：**Open-Meteo**，沿用旧 `ambient_context` 已实跑验证过的通道（历史实现可从 `89f0b0e^` 的 `mods/ambient_context/weather.py` 追溯）。**白名单**：`https://api.open-meteo.com:443`、路径 `/v1/forecast`、只读 GET、无凭据、禁重定向越界；超时 10s、响应上限 1 MB、缓存 TTL 900s；缓存落 `modsdata/weather_sense/cache/` 并默认 `snapshot_exclude`；默认坐标 39.90 / 116.40（示例城市），由 `config/mods/weather_sense.yaml` 覆盖。裁决全文见 `PLAN.md` §11.9 第 9 条；**新增任何域名仍须单独批**。
+- **天气数据源（已批准）**：**Open-Meteo**。**白名单**：`https://api.open-meteo.com:443`、路径 `/v1/forecast`、只读 GET、无凭据、禁重定向越界；超时 10s、响应上限 1 MB、缓存 TTL 900s；缓存落 `modsdata/weather_sense/cache/` 并默认 `snapshot_exclude`；默认经纬度为 `null`（未配置时静默关闭联网），需在 `modsdata/weather_sense/params.yaml` 中按所在城市配置 `latitude` / `longitude`（例如北京 `39.90 / 116.40`）。**新增任何域名仍须单独审批**。
 
 ---
 
@@ -146,7 +146,7 @@
 
 1. **无 `mind_spark` 订阅者时自然降级**：`mind_spark` 尚未交付时引信无处消费，本 mod 只保留被动背景注入与按需响应，不自行发言；待 `mind_spark` 交付后无需改动本 mod 即可恢复引信链路。
 2. **缓存过期即无数据**：缓存 TTL 过期且已跨自然日时，旧事实不再代表今天，按 No-Anchor No-Speak 保持沉默，需等下一次后台刷新成功。
-3. **坐标需在 `params.yaml` 覆盖**：默认坐标 39.90 / 116.40（示例城市）写在 `modsdata/weather_sense/params.yaml`；参数仅进程启动时读取，不热重载，改后须重启。
+3. **坐标需在 `params.yaml` 显式配置**：出厂默认 `latitude` / `longitude` 为 `null`（未配置时静默不联网、不注入天气块）；请在 `modsdata/weather_sense/params.yaml` 中填写所在城市经纬度（例如北京 `39.90 / 116.40`）。参数仅进程启动时读取，不热重载，改后须重启。
 4. **网络出口唯一且需审批**：仅 `https://api.open-meteo.com:443/v1/forecast` 只读 GET 获批，新增任何域名仍须单独审批。
 5. **无实时实况**：数据源为逐日预报口径（今日 / 明日 + 昨日），不含小时级实况，异动判定以日粒度为准。
 6. **单进程单实例**：运行态为模块级单例，不做多实例隔离；未使用任何并发原语，刷新时机完全由宿主周期调度决定。

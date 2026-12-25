@@ -292,7 +292,12 @@ class Runtime:
             text = _field(turn, 'text', '')
             if not isinstance(text, str) or not text.strip():
                 return None
-            direct = tuple(rule for rule in rule_ids if isinstance(rule, str) and rule in vocab.INTENT_RULE_IDS)
+            all_direct = tuple(
+                rule for rule in rule_ids
+                if isinstance(rule, str)
+                and (rule in vocab.INTENT_RULE_IDS or rule.startswith(vocab.HABIT_RULE_PREFIX))
+            )
+            direct = tuple(rule for rule in all_direct if rule in vocab.INTENT_RULE_IDS)
             timestamp = _field(turn, 'now')
             now = schedule.coerce_now(timestamp) if timestamp is not None else self.now()
             self._check_pending_expired(now)
@@ -302,7 +307,7 @@ class Runtime:
                     outcome = intake.IntakeOutcome(intake.STATUS_UNAVAILABLE, reason='backlog_full')
                     self._notes.append(outcome)
                     return outcome
-                self._waiting.append((text, direct, now))
+                self._waiting.append((text, all_direct, now))
                 normalized = schedule._normalize(text)
                 has_time_cue = bool(
                     schedule._CLOCK_RE.search(normalized)
@@ -313,7 +318,7 @@ class Runtime:
                 if self._queued:
                     self._pending_hint = self._precheck_hint(text, direct, now, busy_followup=True)
                 return intake.IntakeOutcome(intake.STATUS_QUEUED, reason='busy')
-            outcome = self._receive(text, direct, now)
+            outcome = self._receive(text, all_direct, now)
             self._queued = outcome.status == intake.STATUS_QUEUED
             if self._queued:
                 self._pending_hint = self._precheck_hint(text, direct, now, busy_followup=False)

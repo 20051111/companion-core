@@ -93,6 +93,14 @@ _WEEKDAY_LABELS = "一二三四五六日"
 _SUBJECT_FILLER = re.compile(
     r"(?:请|麻烦|帮忙|帮我|给我|记得|按时|准时|到点|到时候|到时|一下|"
     r"提醒|通知|叫|喊|督促|监督|我|要|的|呀|啊|哦|了)")
+_CONTINUE_ASKED_RE = re.compile(
+    r"(?:不用暂停|不要暂停|别暂停|不暂停|别停|不要停|不用停|"
+    r"继续提醒|继续督促|继续打卡|继续坚持|继续吧|接着提醒|"
+    r"保留习惯|保留这个习惯|保留提醒|还要提醒|还想继续|恢复提醒|恢复习惯)"
+)
+_STOP_ASKED_RE = re.compile(
+    r"(?:^|[^不别没])(?:暂停|先停|停掉|停一停|取消|删除|删掉|算了|放弃)"
+)
 
 
 def _normalize_subject(subject: object) -> str:
@@ -922,15 +930,66 @@ class Intake:
 
     # ---------------------------------------------------------------- 受理入口
 
+    def recover_asked(self, text: str, *, rule_ids: object = ()) -> tuple[Reminder, ...]:
+        """对处于 ``asked`` 冻结态的周期习惯，若用户后续提及或答复继续/不用暂停，自然解除冻结。"""
+        raw_rules = {
+            rule for rule in (rule_ids if isinstance(rule_ids, (list, tuple, set, frozenset)) else ())
+            if isinstance(rule, str)
+        }
+        lowered = text.casefold()
+        explicit_continue = _CONTINUE_ASKED_RE.search(text) is not None
+        explicit_stop = _STOP_ASKED_RE.search(text) is not None
+        recovered: list[Reminder] = []
+        with self._lock:
+            try:
+                items = tuple(self._store.list())
+            except Exception:
+                return ()
+            awaiting = [
+                item for item in items
+                if getattr(item, "active", False)
+                and getattr(item, "recurring", False)
+                and getattr(item, "last_result", None) == "asked"
+                and getattr(item, "ignored_count", 0)
+            ]
+            if not awaiting:
+                return ()
+            for item in awaiting:
+                rule_hit = (vocab.HABIT_RULE_PREFIX + item.id) in raw_rules
+                words = tuple(w.casefold() for w in (item.text, *item.keywords) if isinstance(w, str) and w.strip())
+                mentions = rule_hit or any(word in lowered for word in words)
+                if explicit_continue and (mentions or len(awaiting) == 1):
+                    should_recover = True
+                elif mentions and not explicit_stop:
+                    should_recover = True
+                else:
+                    should_recover = False
+                if not should_recover:
+                    continue
+                try:
+                    updated = self._store.update(item.id, ignored_count=0, last_result="sent")
+                    recovered.append(updated)
+                except Exception as exc:
+                    logger.warning("routine_keeper: asked habit recovery failed (%s)", type(exc).__name__)
+        return tuple(recovered)
+
     def receive(self, text: object, *, rule_ids: object = (), now: object = None) -> IntakeOutcome:
         """接收一轮用户原话与宿主规则命中；**只投递解析任务，绝不阻塞、绝不同步调模型**。"""
         if not isinstance(text, str) or not text.strip():
             return IntakeOutcome(STATUS_IGNORED, reason="empty_text")
         moment = self._now(now)
-        hits = tuple(sorted({
+        raw_rules = tuple(
             rule for rule in (rule_ids if isinstance(rule_ids, (list, tuple, set, frozenset)) else ())
-            if isinstance(rule, str) and rule in vocab.INTENT_RULE_IDS
-        }))
+            if isinstance(rule, str)
+        )
+        hits = tuple(sorted({rule for rule in raw_rules if rule in vocab.INTENT_RULE_IDS}))
+        recovered = self.recover_asked(text, rule_ids=raw_rules)
+        if recovered and _CONTINUE_ASKED_RE.search(text) and not any(
+            rule in (vocab.CREATE_RULE_ID, vocab.MODIFY_RULE_ID, vocab.CANCEL_RULE_ID, vocab.COMPLETE_RULE_ID)
+            for rule in hits
+        ):
+            return IntakeOutcome(STATUS_RESUMED, reminder=recovered[0],
+                                 feedback=f"已恢复：{recovered[0].text}")
         pending = self._live_pending(moment)
         management = any(rule in MANAGEMENT_RULE_IDS for rule in hits)
         if management:

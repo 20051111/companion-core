@@ -1288,3 +1288,73 @@ def test_passive_block_keeps_single_festival_line_and_silent_on_plain_day():
     assert block.count("冬至") == 1
     assert lc_rules.PASSIVE_GUARD in block
     assert lc_rules.passive_block(_desc(date_text="2026-03-11", weekday_name="周三")) == ""
+
+
+# --------------------------------------------------------------------------- P1-5 回归
+
+
+def test_builtin_holidays_and_makeup_never_overlap_and_2027_cny_is_holiday():
+    """P1-5：2027-02-06（农历正月初一）为春节法定假期而非补班；所有年份 holidays 与 makeup 零交集。"""
+    from datetime import timedelta
+
+    assert lc_almanac.day_kind("2027-02-06") == lc_almanac.DAY_KIND_HOLIDAY
+    assert lc_almanac.is_rest_day("2027-02-06") is True
+    for year, block in lc_almanac._HOLIDAY_TABLE.items():
+        holidays = set()
+        for start_md, end_md, _name in block["holidays"]:
+            cur = date(year, start_md[0], start_md[1])
+            end = date(year, end_md[0], end_md[1])
+            while cur <= end:
+                holidays.add(cur)
+                cur += timedelta(days=1)
+        makeup = {date(year, m, d) for m, d in block["makeup"]}
+        assert holidays.isdisjoint(makeup), f"{year} 年节假日与补班日存在重叠：{sorted(holidays & makeup)}"
+
+
+def test_bind_rules_hot_refreshes_on_start_add_del_and_del_auto_event(tmp_path, monkeypatch):
+    """P1-5：bind_rules 保留句柄，on_process_start / /cal add / /cal del / on_event 均热刷新；/cal del 支持删 auto_* 事件。"""
+    lc = lc_host
+    registered = []
+
+    class FakeRuleHandle:
+        def register(self, rule_id, *, keywords, carry_turns):
+            registered.append((rule_id, tuple(keywords), carry_turns))
+            return True
+
+    data_dir = tmp_path / "modsdata" / "life_calendar"
+    data_dir.mkdir(parents=True)
+    (data_dir / "params.yaml").write_text("carry_turns: 4\n", encoding="utf-8")
+
+    monkeypatch.setattr(lc, "find_repo_root", lambda source: tmp_path)
+    lc.on_process_stop()
+    try:
+        lc.bind_rules(FakeRuleHandle())
+        assert len(registered) == 1
+        # on_process_start 触发热刷新，载入 params.yaml 中的 carry_turns=4
+        lc.on_process_start()
+        assert len(registered) == 2 and registered[-1][2] == 4
+
+        # /cal add 触发热刷新，新增事件名进入词表
+        add_reply = lc._command("add 毕业答辩|single|2099-06-15|重要|true")
+        assert "已新增" in add_reply
+        assert "毕业答辩" in registered[-1][1]
+
+        # /cal del 删除手动事件并热刷新
+        event_id = add_reply.split("已新增：", 1)[1].split("（", 1)[0]
+        del_reply = lc._command(f"del {event_id}")
+        assert "已删除" in del_reply
+        assert "毕业答辩" not in registered[-1][1]
+
+        # 写入一条自动事件，验证 /cal del auto_* 可删除且热刷新
+        from mods.life_calendar import auto_events as lc_auto
+        assert lc_auto.apply_actions(data_dir, [{
+            "action": "add", "name": "上海出差", "date": "2099-07-10",
+            "end_date": "", "old_date": "", "note": "", "major": True, "source_msg_id": "99",
+        }]) is True
+        auto_id = [e.id for e in lc._runtime.events() if e.name == "上海出差"][0]
+        assert auto_id.startswith("auto_")
+        del_auto = lc._command(f"del {auto_id}")
+        assert f"已删除：{auto_id}" in del_auto
+        assert all(e.id != auto_id for e in lc._runtime.events())
+    finally:
+        lc.on_process_stop()

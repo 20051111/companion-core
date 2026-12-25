@@ -1,6 +1,6 @@
 """``mood_climate`` 的启动期参数（``modsdata/mood_climate/params.yaml``）。
 
-口径与 ``mods/emoji_tone/params.py`` 一致：
+遵循全 Mod 统一参数外置约定：
 
 - **模块级零文件 IO**：只有 ``load_params`` 会碰磁盘，且只应在 ``on_process_start`` 调用（不热重载）。
 - **缺失即写模板**：文件不存在 → 用默认值原子写出一份带中文注释的模板（每键上方一行

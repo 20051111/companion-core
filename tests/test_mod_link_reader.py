@@ -859,17 +859,23 @@ def test_delegate_hook_does_not_disturb_search_excerpt_and_followup_window(box, 
 
     first = box.turn_start(first_text, number=1)
     (placeholder,) = mod.dynamic_blocks(first)
-    assert len(explorer.calls) == 1, "旧检索摘录仍只提交首条"
-    call = explorer.calls[0]
-    assert call["query"] == f"{url} {box.sub('urls').QUERY_INSTRUCTION}"
-    assert sentinel not in call["query"] and "token=" not in call["query"]
     if with_token:
+        # 未触发代读（含凭据 query 被跳过）：走 search 降级路径
+        assert len(explorer.calls) == 1, "未代读时走检索摘录降级路径"
+        call = explorer.calls[0]
+        assert call["query"] == f"{url} {box.sub('urls').QUERY_INSTRUCTION}"
+        assert sentinel not in call["query"] and "token=" not in call["query"]
         assert "尚未读取到该链接内容" in placeholder
-    else:
-        assert "尚未读取到该链接内容" not in placeholder
 
-    future.set_done(True)
-    second = box.turn_start("那篇文章讲了什么", number=2, hits=(hit(rules.URL_RULE_ID, carried=True),))
-    (block,) = mod.dynamic_blocks(second)
-    assert "代读期摘录标题" in block and "代读期摘要" in block
-    assert hook(second) == (), "追问轮文本里没有 URL 时不得请求代读"
+        future.set_done(True)
+        second = box.turn_start("那篇文章讲了什么", number=2, hits=(hit(rules.URL_RULE_ID, carried=True),))
+        (block,) = mod.dynamic_blocks(second)
+        assert "代读期摘录标题" in block and "代读期摘要" in block
+        assert hook(second) == (), "追问轮文本里没有 URL 时不得请求代读"
+    else:
+        # P1-7：同轮已提交 url_body 代读 → 跳过同批 URL 的 mode="search" 提交，避免自撞 60s 限流
+        assert explorer.calls == [], "同轮已代读 URL 不得再重复提交 search 撞限流"
+        assert "尚未读取到该链接内容" not in placeholder
+        second = box.turn_start("那篇文章讲了什么", number=2, hits=(hit(rules.URL_RULE_ID, carried=True),))
+        assert mod.dynamic_blocks(second) == ()
+        assert hook(second) == (), "追问轮文本里没有 URL 时不得请求代读"

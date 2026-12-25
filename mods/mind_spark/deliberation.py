@@ -72,10 +72,12 @@ COLD_CLINGINESS = 0.25
 WARM_CLINGINESS = 0.6
 #: 「昨晚聊得热络」的判定窗口（小时）。
 RECENT_HOURS = 24
+#: 晚安收尾「近期聊过」的滚动判定窗口（小时，支持跨零点晚睡）。
+GOODNIGHT_RECENT_HOURS = 18
 
-_COLD_LABELS = ('低', '冷淡', '偏冷')
+_COLD_LABELS = ('低', '冷淡', '偏冷', '收着')
 _GLOOMY_LABELS = ('闷', '低落', '偏闷')
-_WARM_LABELS = ('高', '暖', '粘')
+_WARM_LABELS = ('高', '暖', '粘', '贴近')
 _FAREWELL = ('晚安', '好梦', '早点睡', '先睡', '睡了', '休息吧', '明天见')
 _FAREWELL_TAIL = 4
 _MAX_BRIEF = 600
@@ -195,6 +197,31 @@ def _last_user_text(rows: tuple[Line, ...]) -> str:
         if row.role == 'user' and row.text.strip():
             return row.text.strip()
     return ''
+
+
+def _recent_rows(rows: tuple[Line, ...], now: float, hours: float) -> tuple[Line, ...]:
+    cutoff = now - hours * 3600
+    return tuple(r for r in rows if cutoff <= r.ts <= now)
+
+
+def _chatted_recently(rows: tuple[Line, ...], now: float,
+                      hours: float = GOODNIGHT_RECENT_HOURS) -> bool:
+    recent = _recent_rows(rows, now, hours)
+    return (any(r.role == 'user' and r.text.strip() for r in recent)
+            and any(r.role == 'assistant' and r.text.strip() for r in recent))
+
+
+def _wake_cutoff(payload: Mapping, sleep: Mapping, now: float) -> float | None:
+    """本次醒来时刻（优先事件 ``wake_at``/``offline_to``，次选作息 ``state_since``）。"""
+    for source in (payload, sleep):
+        for key in ('wake_at', 'offline_to', 'state_since'):
+            value = _number(source.get(key))
+            if value is not None and value > 0:
+                return value
+    planned = _number(sleep.get('planned_wake'))
+    if planned is not None and 0 < planned <= now:
+        return planned
+    return None
 
 
 def _chatted_today(rows: tuple[Line, ...], now: float) -> bool:
@@ -462,7 +489,7 @@ def deliberate(state: SparkState, params: Params, moment: Moment, *, loops=(), s
 # ------------------------------------------------------------------ 专属早晚安
 
 def goodnight(state: SparkState, params: Params, moment: Moment, *, event: object = None) -> Decision:
-    """入睡收尾：今天没聊过、末尾已双边道别、熔断或冷落态一律静默。"""
+    """入睡收尾：近期未聊过、末尾已双边道别、熔断或冷落态一律静默。"""
     reason = absolute_gate(state, params, moment, scene=SCENE_GOODNIGHT)
     if reason:
         return _silent(reason)
@@ -470,16 +497,17 @@ def goodnight(state: SparkState, params: Params, moment: Moment, *, event: objec
     if payload.get('suppress_goodnight') is True or payload.get('bilateral_farewell') is True:
         return _silent(REASON_FAREWELL)
     rows = _rows(moment)
-    if not _chatted_today(rows, moment.now):
+    recent = _recent_rows(rows, moment.now, GOODNIGHT_RECENT_HOURS)
+    if not _chatted_recently(rows, moment.now):
         return _silent(REASON_NO_CHAT_TODAY)
-    if _farewell_at_tail(rows):
+    if _farewell_at_tail(recent):
         return _silent(REASON_FAREWELL)
-    anchor = _last_user_text(_today(rows, moment.now))
+    anchor = _last_user_text(recent)
     if not anchor:
         return _silent(REASON_NO_ANCHOR)
     candidate = Candidate(SCENE_GOODNIGHT, SCENE_GOODNIGHT, anchor,
                           _INTENT[SCENE_GOODNIGHT], 'sleep_rhythm')
-    verdict = Verdict(True, True, True, ('今日真实聊过且未道别',))
+    verdict = Verdict(True, True, True, ('近期真实聊过且未道别',))
     return Decision(True, '', SCENE_GOODNIGHT,
                     build_brief(candidate, verdict, moment, params), candidate, verdict)
 
@@ -498,7 +526,11 @@ def goodmorning(state: SparkState, params: Params, moment: Moment, *, event: obj
     if reason:
         return _silent(reason)
     rows = _rows(moment)
-    if _today(rows, moment.now):
+    wake_at = _wake_cutoff(payload, sleep, moment.now)
+    if wake_at is not None:
+        if any(r.ts >= wake_at for r in rows):
+            return _silent(REASON_TALKED_TODAY)
+    elif _today(rows, moment.now):
         return _silent(REASON_TALKED_TODAY)
     real = tuple(a.strip() for a in anchors or () if isinstance(a, str) and a.strip())
     last = _last_at(rows)

@@ -61,9 +61,9 @@ DAILY_FIELDS: tuple[str, ...] = (
     "weather_code",
 )
 
-#: 今日 + 明日（外加 1 天昨日用于温差与连续阴雨统计）。
+#: 今日 + 明日（外加过去天数用于温差与连续阴雨统计，默认至少 3 天以支持久阴骤晴）。
 FORECAST_DAYS = 2
-PAST_DAYS = 1
+PAST_DAYS = 3
 
 #: 脱敏日志用的阶段标识（不含任何外部内容）。
 _STAGE_REFRESH = "refresh"
@@ -139,6 +139,16 @@ class Runtime:
         value = _int(getattr(self._params, name, None))
         return default if value is None or value < 0 else value
 
+    def _past_days(self) -> int:
+        streak = self._param_int("overcast_streak_days", ws_params.DEFAULTS.overcast_streak_days)
+        return max(1, min(ws_forecast.MAX_PAST_DAYS, streak))
+
+    def has_location(self) -> bool:
+        """经纬度是否已配置有效数值（未配置时静默关闭联网）。"""
+        lat = _number(getattr(self._params, "latitude", None))
+        lon = _number(getattr(self._params, "longitude", None))
+        return lat is not None and lon is not None and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0
+
     def _safe(self, stage: str, action, default):
         """统一失败隔离：任何异常 → 恰 1 条脱敏 WARNING + 返回降级默认值。"""
         try:
@@ -158,12 +168,16 @@ class Runtime:
         return bool(self._safe(_STAGE_REFRESH, self._refresh, False))
 
     def _refresh(self) -> bool:
+        if not self.has_location():
+            # 未配置经纬度：静默不发网络请求、不打告警、不抛异常。
+            return False
         now = self._now()
-        latitude = self._param_number("latitude", ws_params.DEFAULTS.latitude)
-        longitude = self._param_number("longitude", ws_params.DEFAULTS.longitude)
+        latitude = _number(getattr(self._params, "latitude", None))
+        longitude = _number(getattr(self._params, "longitude", None))
         timeout = self._param_number("request_timeout_seconds",
                                      ws_params.DEFAULTS.request_timeout_seconds)
         max_bytes = self._param_int("max_response_bytes", ws_params.DEFAULTS.max_response_bytes)
+        past_days = self._past_days()
         payload = ws_net.fetch_forecast(
             latitude,
             longitude,
@@ -172,13 +186,13 @@ class Runtime:
             max_bytes=max_bytes,
             daily=DAILY_FIELDS,
             forecast_days=FORECAST_DAYS,
-            past_days=PAST_DAYS,
+            past_days=past_days,
             timezone="auto",
         )
         if not isinstance(payload, dict):
             # net 已记恰 1 条脱敏 WARNING；沿用旧缓存，不叠加日志。
             return False
-        parsed = ws_forecast.parse_forecast(payload, past_days=PAST_DAYS)
+        parsed = ws_forecast.parse_forecast(payload, past_days=past_days)
         if parsed is None:
             logger.warning("weather_sense.runtime: %s failed (error=unparsable_payload)",
                            _STAGE_REFRESH)
@@ -201,7 +215,7 @@ class Runtime:
         )
         if not isinstance(payload, dict):
             return None, False
-        parsed = ws_forecast.parse_forecast(payload, past_days=PAST_DAYS)
+        parsed = ws_forecast.parse_forecast(payload, past_days=self._past_days())
         if parsed is None:
             logger.warning("weather_sense.runtime: cached forecast unusable (error=unparsable_cache)")
             return None, False
@@ -215,9 +229,21 @@ class Runtime:
         return self._safe(_STAGE_EVALUATE, self._forecast_now, None)
 
     def _forecast_now(self):
-        if self._forecast is not None:
-            return self._forecast
         now = self._now()
+        if self._forecast is not None:
+            ttl = self._param_number("cache_ttl_seconds", ws_params.DEFAULTS.cache_ttl_seconds)
+            fetched = _number(self._fetched_at)
+            if fetched is None or now < fetched or (now - fetched) > ttl:
+                self._fresh = False
+            today_date = getattr(getattr(self._forecast, "today", None), "date", "")
+            if not self._fresh and today_date != ws_cache.day_key(now):
+                # 过期且已跨自然日：内存缓存立即失效，不再复用昨日气象事实。
+                self._forecast = None
+                self._payload = None
+                self._fetched_at = None
+                self._fresh = False
+                return None
+            return self._forecast
         parsed, fresh = self._cached_forecast(now)
         if parsed is None:
             self._fresh = False
@@ -406,6 +432,8 @@ class Runtime:
 
     def _summary(self) -> str:
         forecast = self._forecast_now()
+        if forecast is None and not self.has_location():
+            return "气象状态：未配置经纬度（请在 modsdata/weather_sense/params.yaml 中配置 latitude 与 longitude）"
         anomalies = self._evaluate() if forecast is not None else ()
         text = ws_rules.summary_text(forecast, anomalies)
         return text if isinstance(text, str) and text else "气象状态：暂无有效客观气象数据"
@@ -416,6 +444,7 @@ class Runtime:
         return state if isinstance(state, dict) else self._empty_state()
 
     def _empty_state(self) -> dict:
+        configured = self.has_location()
         return {
             "source": ws_rules.SOURCE_NAME,
             "has_data": False,
@@ -423,7 +452,11 @@ class Runtime:
             "fetched_at": None,
             "today_date": "",
             "anomaly_kinds": [],
-            "summary": "气象状态：暂无有效客观气象数据",
+            "summary": (
+                "气象状态：暂无有效客观气象数据"
+                if configured
+                else "气象状态：未配置经纬度（请在 modsdata/weather_sense/params.yaml 中配置 latitude 与 longitude）"
+            ),
             "rule_hit_pending": False,
         }
 

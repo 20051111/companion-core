@@ -577,7 +577,9 @@ def test_invalid_cc06_results_abandon_round_without_state_or_cursor_change(wired
     assert len(env.factory.calls) == 1
     assert env.mod.exposed_state() == before
     assert not env.state_path.exists()
-    assert "未提交" in env.mod._command("eval")
+    # 自动周期检查仍受 blocked_end_id 保护，避免同一批次无限重试；手动 /mood eval（force=True）忽略放弃水位。
+    assert env.mod._runtime.submit_evaluation(force=False) == "no_new"
+    assert "已提交" in env.mod._command("eval")
 
 
 def test_command_overnight_is_pure_rules_and_preserves_deep_residue(wired_mod, monkeypatch, caplog):
@@ -857,3 +859,19 @@ def test_store_rejects_forbidden_paths_and_non_json_suffix(tmp_path, caplog):
         caplog.clear()
         assert module.save_state(path, ClimateState()) is False
         assert not path.exists() and len(caplog.records) == 1
+
+
+def test_store_allows_workspace_under_data_or_memory_parent_dir(tmp_path, caplog):
+    """P0-3：工作区部署在含 data/ 或 memory/ 的父目录下时，modsdata 正常读写且仍拦截越界。"""
+    module = importlib.import_module("mods.mood_climate")
+    ws = tmp_path / "data" / "ws"
+    valid = ws / "modsdata" / "mood_climate" / "state.json"
+    saved = ClimateState(valence=62, clinginess=58, reason="聊得很开心", cursor=5, updated_at=NOW, last_eval_at=NOW)
+    caplog.clear()
+    assert module.save_state(valid, saved) is True
+    assert module.load_state(valid, ClimateParams(), NOW) == saved
+    assert caplog.records == []
+    # modsdata 内嵌套 memory/data 或 .. 越界仍被拦截。
+    for bad in (ws / "modsdata" / "mood_climate" / "memory" / "state.json",
+                ws / "modsdata" / ".." / "memory" / "state.json"):
+        assert module.save_state(bad, saved) is False

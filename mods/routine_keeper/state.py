@@ -172,7 +172,11 @@ class ReminderStore:
         return self.update(reminder_id, paused=True)
 
     def resume(self, reminder_id: str) -> Reminder:
-        return self.update(reminder_id, paused=False, ignored_count=0)
+        old = self._items[reminder_id]
+        changes: dict[str, object] = {'paused': False, 'ignored_count': 0}
+        if old.last_result == 'asked':
+            changes['last_result'] = 'sent'
+        return self.update(reminder_id, **changes)
 
     def delete(self, reminder_id: str) -> Reminder:
         items = self._items.copy()

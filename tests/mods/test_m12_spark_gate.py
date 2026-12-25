@@ -93,20 +93,20 @@ def _write_ordinary_forecast(harness) -> None:
     """把一份**普通日常天气**写进临时仓库的气象缓存（零网络；仅落 ``<tmp>/modsdata/``）。"""
     now = harness.clock.time()
     base = datetime.fromtimestamp(now).date()
-    dates = [(base + timedelta(days=offset)).isoformat() for offset in (-1, 0, 1)]
-    # 昨日 / 今日 / 明日完全一致：温差 0、体感背离 1℃、无降水、无强风、晴 —— 不触发任何异动规则。
+    dates = [(base + timedelta(days=offset)).isoformat() for offset in (-3, -2, -1, 0, 1)]
+    # 过去 3 日 / 今日 / 明日完全一致：温差 0、体感背离 1℃、无降水、无强风、晴 —— 不触发任何异动规则。
     row = (20.0, 11.0, 21.0, 11.5, 0.0, 15.0, 60.0, 0)
     payload = {
         "daily": {
             "time": dates,
-            "temperature_2m_max": [row[0]] * 3,
-            "temperature_2m_min": [row[1]] * 3,
-            "apparent_temperature_max": [row[2]] * 3,
-            "apparent_temperature_min": [row[3]] * 3,
-            "precipitation_sum": [row[4]] * 3,
-            "wind_speed_10m_max": [row[5]] * 3,
-            "relative_humidity_2m_max": [row[6]] * 3,
-            "weather_code": [row[7]] * 3,
+            "temperature_2m_max": [row[0]] * 5,
+            "temperature_2m_min": [row[1]] * 5,
+            "apparent_temperature_max": [row[2]] * 5,
+            "apparent_temperature_min": [row[3]] * 5,
+            "precipitation_sum": [row[4]] * 5,
+            "wind_speed_10m_max": [row[5]] * 5,
+            "relative_humidity_2m_max": [row[6]] * 5,
+            "weather_code": [row[7]] * 5,
         }
     }
     path = harness.root / "modsdata" / "weather_sense" / "cache" / "forecast.json"

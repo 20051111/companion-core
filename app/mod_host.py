@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import traceback
+from _thread import _local
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from copy import deepcopy
@@ -629,8 +630,18 @@ class ModHost:
                  mods_root: str | Path | None = None) -> None:
         self._root = Path(repo_root).resolve()
         # Keep the final directory link visible to _local_specs, including in the default layout.
-        self._mods_root = self._root / "mods" if mods_root is None else Path(mods_root).absolute()
-        self._explicit_mods_root = mods_root is not None
+        if mods_root is not None:
+            self._mods_root = Path(mods_root).absolute()
+            self._explicit_mods_root = True
+        else:
+            local_mods = self._root / "mods"
+            bundled_mods = Path(__file__).resolve().parent.parent / "mods"
+            if not local_mods.exists() and bundled_mods.is_dir():
+                self._mods_root = bundled_mods
+                self._explicit_mods_root = True
+            else:
+                self._mods_root = local_mods
+                self._explicit_mods_root = False
         self._config = config
         self._view = view
         self._backends = BackendRegistry(on_register=self._backend_registered)
@@ -652,8 +663,7 @@ class ModHost:
         # The worker arrives after mod loading; capability reloads keep the same daily window.
         self._settlement_backup: Callable[[], None] | None = None
         self._daily_settlement = None
-        self._delivering: set[str] = set()
-        self._depth = 0
+        self._event_local = _local()
         self._post_event_listeners: list[Callable[[str, dict], None]] = []
         self._command_state = ModCommandState(self._state_cache.lock)
         self._rule_state = ModRuleState(self._state_cache.lock)
@@ -1613,10 +1623,13 @@ class ModHost:
         if not getattr(self._config.mod_host, "admin_commands_enabled", True):
             return None
         result = self._command_state.dispatch(name, argument, is_admin=is_admin)
-        # Keep the explicit host slot free: a registered handler always wins.
-        if (result is not None or is_admin is not True or not isinstance(name, str)
-                or name != "/match" or not isinstance(argument, str)):
+        if result is not None:
+            self._refresh_states()
             return result
+        # Keep the explicit host slot free: a registered handler always wins.
+        if (is_admin is not True or not isinstance(name, str)
+                or name != "/match" or not isinstance(argument, str)):
+            return None
         try:
             view = self._current_rules()
             if view is None:
@@ -1715,14 +1728,19 @@ class ModHost:
         if not isinstance(payload, dict):
             logger.warning("mod_host: event from %s dropped (invalid payload)", _publisher_label(publisher))
             return
-        if name in self._delivering:
+        delivering = getattr(self._event_local, "delivering", None)
+        if delivering is None:
+            delivering = set()
+            self._event_local.delivering = delivering
+        depth = getattr(self._event_local, "depth", 0)
+        if name in delivering:
             logger.warning("mod_host: event %s from %s dropped (already being delivered)", _label(name), _publisher_label(publisher))
             return
-        if self._depth >= _MAX_EVENT_DEPTH:
+        if depth >= _MAX_EVENT_DEPTH:
             logger.warning("mod_host: event %s from %s dropped (nested too deeply)", _label(name), _publisher_label(publisher))
             return
-        self._delivering.add(name)
-        self._depth += 1
+        delivering.add(name)
+        self._event_local.depth = depth + 1
         try:
             self._refresh_states()
             for mod_name, module in list(self._modules.items()):
@@ -1737,8 +1755,8 @@ class ModHost:
                 except Exception:
                     logger.warning("mod_host: post-event listener failed for %s", _label(name), exc_info=True)
         finally:
-            self._depth -= 1
-            self._delivering.discard(name)
+            self._event_local.depth = depth
+            delivering.discard(name)
 
     def _refresh_after_job(self) -> None:
         """Worker completion hook; scheduled callbacks retain their original identity."""

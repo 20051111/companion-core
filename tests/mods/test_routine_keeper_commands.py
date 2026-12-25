@@ -546,3 +546,15 @@ def test_runtime_contract_is_documented():
 def test_handle_command_always_returns_text():
     for args in ("", "status", "list", "add", "fire", "simulate", "pause"):
         assert isinstance(commands.handle_command(SimpleNamespace(), args), str)
+
+
+def test_status_and_list_show_awaiting_response_state(store, real_intake):
+    """P1-6：/remind status 与 /remind list 清晰展示「等待确认是否暂停」状态。"""
+    runtime = Runtime(store=store, intake_obj=real_intake)
+    run(runtime, "add 运动 08:00 daily")
+    store.update("1", last_handled=TODAY, last_result="asked", ignored_count=2)
+
+    status_text = run(runtime, "status")
+    list_text = run(runtime, "list")
+    assert "等待确认是否暂停：1 条" in status_text
+    assert "[等待确认是否暂停]" in list_text

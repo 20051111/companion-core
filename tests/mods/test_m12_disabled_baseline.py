@@ -1,4 +1,4 @@
-"""M12 范围 1：全关闭基线（宿主开启但 9 个 Mod 全部 ``enabled: false`` / 宿主整体关闭）。
+"""M12 范围 1：全关闭基线（宿主开启但 8 个 Mod 全部 ``enabled: false`` / 宿主整体关闭）。
 
 口径（对齐 mods/AGENTS.md 与 L1 拍板的 M12 范围）：
 
@@ -101,12 +101,12 @@ def _builder(directory: Path) -> ContextBuilder:
 
 
 def test_all_mods_disabled_host_imports_nothing_and_every_port_is_empty(m12_harness, caplog):
-    """宿主开启、9 个 Mod 声明全部 ``enabled: false``：零 import、零端口输出、零日志。"""
+    """宿主开启、8 个 Mod 声明全部 ``enabled: false``：零 import、零端口输出、零日志。"""
     caplog.set_level(logging.DEBUG)
     host = m12_harness.build_host(names=(), disabled=MOD_NAMES)
     root = m12_harness.root
 
-    # 测试台真的把 9 个 Mod 放进了临时仓库、并且声明确实都是关闭态（避免空跑）。
+    # 测试台真的把 8 个 Mod 放进了临时仓库、并且声明确实都是关闭态（避免空跑）。
     for name in MOD_NAMES:
         assert (root / "mods" / name).is_dir()
         declaration = yaml.safe_load((root / "config" / "mods" / f"{name}.yaml").read_text(encoding="utf-8"))

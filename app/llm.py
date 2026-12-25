@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import threading
 import time
@@ -20,6 +21,92 @@ from app.prompts import PURIFY_JSON_SCHEMA
 logger = logging.getLogger(__name__)
 
 NON_RETRYABLE_KINDS = frozenset({"auth", "quota", "region", "not_found"})
+_DEFAULT_HTTP_TIMEOUT_SECONDS = 120.0
+_THINK_CLOSE_RE = re.compile(r"</think\s*>", re.IGNORECASE)
+_CODE_FENCE_OPEN_RE = re.compile(r"^```(?:json)?\s*\r?\n?", re.IGNORECASE)
+_CODE_FENCE_CLOSE_RE = re.compile(r"\r?\n?\s*```$")
+
+
+def parse_json_lenient(raw: str) -> Any:
+    """Clean thinking residue / Markdown code fences and parse JSON, falling back to outermost container."""
+    if not isinstance(raw, str):
+        raise ValueError("expected a JSON string")
+    text = raw
+    tail_start = 0
+    for close in _THINK_CLOSE_RE.finditer(text):
+        tail_start = close.end()
+    if tail_start:
+        text = text[tail_start:]
+    text = text.strip()
+    if text.startswith("```"):
+        stripped = _CODE_FENCE_OPEN_RE.sub("", text, count=1)
+        stripped = _CODE_FENCE_CLOSE_RE.sub("", stripped, count=1).strip()
+        text = stripped
+    try:
+        return json.loads(text)
+    except ValueError as first_exc:
+        # Try outermost {...} or [...], preferring whichever opener appears earlier.
+        pairs: list[tuple[int, int]] = []
+        for opener, closer in (("{", "}"), ("[", "]")):
+            start = text.find(opener)
+            end = text.rfind(closer)
+            if start != -1 and end > start:
+                pairs.append((start, end))
+        pairs.sort(key=lambda item: item[0])
+        for start, end in pairs:
+            try:
+                return json.loads(text[start:end + 1])
+            except ValueError:
+                pass
+        decoder = json.JSONDecoder()
+        for idx, ch in enumerate(text):
+            if ch in "{[":
+                try:
+                    value, _ = decoder.raw_decode(text, idx)
+                    return value
+                except ValueError:
+                    continue
+        raise first_exc
+
+
+def _strip_cache_control(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a shallow-copied message list with OpenRouter cache_control markers removed."""
+    cleaned: list[dict[str, Any]] = []
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            if (
+                len(content) == 1
+                and isinstance(content[0], dict)
+                and content[0].get("type") == "text"
+                and "cache_control" in content[0]
+                and isinstance(content[0].get("text"), str)
+            ):
+                cleaned.append({**msg, "content": content[0]["text"]})
+            else:
+                parts = [
+                    {k: v for k, v in part.items() if k != "cache_control"}
+                    if isinstance(part, dict) else part
+                    for part in content
+                ]
+                cleaned.append({**msg, "content": parts})
+        else:
+            cleaned.append(msg)
+    return cleaned
+
+
+def _extract_system_text(messages: Sequence[dict[str, Any]]) -> str:
+    if not messages or messages[0].get("role") != "system":
+        return ""
+    content = messages[0].get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            part.get("text", "") for part in content
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        )
+    return ""
 
 
 class LLMError(Exception):
@@ -347,6 +434,20 @@ class GeminiClient(_MainChatOptions):
     def capabilities(self) -> frozenset[str]:
         return self._capabilities
 
+    def close(self) -> None:
+        """Close the underlying SDK HTTP client if constructed; never raises."""
+        client, self._client = self._client, None
+        if client is None:
+            return
+        for target in (client, getattr(client, "_api_client", None)):
+            closer = getattr(target, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
+                break
+
     def chat(self, *, system_instruction: str, history: list[dict], user_text: str) -> str:
         return self.chat_rich(
             system_instruction=system_instruction, history=history, user_text=user_text, media=(),
@@ -403,8 +504,13 @@ class GeminiClient(_MainChatOptions):
 
                     factory = Client
                 kwargs: dict[str, Any] = {"api_key": self.api_key}
+                http_options: dict[str, Any] = {}
                 if self.endpoint:
-                    kwargs["http_options"] = {"base_url": self.endpoint}
+                    http_options["base_url"] = self.endpoint
+                if self._client_factory is None:
+                    http_options["timeout"] = int(_DEFAULT_HTTP_TIMEOUT_SECONDS * 1000)
+                if http_options:
+                    kwargs["http_options"] = http_options
                 self._client = factory(**kwargs)
 
             request = dict(
@@ -511,42 +617,67 @@ class OpenAICompatClient(_MainChatOptions):
             kwargs: dict[str, Any] = {"api_key": self.api_key}
             if self.base_url:
                 kwargs["base_url"] = self.base_url
-            self._client = factory(**kwargs)
+            if self._client_factory is None:
+                try:
+                    self._client = factory(**kwargs, timeout=_DEFAULT_HTTP_TIMEOUT_SECONDS)
+                except TypeError:
+                    self._client = factory(**kwargs)
+            else:
+                self._client = factory(**kwargs)
         return self._client
 
+    def close(self) -> None:
+        """Close the underlying OpenAI/httpx client if constructed; never raises."""
+        client, self._client = self._client, None
+        if client is None:
+            return
+        closer = getattr(client, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
+
     def _thinking_kwargs(self) -> dict[str, Any]:
-        if self._adaptive_thinking_low:
-            # A-21 downgraded form: low effort only, no explicit thinking-off field.
-            return {"reasoning_effort": "low"}
         effort = self._effective_effort()
         if effort is None:
+            if self._adaptive_thinking_low:
+                # A-21 downgraded form: low effort only, no explicit thinking-off field.
+                return {"reasoning_effort": "low"}
             if self.thinking_effort is not None:
                 return {"reasoning_effort": self.thinking_effort}
             if not self.disable_thinking_kwargs:
                 return {}
-        elif effort != "none":
-            return {"reasoning_effort": effort}
-        return {"reasoning_effort": "none", "extra_body": {"thinking": {"type": "disabled"}}}
+            return {"reasoning_effort": "none", "extra_body": {"thinking": {"type": "disabled"}}}
+        if effort == "none":
+            if self._adaptive_thinking_low:
+                # Sticky floor: once endpoint rejects none/disabled, never send none again.
+                return {"reasoning_effort": "low"}
+            return {"reasoning_effort": "none", "extra_body": {"thinking": {"type": "disabled"}}}
+        return {"reasoning_effort": effort}
 
     def _adaptive_thinking_fallback_allowed(self) -> bool:
-        """Background-only gate for the A-21 one-shot retry.
+        """Gate for the one-shot sticky downgrade to ``reasoning_effort=low``.
 
-        True only when this client is an unconfigured worker channel (``disable_thinking_kwargs``)
-        whose request actually carried ``reasoning_effort=none`` + thinking disabled. Main-chat
-        clients are bound via ``configure_main_chat`` and are never downgraded.
+        True whenever the current request attempted to disable thinking (``effort == "none"``,
+        including K-03 ``thinking_override="none"``, or a background worker with
+        ``disable_thinking_kwargs=True`` and no explicit tier) and has not already downgraded.
         """
-        if not self.disable_thinking_kwargs or self._adaptive_thinking_low:
+        if self._adaptive_thinking_low:
             return False
-        if self._main_chat_effort is not None or self.thinking_effort is not None:
-            return False
-        return self._effective_effort() is None
+        effort = self._effective_effort()
+        if effort == "none":
+            return True
+        if effort is None and self.disable_thinking_kwargs and self.thinking_effort is None:
+            return True
+        return False
 
     def _web_search_kwargs(self) -> dict[str, Any]:
         """Return the web-search keyword only when web search is on; nothing otherwise.
 
         Two wire forms are supported (selected by ``web_search_form``):
 
-        * ``web_search_options`` (default, measured working on the openai-relay relay):
+        * ``web_search_options`` (default, measured working on OpenAI-compatible relays):
           ``{"web_search_options": {}}``.
         * ``openai_tools``: the OpenAI-compatible server-side search tool,
           ``{"tools": [{"type": "web_search"}]}``.
@@ -733,9 +864,11 @@ class OpenAICompatClient(_MainChatOptions):
     def build_messages(
         self, *, system_instruction: str, history: list[dict], user_text: str,
     ) -> list[dict[str, Any]]:
-        """Plain-text message list for the tool-calling path (no media, no cache breakpoints)."""
+        """Plain-text message list for the tool-calling path, honoring main-chat prompt cache."""
+        cache_mode = self._prompt_cache if self._main_chat_effort is not None else "none"
         return self._build_messages(
-            system_instruction, history, user_text, (), cache_breakpoints=False,
+            system_instruction, history, user_text, (),
+            cache_breakpoints=cache_mode in ("openrouter", "both"),
         )
 
     def complete(
@@ -747,28 +880,57 @@ class OpenAICompatClient(_MainChatOptions):
         raw JSON string the model produced). An endpoint that ignores ``tools`` simply returns an
         empty list, which the caller treats as "this model cannot call tools".
         """
-        sdk = self._get_client()
-        options: dict[str, Any] = {}
-        remaining = _remaining_chat_seconds()
-        if remaining is not None:
-            if hasattr(sdk, "with_options"):
-                sdk = sdk.with_options(max_retries=0)
-            options["timeout"] = remaining
-        kwargs: dict[str, Any] = {}
-        extra_body: dict[str, Any] = {}
-        for part in (self._thinking_kwargs(), options):
-            for key, value in part.items():
-                if key == "extra_body" and isinstance(value, dict):
-                    extra_body.update(value)
-                else:
-                    kwargs[key] = value
-        if extra_body:
-            kwargs["extra_body"] = extra_body
-        if tools:
-            kwargs["tools"] = tools
-            kwargs["tool_choice"] = "auto"
+        self._last_reasoning_seen = False
+        cache_mode = self._prompt_cache if self._main_chat_effort is not None else "none"
+        sys_text = _extract_system_text(messages)
+
+        def invoke(mode: str, req_messages: list[dict[str, Any]]) -> Any:
+            sdk = self._get_client()
+            options: dict[str, Any] = {}
+            remaining = _remaining_chat_seconds()
+            if remaining is not None:
+                if hasattr(sdk, "with_options"):
+                    sdk = sdk.with_options(max_retries=0)
+                options["timeout"] = remaining
+            kwargs: dict[str, Any] = {}
+            extra_body: dict[str, Any] = {}
+            for part in (self._thinking_kwargs(), options):
+                for key, value in part.items():
+                    if key == "extra_body" and isinstance(value, dict):
+                        extra_body.update(value)
+                    else:
+                        kwargs[key] = value
+            if mode in ("key", "both"):
+                digest = hashlib.sha256(sys_text.encode("utf-8", errors="replace")).hexdigest()[:16]
+                extra_body["prompt_cache_key"] = f"companion-{digest}"
+            if extra_body:
+                kwargs["extra_body"] = extra_body
+            if tools:
+                kwargs["tools"] = tools
+                kwargs["tool_choice"] = "auto"
+            return sdk.chat.completions.create(model=self.model, messages=req_messages, **kwargs)
+
         try:
-            response = sdk.chat.completions.create(model=self.model, messages=messages, **kwargs)
+            active_messages = messages
+            active_mode = cache_mode
+            for _ in range(3):
+                try:
+                    response = invoke(active_mode, active_messages)
+                    break
+                except Exception as exc:
+                    if _is_adaptive_thinking_rejection(exc) and self._adaptive_thinking_fallback_allowed():
+                        logger.warning(
+                            "Endpoint requires adaptive thinking; retrying once with reasoning_effort=low"
+                        )
+                        self._adaptive_thinking_low = True
+                        continue
+                    if active_mode != "none" and _is_bad_request(exc):
+                        logger.warning("Prompt cache mode %s rejected by endpoint; disabling", active_mode)
+                        self._prompt_cache = "none"
+                        active_mode = "none"
+                        active_messages = _strip_cache_control(active_messages)
+                        continue
+                    raise
         except LLMError:
             raise
         except Exception as exc:
@@ -782,7 +944,10 @@ class OpenAICompatClient(_MainChatOptions):
         message = getattr(choices[0], "message", None) if choices else None
         if message is None:
             return "", []
-        self._note_reasoning(getattr(message, "reasoning_content", None))
+        reasoning = getattr(message, "reasoning_content", None)
+        self._note_reasoning(reasoning)
+        if self._reasoning_debug and reasoning:
+            logger.debug("OpenAI reasoning_content: %s", reasoning)
         content = getattr(message, "content", None)
         text = content if isinstance(content, str) else ""
         calls: list[dict[str, str]] = []
@@ -860,7 +1025,7 @@ class _StructuredBackgroundClient(OpenAICompatClient):
         )
         raw = super().chat(system_instruction=system_instruction, history=history, user_text=user_text)
         try:
-            payload = json.loads(raw)
+            payload = parse_json_lenient(raw)
         except ValueError as exc:
             raise LLMError("background task returned invalid JSON", kind="bad_output") from exc
         value = payload.get(self._result_key) if isinstance(payload, dict) else None

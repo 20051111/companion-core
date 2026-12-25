@@ -31,7 +31,7 @@ from mods.weather_sense import params as ws_params
 NOW = 1_800_000_000
 PACKAGE = Path(__file__).resolve().parents[1] / "mods" / "weather_sense"
 BASE_URL = "https://api.open-meteo.com:443/v1/forecast"
-ALLOWED_URL = BASE_URL + "?latitude=39.90&longitude=116.40&timezone=auto&forecast_days=2&past_days=1"
+ALLOWED_URL = BASE_URL + "?latitude=39.9&longitude=116.4&timezone=auto&forecast_days=2&past_days=1"
 
 
 # --------------------------------------------------------------------------- 夹具与假实现
@@ -209,12 +209,12 @@ def test_white_listed_urls_are_accepted(url):
     ("https://user:pass@api.open-meteo.com/v1/forecast", "credentials"),
     ("https://user@api.open-meteo.com/v1/forecast", "credentials"),
     (BASE_URL + "#fragment", "forbidden_char"),
-    (BASE_URL + "?latitude=39.90\n", "forbidden_char"),
+    (BASE_URL + "?latitude=39.9\n", "forbidden_char"),
     (BASE_URL + "?latitude=\x00", "forbidden_char"),
-    (BASE_URL + "?latitude=39.90\x7f", "forbidden_char"),
+    (BASE_URL + "?latitude=39.9\x7f", "forbidden_char"),
     (" " + BASE_URL, "forbidden_char"),
     (BASE_URL + "?apikey=secret", "query_key"),
-    (BASE_URL + "?latitude=39.90;drop", "query_value"),
+    (BASE_URL + "?latitude=39.9;drop", "query_value"),
     (BASE_URL + "?latitude", "query"),
 ])
 def test_urls_outside_the_white_list_are_rejected(url, category):
@@ -275,8 +275,8 @@ def test_build_forecast_url_stays_inside_the_white_list():
     parts = urllib.parse.urlsplit(url)
     assert (parts.scheme, parts.netloc, parts.path) == ("https", "api.open-meteo.com:443", "/v1/forecast")
     query = dict(urllib.parse.parse_qsl(parts.query))
-    assert query["latitude"] == "39.90"
-    assert query["longitude"] == "116.40"
+    assert query["latitude"] == "39.9"
+    assert query["longitude"] == "116.4"
     assert query["daily"] == "temperature_2m_max,precipitation_sum"
     assert query["forecast_days"] == "2"
     assert query["past_days"] == "1"
@@ -526,10 +526,11 @@ def test_missing_params_file_writes_an_annotated_template(params_logs, tmp_path)
     path = tmp_path / "modsdata" / "weather_sense" / "params.yaml"
     loaded = ws_params.load_params(path)
     assert loaded == ws_params.DEFAULTS
+    assert loaded.latitude is None and loaded.longitude is None
     assert path.is_file()
     text = path.read_text(encoding="utf-8")
     assert text.lstrip().startswith("#")
-    assert "纬度" in text and "默认 39.90" in text
+    assert "纬度" in text and "默认 未配置" in text
     names = [field.name for field in fields(ws_params.Params)]
     for name in names:
         assert name in text
@@ -1707,35 +1708,36 @@ def _quiet_row(date, **overrides):
 
 
 def _rows(kind):
-    """构造能稳定触发指定异动的三天客观气象（昨 / 今 / 明）。"""
+    """构造能稳定触发指定异动的五天客观气象（过去 3 日 / 今日 / 明日，匹配默认 past_days=3）。"""
+    head = [_quiet_row("2026-12-14"), _quiet_row("2026-12-15")]
     if kind == "ordinary":
-        return [_quiet_row("2026-12-16"), _quiet_row("2026-12-17"), _quiet_row("2026-12-18")]
+        return head + [_quiet_row("2026-12-16"), _quiet_row("2026-12-17"), _quiet_row("2026-12-18")]
     if kind == "cliff_drop":
-        return [
+        return head + [
             _quiet_row("2026-12-16", tmax=30.0, tmin=18.0, amax=30.5, amin=18.5),
             _quiet_row("2026-12-17", tmax=18.0, tmin=9.0, amax=18.5, amin=9.5),
             _quiet_row("2026-12-18"),
         ]
     if kind == "cliff_rise":
-        return [
+        return head + [
             _quiet_row("2026-12-16", tmax=8.0, tmin=0.0, amax=8.5, amin=0.5),
             _quiet_row("2026-12-17", tmax=20.0, tmin=11.0, amax=21.0, amin=11.5),
             _quiet_row("2026-12-18"),
         ]
     if kind == "feels_gap":
-        return [
+        return head + [
             _quiet_row("2026-12-16"),
             _quiet_row("2026-12-17", amax=28.0, amin=16.0),
             _quiet_row("2026-12-18"),
         ]
     if kind == "severe":
-        return [
+        return head + [
             _quiet_row("2026-12-16"),
             _quiet_row("2026-12-17", code=95, precip=40.0, wind=45.0),
             _quiet_row("2026-12-18"),
         ]
     if kind == "cliff_drop_and_severe":
-        return [
+        return head + [
             _quiet_row("2026-12-16", tmax=30.0, tmin=18.0, amax=30.5, amin=18.5),
             _quiet_row("2026-12-17", tmax=18.0, tmin=9.0, amax=18.5, amin=9.5,
                        code=95, precip=40.0, wind=45.0),
@@ -1772,11 +1774,14 @@ def _opener_for(rows):
     return PayloadOpener(rows)
 
 
+_TEST_PARAMS = replace(ws_params.DEFAULTS, latitude=39.90, longitude=116.40)
+
+
 def _install(monkeypatch, tmp_path, *, opener=None, clock=None, params=None, data_dir=None):
     """直接装一个可注入的运行态引擎（等价于 on_process_start 成功后的状态）。"""
     runtime = ws_runtime.Runtime(
         data_dir if data_dir is not None else _data_dir(tmp_path),
-        params if params is not None else ws_params.DEFAULTS,
+        params if params is not None else _TEST_PARAMS,
         clock=clock if clock is not None else Clock(),
         opener=opener,
     )
@@ -2095,6 +2100,9 @@ def test_passive_block_can_be_injected_again_on_the_next_day(mod, mod_logs, tmp_
     assert ws.dynamic_blocks(Turn(now=int(clock.now))) == ()
 
     clock.advance(2 * 86400)
+    # 跨日未刷新前旧内存缓存应失效（P1-2）；次日刷新后同标签可再次注入
+    assert ws.dynamic_blocks(Turn(now=int(clock.now))) == ()
+    _tick(tmp_path)
     again = ws.dynamic_blocks(Turn(now=int(clock.now)))
     assert len(again) == 1
     assert again[0] == first[0]
@@ -2539,3 +2547,103 @@ def test_vocab_module_has_no_runtime_imports_and_no_side_effects():
                if isinstance(node, (ast.Import, ast.ImportFrom))
                and not (isinstance(node, ast.ImportFrom) and node.module == "__future__")]
     assert imports == []
+
+
+# --------------------------------------------------------------------------- ⑪ v0.3.1 回归补强
+
+
+def test_cache_allows_workspace_under_data_parent_dir(tmp_path, cache_logs):
+    """P0-3：工作区位于 tmp_path/data/ws 下时，forecast 与 cooldown 均可正常落盘。"""
+    data_dir = tmp_path / "data" / "ws" / "modsdata" / "weather_sense"
+    assert ws_cache.save_forecast(data_dir, {"daily": {}}, now=NOW) is True
+    assert ws_cache.load_forecast(data_dir, now=NOW) == ({"daily": {}}, True)
+    entries = {"heavy_rain": {"last_sent_at": NOW, "last_spark_at": 0.0, "mentioned_day": "2026-12-17"}}
+    assert ws_cache.save_cooldown(data_dir, entries) is True
+    assert ws_cache.load_cooldown(data_dir) == entries
+    assert _warnings(cache_logs) == []
+
+
+def test_default_none_coordinates_stay_silent_without_network(mod, mod_logs, tmp_path, monkeypatch):
+    """决策 3=A：默认经纬度为 None 时静默不发网络请求、不注入天气块、不抛异常，且 /weather status 清晰提示。"""
+    opener = _opener_for(_rows("severe"))
+    _install(monkeypatch, tmp_path, opener=opener, clock=Clock(), params=ws_params.DEFAULTS)
+
+    assert ws_params.DEFAULTS.latitude is None and ws_params.DEFAULTS.longitude is None
+    _tick(tmp_path)
+    assert opener.calls == []
+    assert ws.dynamic_blocks(Turn()) == ()
+    assert _warnings(mod_logs) == []
+
+    registrar = FakeCommandRegistrar()
+    ws.bind_commands(registrar)
+    handler = registrar.calls[0][1]
+    status = handler("status")
+    assert "modsdata/weather_sense/params.yaml" in status
+    assert "未配置经纬度" in status
+    refresh_reply = handler("refresh")
+    assert "未配置经纬度" in refresh_reply
+    assert opener.calls == []
+
+
+def test_clearing_rule_works_with_default_past_days_and_dynamic_streak(mod, mod_logs, tmp_path, monkeypatch):
+    """P1-2：规则 ④ 久阴骤晴在默认配置（不 monkeypatch PAST_DAYS）下即可直接命中，并随 overcast_streak_days 动态调整 past_days。"""
+    opener = _opener_for(_clearing_rows())
+    _install(monkeypatch, tmp_path, opener=opener, clock=Clock())
+    _tick(tmp_path)
+    assert len(opener.calls) == 1
+    query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(opener.calls[0][0].full_url).query))
+    assert query["past_days"] == "3"
+    assert "clearing" in ws.exposed_state()["anomaly_kinds"]
+
+    # 自定义 overcast_streak_days=5 → 请求 past_days=5
+    opener5 = _opener_for(_clearing_rows())
+    params5 = replace(_TEST_PARAMS, overcast_streak_days=5)
+    _install(monkeypatch, tmp_path, opener=opener5, clock=Clock(), params=params5,
+             data_dir=tmp_path / "modsdata5" / "weather_sense")
+    _tick(tmp_path)
+    query5 = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(opener5.calls[0][0].full_url).query))
+    assert query5["past_days"] == "5"
+
+
+def test_memory_cache_expires_on_ttl_and_invalidates_across_day(mod, mod_logs, tmp_path, monkeypatch):
+    """P1-2：_forecast_now() 校验 TTL（同日过期标 _fresh=False）与跨自然日（直接失效返 None）。"""
+    clock = Clock(time.mktime((2026, 12, 17, 10, 0, 0, 0, 0, -1)))
+    opener = _opener_for(_rows("severe"))
+    runtime = _install(monkeypatch, tmp_path, opener=opener, clock=clock)
+    assert runtime.refresh() is True
+    assert runtime.exposed()["cache_fresh"] is True
+
+    # 同日超过 TTL（900s）：保留当日事实但标 cache_fresh=False
+    clock.advance(1200)
+    state_stale = runtime.exposed()
+    assert state_stale["has_data"] is True
+    assert state_stale["cache_fresh"] is False
+
+    # 跨到次日：内存缓存直接失效，返回 None / 无数据
+    clock.advance(86400)
+    assert runtime.forecast() is None
+    assert runtime.exposed()["has_data"] is False
+    assert ws.dynamic_blocks(Turn()) == ()
+
+
+def test_build_ssl_context_falls_back_to_certifi(monkeypatch):
+    """P1-2：系统默认 verify paths 均为空时自动回退到 certifi CA 证书。"""
+    import ssl as _ssl
+
+    captured = {}
+
+    class _Paths:
+        cafile = None
+        capath = None
+
+    monkeypatch.setattr(_ssl, "get_default_verify_paths", lambda: _Paths())
+    real_ctx = _ssl.create_default_context()
+
+    def fake_ctx(*, cafile=None):
+        captured["cafile"] = cafile
+        return real_ctx
+
+    monkeypatch.setattr(_ssl, "create_default_context", fake_ctx)
+    ctx = ws_net._build_ssl_context()
+    assert ctx is real_ctx
+    assert captured.get("cafile") is not None
