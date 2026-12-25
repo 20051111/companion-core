@@ -1,6 +1,7 @@
 # Companion-Core 架构设计与演进记录
 
 > **v0.3.1 架构演进注记（请先读）**：本文正文保留了 v0.1 → v0.3 演进期间的完整工程设计细节，以下核心变化以当前 **v0.3.1** 实装代码为准：
+> 0. **内核设计冻结（2026-12-25 用户拍板）**：`v0.3.1` 内核设计已正式冻结，除 Bug 修复与稳定性维护外不再变动内核设计或新增内核机制。
 > 1. **主对话 Thinking 与 B6 防泄露护栏**：主对话已从「强制关闭思考」演进为由 `models.main_chat_thinking_effort` 驱动的可控 Thinking（`none` / `low` / `medium` / `high`，配合自适应免思考降级与流式打断止损）；非 `none` 时代码强制启用四层防泄露护栏（`<bubble>` 白名单 + `|||` 回退、隔离 `reasoning_content`、`</think>` 硬截断、发送侧元叙事熔断）。后台 Worker 默认仍显式关闭思考，并新增 `background_thinking_effort` 适配拒绝关闭思考的模型。
 > 2. **Embedding 与提纯后端双轨**：本地默认 Embedding 已升级为 `Qwen/Qwen3-Embedding-0.6B`（1024 维），并新增远程 `openai_api` 双轨及维度锁 + Re-embed 工具（`app/reembed.py`）；记忆提纯、近况摘要与 C7 v8 三项分流现对 `openai`（BYOK）与 `agy_cli` 双后端等价生效。
 > 3. **桌面 / Web 前端分离**：Web / PWA 与玻璃盒前端已拆入独立闭源仓库 `companion-core-client`，本仓库仅保留纯 Python 开源引擎库（经 `app/bootstrap.py::build_runtime` 对外提供运行时装配），**不含** `web/` 与 `app/web_server.py`。
