@@ -13,11 +13,12 @@
 | LLBot | **从本机整目录拷贝**（`llbot/`，含内置 Node 26 + 已装插件 + Auth Token + 登录态） |
 | 端口 | `3001`（OneBot 正向 WS，仅 `127.0.0.1`）、`3080`（LLBot WebUI，仅本机）——都不对外 |
 
-## 1. 部署包怎么来的（本机已执行，服务器不用做）
+## 1. 准备部署材料（本机准备，服务器拉代码）
+
+**代码一律通过 `git clone` 获取（见 §5.2，不要用 `git archive` 打包 zip）**；仅需从本机安全拷贝被 `.gitignore` 忽略的数据与协议端文件：
 
 ```powershell
-# 在仓库根目录
-git archive -o companion-code.zip HEAD            # 主仓库代码（不含被 .gitignore 的东西）
+# 仅压缩本地协议端与个人数据（不包含主仓库代码）
 Compress-Archive -Path llbot -DestinationPath llbot.zip   # LLBot 协议端（~140 MB，含登录态）
 # 另外手动带上：config.yaml、memory\（SOUL.md / USER.md / raw_logs.jsonl / archive\）、data\episodic.db
 ```
@@ -26,14 +27,14 @@ Compress-Archive -Path llbot -DestinationPath llbot.zip   # LLBot 协议端（~1
 
 ## 2. 服务器上执行（按顺序）
 
-部署包 `companion-deploy-<日期>.zip` 已包含代码 + `llbot/` + `memory/` + `data/` + `config.yaml`（**不含** `.venv`，服务器用 uv 重建）。先核对 `.sha256`：
+下文以 `E:\qqbot` 为例；全部脚本使用 `$PSScriptRoot` 相对解析，不依赖盘符。如部署在 Linux / Docker 容器环境，请同时设置环境变量 **`TZ=Asia/Shanghai`**（或对应目标时区）以保证系统日志与时间戳与 `config.yaml` 的 `timezone` 一致：
 
 ```powershell
-Get-FileHash E:\qqbot\companion-deploy-20261208.zip -Algorithm SHA256   # 与 .sha256 文件对比
-
-# 1) 解压（目标目录任意，下文以 E:\qqbot 为例；脚本全部用 $PSScriptRoot 相对解析，不依赖盘符）
-Expand-Archive E:\qqbot\companion-deploy-20261208.zip -DestinationPath E:\qqbot
-cd E:\qqbot          # 应看到 app/ tests/ deploy/ llbot/ memory/ data/ config.yaml README.md ARCHITECTURE.md ...
+# 1) 克隆主仓库并迁入本地数据（config.yaml / memory\ / data\ / llbot\）
+git clone https://github.com/20051111/companion-core E:\qqbot
+cd E:\qqbot
+# 解压 llbot.zip，并放入从本机拷贝的 config.yaml、memory\、data\episodic.db
+# 确认目录内有 app/ tests/ deploy/ llbot/ memory/ data/ config.yaml README.md ...
 
 # 2) 装依赖（uv 路径按服务器实际位置调整）
 uv venv .venv --python 3.12
@@ -58,7 +59,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deploy\windows\memory_backup
 # 7) 注册并启动计划任务（CompanionQQBot + CompanionLLBot，见 §3）
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy\windows\install.ps1
 
-# 8) 验收：大号给小号发 /stats → 应回三项
+# 8) 验收：大号给小号发 /stats → 应回状态统计
 ```
 
 ## 3. 计划任务说明
@@ -144,11 +145,12 @@ zip 里没有 `.git`，后续对齐时本地改动在 `git status` 里是未跟�
 | 小号被风控 | LLBot 官方口径：解除限制后重新登录；**勿与大号同 IP/设备** |
 | WebUI 403「Token 校验失败」 | 哈希算错或锁了，等 1 小时 |
 
-## 7. 提纯后端 agy CLI（neon）部署前自检
+## 7. 提纯后端配置与自检（支持 `openai` BYOK 与 `agy_cli` 双选）
 
-v0.2 B1.6 起提纯（换页时的记忆提炼）**只走 Antigravity CLI（`agy`）上的 `gemini-4-neon-medium`**，不做双模型回退：网络不通就攒着（`memory\archive\*.json` 标 `pending`），联通后由 `/purify` 或后台定时器一口气补齐。
+v0.3.1 起，记忆提纯、近况摘要与 C7 v8 三项分流均支持 **`openai`（OpenAI 兼容 API / BYOK）** 与 **`agy_cli`（Antigravity CLI）** 两种后端二选一（不做隐式双后端自动切换；网络异常时归档原文自动标 `pending` 落盘，恢复后由 `/purify` 或后台定时器补齐）：
 
-**启用前必须全绿**（在服务器仓库根、以**运行网关的同一账号**执行）：
+- **纯 API Key（BYOK，`purify_backend.kind: openai`）**：直接参考根目录 `config.byok.example.yaml`，无需安装 `agy.exe`、无需运行下方自检脚本；后台凭据默认继承主对话槽位（也可通过 `background_api` 单独指定）。
+- **选用 `agy_cli` 后端时，启用前必须全绿**（在服务器仓库根、以**运行网关的同一账号**执行）：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy\windows\agy_deploy_check.ps1

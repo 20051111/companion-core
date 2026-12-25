@@ -4,25 +4,25 @@ REM 双击本文件即可进入聊天窗口；输入 /exit 退出。
 cd /d "%~dp0"
 if not exist ".venv\Scripts\python.exe" (
     echo [错误] 找不到 .venv\Scripts\python.exe
-    echo 请确认本文件位于项目根目录，且 .venv 未被移动。
+    echo 请确认本文件位于项目根目录，且已使用 uv 创建 .venv 虚拟环境。
     pause
     exit /b 1
 )
 if not exist "config.yaml" (
     echo [错误] 找不到 config.yaml
-    echo 请先执行: copy config.example.yaml config.yaml 并填入 API Key 与模型名。
+    echo 推荐 BYOK 快速起步: copy config.byok.example.yaml config.yaml
+    echo 如需全量参数模板:   copy config.example.yaml config.yaml
+    echo 复制后请在 config.yaml 中填入 API Key 与主对话模型名。
     pause
     exit /b 1
 )
 if not exist "memory\SOUL.md" (
-    echo [错误] 找不到 memory\SOUL.md（人设文件）
-    pause
-    exit /b 1
+    echo [提示] 未在默认目录找到 memory\SOUL.md（若已在 config.yaml 自定义 paths.memory_dir 可忽略）。
+    echo        使用默认目录时，可从 templates\SOUL.example.md 复制到 memory\SOUL.md 并删除顶部注释块。
 )
 if not exist "memory\USER.md" (
-    echo [错误] 找不到 memory\USER.md（用户档案）
-    pause
-    exit /b 1
+    echo [提示] 未在默认目录找到 memory\USER.md（若已在 config.yaml 自定义 paths.memory_dir 可忽略）。
+    echo        使用默认目录时，可从 templates\USER.example.md 复制到 memory\USER.md 并删除顶部注释块。
 )
 echo 正在启动 Companion-Core ... 输入 /stats 查看状态，/exit 退出。
 echo.

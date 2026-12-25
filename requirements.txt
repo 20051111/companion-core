@@ -3,30 +3,31 @@
 #   uv venv .venv --python 3.12
 #   uv pip install -r requirements.txt --python .venv/Scripts/python.exe
 
-# 主对话：Gemini 4 Hydrogen（官方 google-genai SDK）
+# 主对话：Google 原生 google-genai SDK（默认支持多模态输入）
 google-genai>=1.0.0
 
-# 后台 Worker（GLM-5.4 / MiniMax-M4）走 OpenAI 兼容 HTTP 端点
+# OpenAI 兼容主对话、后台 Worker（提纯 / 近况摘要 / Mod 后台任务 / 远程 Embedding）与 HTTP/TLS
 openai>=1.40.0
 httpx>=0.27.0
+certifi>=2024.0.0
 
 # 配置与本地计算
 PyYAML>=6.0
 numpy>=1.26
 
-# 时区数据（D11：stdlib zoneinfo 在 Windows 上需此包才能解析 IANA 名，如 Asia/Shanghai）
+# 时区数据（stdlib zoneinfo 在 Windows 上需此包才能解析 IANA 名，如 Asia/Shanghai）
 tzdata>=2024.1
 
-# 本地 Embedding：BAAI/bge-m3（CPU）
+# 本地 CPU Embedding：默认 Qwen/Qwen3-Embedding-0.6B（也可配置切换至远程 openai_api 后端）
 fastembed>=0.4.0
 
 # 窗口 Token 阈值本地估算（离线，仅用于 35k/15k 切块判断）
 tiktoken>=0.7.0
 
-# QQ 网关（S5.25）：LLBot OneBot v11 正向 WebSocket 客户端（已是 google-genai 的传递依赖，显式声明）
+# QQ 网关：OneBot v11 正向 WebSocket 客户端（兼容 LLBot / NapCat / Lagrange）
 websockets>=13,<18
 
-# C1 本地音频时长元数据（PyAV，惰性加载）
+# 多模态音频解码与时长元数据（PyAV，惰性加载）
 av>=14.0.0
 
 # 测试

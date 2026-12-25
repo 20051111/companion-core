@@ -6,8 +6,8 @@
 #
 # 与 config.example.yaml 的差异：
 #   * purify_backend.kind / mod_backend.kind 显式写 openai（后台全链路走 OpenAI 兼容通道，不启动 agy 子进程）
-#   * C7 记忆双轨需要 agy CLI；纯 API Key（BYOK）环境下 C7 保持关闭
-#   * 路径指向独立的相对工作目录，避免污染生产 memory/ 与 data/episodic.db
+#   * C7 v8 三项分流对 openai 与 agy_cli 双后端等价生效；本模板默认关闭保最小起步，按需开启
+#   * 路径直接对齐标准目录（memory / data/episodic.db / modsdata），与 启动聊天.bat 开箱零冲突
 #
 # 想改用 OpenAI 兼容主对话（任意 /chat/completions 中转）：
 #   * models.main_chat_protocol: openai
@@ -16,10 +16,10 @@
 #   * 后台槽位默认继承主对话槽位，通常无需再填 background_api
 # =====================================================================
 
-# ---------- 路径（独立工作目录，避免污染生产数据） ----------
+# ---------- 路径（标准目录，与 启动聊天.bat 开箱一致） ----------
 paths:
-  memory_dir: byok_workspace/memory        # SOUL.md / USER.md / raw_logs.jsonl
-  db_path: byok_workspace/data/episodic.db # SQLite 单文件库
+  memory_dir: memory            # SOUL.md / USER.md / raw_logs.jsonl 所在目录
+  db_path: data/episodic.db     # SQLite 单文件库
 
 # ---------- 密钥（只填这一处） ----------
 api_keys:
@@ -40,9 +40,11 @@ models:
   fast_worker_a_effort: medium  # agy 通道口径保留；openai 后端不使用
   fast_worker_b: ""
   main_chat_protocol: google    # google（默认，原生 SDK）| openai（任意 OpenAI 兼容 /chat/completions）
-  disable_thinking_kwargs: true # 后台 Worker 必须显式关闭思考
+  disable_thinking_kwargs: true # 后台 Worker 默认显式关闭思考；严格服务商拒绝未知字段时改 false
   embedding: Qwen/Qwen3-Embedding-0.6B # 本地 fastembed 使用的模型
-  main_chat_thinking_effort: low # 主对话 Thinking 档位：none | low | medium | high（护栏随档位联动）
+  main_chat_thinking_effort: low # 主对话 Thinking 档位：none | low | medium | high（非 none 时 B6 四层防泄露护栏强制生效）
+  main_chat_web_search: false   # K-06 主对话工具调用式联网（仅 openai 协议生效；需配环境变量 COMPANION_SEARCH_PROVIDER 与 COMPANION_SEARCH_API_KEY）
+  background_thinking_effort: none # 仅后台 Worker 思考档位：none（默认显式关闭）| low | medium | high（适配物理上拒绝关闭思考的模型）
 
 # ---------- 活跃窗口与换页阈值 ----------
 window:
@@ -96,7 +98,7 @@ pager:
 purify_backend:
   kind: openai                  # OpenAI 兼容 HTTP 通道
   command: agy                  # 仅 agy_cli 通道使用；openai 通道不会调用（保留非空以满足 Schema）
-  workdir: byok_workspace/agy_workdir
+  workdir: data/agy_workdir
   timeout_seconds: 330
   print_timeout: "5m"
   max_attempts: 3
@@ -137,21 +139,21 @@ mod_backend:
 mod_host:
   enabled: false
   config_dir: config/mods
-  data_dir: byok_workspace/modsdata
+  data_dir: modsdata
   gate_enabled: false
   inject_enabled: false
 
 # ---------- C7 记忆双轨 ----------
-# C7 记忆双轨需要 agy CLI；纯 API Key（BYOK）环境下 C7 保持关闭。
+# C7 v8 三项分流（hard_fact / profile / episode）对 openai 与 agy_cli 双后端等价生效；
+# 本模板默认关闭以保持最小起步，需要硬事实提取与画像增量日结时可设为 true。
 c7_enabled: false
 c7e_enabled: false
 
 # ---------- 可选：后台槽位与远程 Embedding ----------
 # 留空即继承主对话槽位 / 使用本地 fastembed，通常无需填写。
-# 切到远程 Embedding：把 embedding_backend.kind 改为 openai_api 并填 endpoint / api_key / model，
-# 之后必须先停止使用该库的进程，再执行独立工具 python -m app.reembed --config config.yaml
-# （可先加 --dry-run 预览条数）重算全部向量，否则维度锁会给出可读错误。
-# 注意：Re-embed 不是 CLI 斜杠命令，cli_chat 内没有 /reembed。
+# 切到远程 Embedding：把 embedding_backend.kind 改为 openai_api 并填 endpoint / api_key / model；
+# 启动前若维度锁不匹配，必须先停止使用该库的进程并离线执行 python -m app.reembed --config config.yaml
+# （可先加 --dry-run 预览条数）重算全部向量。运行中终端 CLI 亦支持 /reembed [dry]（仅 CLI 可用）。
 # background_api:
 #   api_key: ""
 #   endpoint: ""

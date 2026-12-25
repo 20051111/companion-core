@@ -15,7 +15,7 @@
     · 一次性事实 / 近期计划 / 情绪状态 → 走 `events` 通道与 <recent_sessions> / <mood_momentum> 动态区。
     · 任何密钥、账号、联系方式、精确住址 → **一律不写**。
 
-  写权限口径（AGENTS.md §4.5）：
+  程序写权限约定：
     · 当前版本 USER.md 由**用户手写**，程序只读它拼进 system_instruction。
     · 若将来由程序自动维护，**只允许按结构化区块（[Hard_Constraints] / [Shared_Glossary] / [Current_Context]）
       确定性追加或更新**，**严禁 LLM 全文覆写**；程序自动修改前必须在 memory/ 内执行 git commit。

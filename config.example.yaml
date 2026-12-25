@@ -4,10 +4,10 @@
 # config.yaml 已被 .gitignore 忽略，严禁提交入库；本模板是唯一允许入库的配置。
 #
 # 纪律：
-#   * 模型标识一律在此配置，代码中严禁硬编码模型名（PLAN.md 决策 D3）。
-#   * 留空字段 = 尚未实测/尚未提供；S6 端到端阶段实测后回填，并在 PLAN.md §4 记录。
-#   * 相对路径一律相对 <repo_root> 解析，与进程 cwd 无关（PLAN.md S0 断言 4）。
-#   * 本模板不含 /snapshot 的任何字段：快照配置走 data/snapshot.json、token 走 data/snapshot_token.txt（均已 gitignored，v0.1.6 / S5.28）。
+#   * 模型标识一律在此配置，代码中严禁硬编码模型名。
+#   * 留空字段请按实际使用的服务商与模型自行填写。
+#   * 相对路径一律相对仓库根目录解析，与进程当前工作目录无关。
+#   * 本模板不含 /snapshot 的任何字段：快照配置走 data/snapshot.json、token 走 data/snapshot_token.txt（均已 gitignored）。
 # =====================================================================
 
 # ---------- 路径 ----------
@@ -41,7 +41,7 @@ models:
   main_chat_input: [image, audio] # 主模型声明的输入模态（image | audio）；空列表关闭全部直读；media.enabled=false 时无效
   main_chat_thinking_effort: low # 主对话 Thinking 档位：none（关闭思考，四层防泄露护栏整体旁路，走旧回复链路）| low | medium | high；非 none 时护栏由代码强制生效。仅作请求参数，严禁进提示词 / system_instruction；后台 Worker 始终显式关闭思考
   main_chat_web_search: false # K-06 主对话联网（仅 openai 协议生效）：true 时引擎挂 web_search function tool，由模型决定是否搜索、引擎自己执行并回灌结果——不依赖各家网关的 web_search_options / web_search_preview 等私有字段（那些在中转站可能被静默丢弃，模型会照记忆编造）。执行器读环境变量 COMPANION_SEARCH_PROVIDER=serper|tavily 与 COMPANION_SEARCH_API_KEY；未配置时如实回一句「本轮无实时数据」，绝不编造。客户端不支持工具时退回 main_chat_web_search_form 的服务端写法。按次计费；关闭态请求体与旧版逐字节一致
-  main_chat_web_search_form: web_search_options # 联网参数写法：web_search_options（默认，已实测可用）| openai_tools（tools=[{type: web_search}]，实测被 openai-relay 等中转站静默丢弃：不报错、不搜索、可能照常计费）；仅 main_chat_web_search: true 时生效
+  main_chat_web_search_form: web_search_options # 联网参数写法：web_search_options（默认，已实测可用）| openai_tools（tools=[{type: web_search}]，实测被部分中转站静默丢弃：不报错、不搜索、可能照常计费）；仅 main_chat_web_search: true 时生效
   main_chat_thinking_budget: 0 # 可选主对话思考 token 上限（0 = 使用各档默认值 low:1024 / medium:4096 / high:8192；正整数如 384 可收紧思考长度，Google 协议生效）
   main_chat_adaptive_thinking: true # 智能思考分流：主对话开启 Thinking 时，对无召回/无硬事实/无媒体的极简短寒暄回合自动降级免思考，B6 四层护栏与静态头仍保持在位
   main_chat_stream_cancel: true # OpenAI 兼容主对话在可打断回合启用流式传输，用户连发打断时立即关闭底层 HTTP 连接止损未生成的思考与输出 token
@@ -67,17 +67,12 @@ retrieval:
   anchor_threshold: 0.62        # 内存锚点意图路由触发阈值
   recall_anchor_sim_threshold: 0.45   # 回溯锚点命中后放宽的相似度门槛
   recall_anchor_top_k: 8        # 回溯锚点命中后的召回上限
-  # ---- B3.3 E 项门槛校准建议（2026-12-11 只读分布分析；模板默认值未改，实际生效值由用户在 config.yaml 决定）----
-  # 依据：快照 20261211-164127（15 条 event 记忆 / 335 条过噪音门 user 查询；Qwen/Qwen3-Embedding-0.6B）
-  #   * 常规查询 top1 cosine：p50=0.488 p75=0.549 p90=0.628；sim_threshold=0.58 时 82.7% 查询零命中
-  #   * 建议 sim_threshold: 0.52（0.58→0.52 零命中率 82.7%→63.9%，平均候选 0.23→0.57，仍在 top_k_recent=3 内；
-  #     再降到 0.50/0.48 会把「谢谢你的提醒」→拖延（0.495）这类噪声放进来；实证相关样本：跑步 0.546 /
-  #     出游计划 0.530 / 办公室位置 0.545 在 0.52 以上可召回）
-  #   * 建议 recall_anchor_sim_threshold: 0.40（锚点命中 5 条查询：0.45 时 1/5 零命中、平均候选 2.2；
-  #     0.40 时 0/5 零命中、平均候选 4.4；0.35 时平均 8.4 已溢出 recall_anchor_top_k=8）
-  #   * 建议 recall_anchor_top_k: 保持 8（0.40 门槛下中位候选 3、平均 4.4，8 足够；收紧会截断长尾）
-  #   * 附带观察：anchor_threshold=0.62 仅 1.5% 查询触发 recall 锚点（锚点分 p95=0.560），偏严，留待后续评估
-  #   * 该快照为 B3.1 之前 schema（无 channel/term 列），无 glossary 样本，glossary_fts_min_cosine 无法校准，保留默认 0.30
+  # ---- 检索门槛调优参考（通用建议；模板默认值保持保守，实际生效值由用户在 config.yaml 决定）----
+  #   * sim_threshold：默认 0.58 偏保守；使用 Qwen/Qwen3-Embedding-0.6B 时，若常规查询零命中率偏高，
+  #     可尝试下调至 0.52 左右；低于 0.50 较易引入无关噪声。
+  #   * recall_anchor_sim_threshold：默认 0.45；若回溯类查询召回偏少，可放宽至 0.40（低于 0.35 候选数易溢出）。
+  #   * recall_anchor_top_k：默认 8 通常足够；收紧会截断长尾回溯结果。
+  #   * anchor_threshold：默认 0.62 偏严格，可按实际触发率微调；glossary_fts_min_cosine 建议保留默认 0.30。
   event_neighbor_window_seconds: 1800  # event 邻域回捞时间窗（秒）
   event_neighbor_max: 2         # event 邻域回捞全局条数上限（0 = 关闭）
   event_neighbor_min_cosine: 0.35  # event 邻域回捞 cosine 下限（0 = 不设门槛）
@@ -211,12 +206,12 @@ media:
 
 # ---------- C7 记忆双轨（默认关闭；关闭态与现状逐字节一致） ----------
 # 只能写 true / false（严格布尔），其他值一律报 expected a boolean。
-# 开启前必须做的真机验证：
-#   1) 用真实 agy CLI 提纯一批同时含 hard_fact / profile / episode 的 JSON，确认成功落库；
+# 开启前建议自检：
+#   1) 用当前提纯后端（agy_cli 或 openai）提纯一批同时含 hard_fact / profile / episode 的 JSON，确认成功落库；
 #   2) 确认同一批内 glossary 与 hard_fact upsert 共存时分别落各自表、无整批拒绝；
 #   3) 确认画像日结在 03:00–05:00 窗口成功，且 memory/ 内 USER.md 有 git 备份；
 #   4) 确认 system_state 写入与过期清理正常。
-c7_enabled: false   # v8 提纯契约开关。开启后效果：启用 v8 提纯契约、硬事实与画像 delta 入队；开启前提：purify_backend.kind == "agy_cli"，否则不生效（保持关闭态行为）；默认关闭。C7 记忆双轨需要 agy CLI；纯 API Key（BYOK）环境下 C7 保持关闭
+c7_enabled: false   # v8 提纯契约开关。开启后启用 v8 三项分流（hard_fact / profile / episode）与画像 delta 入队；对 agy_cli 与 openai 两种提纯后端等价生效；默认关闭
 c7e_enabled: false  # C7e 确定性状态开关。开启后效果：启用确定性状态写入、过期清理与画像显式日结；独立于 v8，不依赖 purify_backend.kind；默认关闭
 
 # ---------- 后台槽位（G1：提纯 / 近况摘要等后台 Worker 的 OpenAI 兼容凭据） ----------
@@ -232,8 +227,8 @@ background_api:
 # ---------- Embedding 后端（G1：本地 fastembed / 远程 openai_api 双轨，默认本地 = 现状不变） ----------
 # kind: fastembed（默认，本地 CPU，模型取 models.embedding）| openai_api（远程 POST {endpoint}/embeddings）
 # 切到远程后向量维度可能变化：启动/装配时会与 system_state 中记录的 embedding_model / embedding_dim 比对，
-# 不一致必须先执行 Re-embed（独立工具：python -m app.reembed --config config.yaml，先停止使用该库的进程），严禁静默混用。
-# 注意：Re-embed 不是 CLI 斜杠命令，cli_chat 内没有 /reembed。
+# 启动前若维度不匹配必须先离线执行 Re-embed（python -m app.reembed --config config.yaml，先停止使用该库的进程），严禁静默混用。
+# 运行中终端 CLI 亦支持 /reembed [dry]（仅 CLI 可用）；若启动阶段即因维度锁被拒，请使用上述离线命令。
 embedding_backend:
   kind: fastembed              # fastembed | openai_api
   endpoint: ""                 # 远程模式必填：OpenAI 兼容 base_url（请求 {endpoint}/embeddings）

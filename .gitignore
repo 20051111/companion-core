@@ -19,6 +19,8 @@ data/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .venv/
 venv/
 
@@ -50,13 +52,20 @@ AGENTS.md
 # --- 客户端 UI 原型（复刻基准；权威副本在 companion-core-client/web/reference/preview.html） ---
 preview.html
 
-# --- 本地可编辑安装产物（客户端 venv 装引擎时生成） ---
+# --- 打包与本地可编辑安装产物 ---
+build/
+dist/
+*.egg-info/
+*.whl
 companion_core.egg-info/
+
+# --- BYOK 临时工作目录 ---
+byok_workspace/
 
 # --- 快照回拉目录（PLAN §9.7：本机只读，绝不入库） ---
 .snapshots/
 
-# --- mod 开发规范（2026-12-12 用户拍板：规范文档入库；AGENTS/MOD_SPEC/ROADMAP/README，无密钥） ---
+# --- mod 开发规范（规范文档入库：AGENTS / MOD_SPEC / MODLIST / README，无密钥） ---
 # mods/ 入库
 # 注意：上方全局 `AGENTS.md` 规则会连带忽略 mods/AGENTS.md（mod 铁律文件），此处显式豁免
 !mods/AGENTS.md

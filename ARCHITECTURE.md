@@ -1,10 +1,16 @@
-# Companion-Core 工程规约与版本路线图（AGENTS.md v2）
+# Companion-Core 架构设计与演进记录
+
+> **v0.3.1 架构演进注记（请先读）**：本文正文保留了 v0.1 → v0.3 演进期间的完整工程设计细节，以下核心变化以当前 **v0.3.1** 实装代码为准：
+> 1. **主对话 Thinking 与 B6 防泄露护栏**：主对话已从「强制关闭思考」演进为由 `models.main_chat_thinking_effort` 驱动的可控 Thinking（`none` / `low` / `medium` / `high`，配合自适应免思考降级与流式打断止损）；非 `none` 时代码强制启用四层防泄露护栏（`<bubble>` 白名单 + `|||` 回退、隔离 `reasoning_content`、`</think>` 硬截断、发送侧元叙事熔断）。后台 Worker 默认仍显式关闭思考，并新增 `background_thinking_effort` 适配拒绝关闭思考的模型。
+> 2. **Embedding 与提纯后端双轨**：本地默认 Embedding 已升级为 `Qwen/Qwen3-Embedding-0.6B`（1024 维），并新增远程 `openai_api` 双轨及维度锁 + Re-embed 工具（`app/reembed.py`）；记忆提纯、近况摘要与 C7 v8 三项分流现对 `openai`（BYOK）与 `agy_cli` 双后端等价生效。
+> 3. **桌面 / Web 前端分离**：Web / PWA 与玻璃盒前端已拆入独立闭源仓库 `companion-core-client`，本仓库仅保留纯 Python 开源引擎库（经 `app/bootstrap.py::build_runtime` 对外提供运行时装配），**不含** `web/` 与 `app/web_server.py`。
+> 4. **多模态语音与 Mod 文档**：语音解码与媒体落盘统一由 `app/media.py`（惰性加载 PyAV）与适配器承载；Mod 规划与清单已收敛至 `mods/MODLIST.md` 与 `mods/MOD_SPEC.md`。
 
 ## 1. 系统定位与核心原则
 本系统是一个**单机运行、数据主权 100% 本地化**的长期 AI 伴侣后端。核心采用**“虚拟内存换页（35k 黄金窗口 + 15k 切块归档）+ 本地向量库 + 动态系统档案 + 双流异步代谢”**的极简架构，零重型框架依赖，聚焦解决长期对话中的三大痛点：**上下文腐烂（Context Rot）、人设漂移（Persona Drift）与延迟/成本失控**。
 
 - **协议无关核心：** 所有交互收敛至单一入口 `handle_turn(text: str, media: list | None = None) -> list[str]`，终端 CLI、QQ 网关等仅作为薄适配器。**前端接入约定（v0.1.5 起）**：任何长期在线的前端（CLI / QQ 网关）一律经 `app/session.py::TurnCoordinator` 投递（`submit` → 防抖/合批/抢占 → `on_reply` / `on_error` 回调），**不得直接循环调用 `handle_turn`**（会绕开 S5.18 的合批与抢占机制）；`handle_turn` 保留为同步单轮契约（测试与一次性脚本用）。
-- **Web / PWA 前端接入约定（v0.3.1，2026-12-12 用户拍板）：** 极简聊天前端放 `web/`，由 `app/web_server.py`（FastAPI 薄适配器）静态托管；**一律经 `TurnCoordinator.submit` 投递**，**不得直接调 `handle_turn`**；所有 `/api/*` **强制鉴权**（无鉴权配置下必须拒绝启动或拒绝全部接口），默认只绑 `127.0.0.1` / tailnet，**禁止公网裸 HTTP**；HTTPS 走 **Tailscale Serve**（自用 / 演示）或 域名 + **Caddy**；玻璃盒面板的 `SOUL.md` / `USER.md` 在线编辑属**用户手写**通道，仍守「严禁 LLM 全文覆写 + 写入前在 `memory/` 内 `git commit`」。
+- **客户端接入约定（v0.3.1）：** Web / PWA 桌面客户端已拆入独立闭源仓库 `companion-core-client`，本引擎仓通过 `app/bootstrap.py::build_runtime` 提供单工作区运行时装配；前端交互一律经 `TurnCoordinator.submit` 投递，**不得直接调 `handle_turn`**；玻璃盒面板的 `SOUL.md` / `USER.md` 在线编辑属**用户手写**通道，仍守「严禁 LLM 全文覆写 + 写入前在 `memory/` 内 `git commit`」。
 - **合规接入：** 默认使用 Google AI Studio 官方 API Key + 原生 `google-genai` SDK（前期 Free Tier 调试，正式期使用 Google AI Pro 附带每月 $10 Google Cloud Billing 抵扣金升入 Paid Tier 1）。严禁使用 CLI 子进程封装或第三方 OAuth 反代。
 - **主对话协议可切（D15）：** `models.main_chat_protocol` 决定主对话走 `google`（原生 SDK，默认）还是 `openai`（任意 OpenAI 兼容 `/chat/completions` 端点：DeepSeek / OpenRouter / Ollama / vLLM / Google 自家的 OpenAI 兼容层等）。切 `openai` 时 `endpoints.gemini` 必填。此开关用于接其他 API 做对比测试；全模态直读（v0.3）仅在 `google` 协议下可用。
 - **多模态口径（v0.3，2026-12-12 用户拍板）：** 内核**自带多模态输入识别**（**图片 / 表情包 / 语音**直读，走并列方法 `chat_rich()`，`ChatClient.chat()` 签名一字不改 D14）；**视频 / 链接 / 长文档由 mod 代读**（提炼总结文本 → 挂钩 2 `<attached_file>` 注入，**主模型只用总结文本**）；**内核只输出文字**（emoji 与一切媒体输出归 mod，宿主**无默认生成后端**）。**单代码库 + capability 协商**同时支持多模态与非多模态模型，非多模态下行为与 v0.2 **逐字节一致**（见 `PLAN.md` §11）。
@@ -19,13 +25,12 @@
 | **Main Chat** | **Gemini 4 Hydrogen**（默认）或任意 OpenAI 兼容模型（`main_chat_protocol: openai`） | 同步（主对话） | `google` 协议：原生 `google-genai` SDK，`system_instruction` 独占最高权重，**关闭 Thinking** 保秒回与全模态（图/音/视频）直读；`openai` 协议：走 `OpenAICompatClient`，`reasoning_effort="none"` + `extra_body.thinking.type="disabled"` 显式关 Thinking（严格服务商可设 `models.disable_thinking_kwargs: false` 关闭这两个参数） |
 | **Fast Worker A（重文本代谢 + 近况摘要）** | 经 **agy CLI** 子进程调用（B1.6 起，用户拍板只走 agy 不做双模型回退）；模型 / effort 从 config 读：`models.fast_worker_a`（当前 `gemini-4-neon-medium`）+ `models.fast_worker_a_effort`（当前 `medium`）；命令 / 工作目录 / 超时由 `purify_backend.*` 配置 | 异步（换页 / 周期 / 空闲 6h） | `--effort` 档位由 `fast_worker_a_effort` 提供；**提纯**（15k 切块原子事实提纯、`USER.md` 周期蒸馏，`result_key="facts"`）与 **B2 近况摘要**（`result_key="digest"`，B2.1 起绑定同一通道）共用此配置；失败：提纯走 defer/drain 攒缓存，摘要单次放弃不影响主链路 |
 | **Fast Worker B（高频嗅探/灾备）** | **MiniMax-M4** | 异步每轮 / 熔断降级 | 显式关闭深度思考；负责每轮红线/黑话实时嗅探，并作为主对话 Auto-Fallback 灾备（降级时自动剥离非文本二进制流并附加文本提示） |
-| **Embedding** | **BAAI/bge-m3** | 同步检索 & 异步入库 | 本地 CPU 运行 `fastembed`（或 `sentence-transformers`），编码为 L2 归一化向量存入 SQLite |
+| **Embedding** | **`Qwen/Qwen3-Embedding-0.6B`**（默认本地）或远程 `openai_api` | 同步检索 & 异步入库 | 本地 CPU 运行 `fastembed`（v0.1 早期曾用 `BAAI/bge-m3`），或通过 `embedding_backend.kind: openai_api` 调远程 `/embeddings`，编码为 L2 归一化向量存入 SQLite（带维度锁与 `app/reembed.py` 重算工具） |
 
-### 2.1 Fast Worker A 通道选择规则（S5.23 定）
-- `config.yaml` 的 `models.fast_worker_a` **默认填 GLM-5.4**，与上表一致。
-- 若用户希望改用 `MiniMax-M4`（例如 GLM 通道不可用），必须先 `bash ~/.pi/agent/bin/probe openai-relay/MiniMax-M4` 探活：**`ALIVE` 才允许切换**；`NOKEY`（503 / No active API keys / 429 / 额度耗尽）或 `AUTH`（401 / 403）**一律不得使用，保持 GLM-5.4**；`UNSTABLE` 可间隔 30～60 秒重试至多 3 次。
-- 判定口径与全局铁律 §3.1 一致，不凭历史日志或旧会话推断。
-- 提纯质量调试期间（S5.23 配对档案落地后）换模型属于**实验变量**：同一批原料下换模型前先保留旧模型档案，便于对比。
+### 2.1 Fast Worker A 通道选择规则（历史记录）
+- `config.yaml` 的 `models.fast_worker_a` 可按实际使用的提纯后端（`openai` 或 `agy_cli`）填写；纯 API Key（BYOK）模式下留空即可自动继承主对话模型或 `background_api`。
+- 若需在多个 OpenAI 兼容模型之间切换提纯后端，应先对目标端点做最小连通性与配额核验，确认可用后再切换。
+- 提纯质量调试期间换模型属于**实验变量**：同一批原料下换模型前先保留旧模型档案，便于对比。
 
 ### 2.2 v0.3 多模态输入：依赖与豁免（2026-12-12 L1 定型，用户拍板）
 
@@ -37,7 +42,7 @@
 | **已知坑** | 段内 `file_size` **不可信**（实测 3981 vs 实际 1714 字节）→ **大小以 HTTP 响应为准**；LLBot 源码有 **SILK 检测分支**（含 QQ 特有 `0x02` 前缀）→ **不得假设格式固定** |
 | **SILK（已撤销）** | **已裁决撤销 `rsilk`**（实测无 SILK，YAGNI）：依赖与其「新增依赖」豁免一并撤销；遇到 SILK（魔数命中）**先降级为占位文本 + 短描述**，待真遇到再评估（备选记录：`rsilk` MIT + 底层 Skype BSD-3，有 cp312 wheel） |
 | **依赖豁免** | **新增依赖豁免改挂 `av`**（PyAV）；**`requirements.txt` 随 v0.3 C2b 同沙箱同步**（本轮不改，不给当前 1232 tests 基线引入未使用依赖）；本机 `.venv` / 服务器需 `uv pip install -r requirements.txt` 一次 |
-| **我们自己写** | `app/audio_voice.py`：下载 → 魔数判定 → 解码 → PCM → **纯 Python WAV 头**；单测用**固定 AMR 样本** → 断言 PCM 长度 / 采样率 + WAV 头（零网络，满足 `<verify_cmd>` 离线秒跑）；失败一律降级（主链路不炸） |
+| **音频处理实现** | 语音下载、魔数判定、PyAV 解码与时长闸门已整合入 `app/media.py` 与 `app/adapters/qq_gateway.py`；单测用固定离线样本断言解码与闸门行为（零网络），失败一律降级（主链路不炸） |
 | **音频计费与闸门** | Gemini 音频约 **32 token/秒** → 单条语音**时长闸门**（建议 ≤ 60 秒，超出只出短描述不直读）+ 体积上限；媒体 token 一律计入 35k 窗口账 |
 
 ---
@@ -52,13 +57,12 @@ companion-core/
 ├── config.example.yaml         # 唯一入库的配置模板
 ├── config.yaml                 # 本地配置（API Key、模型路由、窗口阈值与检索参数，被 .gitignore 忽略）
 ├── templates/                  # [v0.3] 脱敏人设模板：`SOUL.example.md` / `USER.example.md`（**只抽结构骨架 + 编写准则，零私人内容**；真实 `memory/SOUL.md`·`USER.md` 永不入库）
-├── web/                        # [v0.3.1] 极简聊天前端 + PWA（manifest / service worker / 语音录制 / 图片发送 / `|||` 拆条气泡 / 玻璃盒侧边栏）
 ├── config/mods/                # [v0.2/B5.1] mod 声明目录：`config/mods/<name>.yaml`（字段 enabled / module / snapshot_exclude；模板 `*.example.yaml` 入库、本地 `*.yaml` 忽略；**禁存密钥**）
 ├── modsdata/                   # [v0.2/B5.1] mod 运行态与个性化数据 `modsdata/<name>/`（主仓库忽略、**整目录进快照**；禁存密钥 / >20 MB / 白名单外扩展名）
-├── mods/                       # [v0.2/B5.1] mod 规范文档（AGENTS.md / MOD_SPEC.md / ROADMAP.md / README.md）与后续 mod 代码 `mods/<name>/`（宿主加载边界：module 解析后必须落在该目录内）
+├── mods/                       # [v0.2/B5.1] mod 规范文档（AGENTS.md / MOD_SPEC.md / MODLIST.md / README.md）与内置 mod 代码 `mods/<name>/`（宿主加载边界：module 解析后必须落在该目录内）
 ├── memory/                     # 【v0.2 独立 Git 仓库】程序自动修改前强制 git commit，随时可回滚
 │   ├── SOUL.md                 # 四段式 XML 人设（去虚构身份、4 条正向规则、8 组回归 <examples>）
-│   ├── USER.md                 # <user_profile> 极简常驻画像（含真实坐标示例地区，已移除静态词典）
+│   ├── USER.md                 # <user_profile> 极简常驻画像（含 <地区/城市>，已移除静态词典）
 │   ├── session_summaries.jsonl # [v0.2/S7a] 短期跨会话衔接：连续 6h 无新消息时由后台线程写一条短摘要，滚动保留最近 3 条（**日结已下沉 mod `sleep-consolidation`**）
 │   ├── media/                  # [v0.1.5+ / v0.3+] 统一媒体与文件库（原件落盘按日期/哈希归档，raw_logs 仅存路径，禁存 Base64 与全文）
 │   └── raw_logs.jsonl          # 全量原始对话流水账（只增不改，带自增 msg_id、时间戳与 media_refs）
@@ -80,13 +84,12 @@ companion-core/
     ├── qq_bot.py               # [v0.1.5] QQ 网关入口：load_config → build_core → QQGateway.run()（复用 cli_chat 装配）
     ├── commands.py             # [v0.1.6/S5.28] 指令注册表 CommandSpec / CommandRegistry（前端无关；CLI 与 QQ 共用；QQ 侧从此冻结，新指令只注册不改网关）
     ├── snapshot.py             # [v0.1.6/S5.28] 快照器：内核白名单只读采集 + sqlite3 backup 一致性导出 + manifest + 密钥扫描 + GIT_ASKPASS 推送私有仓库 + 文本/db 分级滚动 + config/·modsdata/ 整目录同步
-    ├── web_server.py           # [v0.3.1] FastAPI 薄适配器：静态托管 `web/` + `/api/*`（经 TurnCoordinator；强制鉴权；只绑 tailnet/127.0.0.1）；**不承载任何设备感知 / 操控能力**
+    ├── bootstrap.py            # [v0.3.1] 单工作区运行时统一装配入口（build_runtime），供独立桌面客户端 companion-core-client 嵌入调用
     ├── async_worker.py         # [v0.2] 异步代谢、红线拦截与 Git 自动提交
-    ├── mod_host.py             # [v0.2/B5.1 骨架 + B5.2 接线] mod 宿主：声明加载 + 挂钩 3 只读数据口 / 4 自有存储 / 7 统一失败隔离 + 第 9 挂钩 `BackendRegistry`（B5.1）；挂钩 1/2/5/6/8 分发 + capability 预留口（`capabilities()` / `has()` 恒空，B5.2）；总开关 `mod_host.enabled` 默认 false（不读声明、不 import 任何 mod 代码）；**B5.3 起 CLI 与 QQ 两个入口均已接线**
+    ├── mod_host.py             # [v0.2/B5.1 骨架 + B5.2 接线] mod 宿主：声明加载 + 12 挂钩分发 + 失败隔离 + capability 协商；总开关 `mod_host.enabled` 默认 false（不读声明、不 import 任何 mod 代码）；CLI 与 QQ 双入口均已接线
     ├── session_digest.py       # [v0.2/S7] 日结会话摘要与情绪残余（Mood Momentum）结算
     ├── capabilities.py         # [v0.3/C0 已落地 d2c73e6] 能力协商：5 个 capability 常量 + `negotiate()` 交集协商（未知名丢弃）+ `declared_capabilities(cfg)` 纯函数；零 import 项目模块
-    ├── media.py                # [v0.3/C1] 统一媒体库（落盘去重 sha256 / MIME 嗅探 / 大小类型闸门 / `memory/media/index.jsonl`）
-    ├── audio_voice.py           # [v0.3/C2b] QQ 语音：`record.url` 下载 → **魔数判定** → 解码（PyAV 待拍板）→ PCM → WAV；**rkey 绝不写进 media_refs**；未知格式 / 失败一律降级
+    ├── media.py                # [v0.3/C1] 统一媒体库（落盘去重 sha256 / MIME 嗅探 / PyAV 语音解码与时长闸门 / 大小类型闸门 / `memory/media/index.jsonl`）
     ├── vendor/silk/            # ~~[v0.3/C2b]~~ **已取消**：实测语音原件为 **AMR**（非 SILK），且 vendored 方案因编译链问题不采用
     ├── heartbeat.py            # ~~[v0.4/S10]~~ **已下沉 mod `heartbeat-mind`，内核不实现**
     ├── signals/                # ~~[v0.4/S10]~~ **已下沉 mod `ambient-context`（本地暗线）/ `web-surfer`（RSS·音乐），内核不实现**
@@ -109,7 +112,7 @@ companion-core/
 
 **推理闸门（挂钩 8）语义**：**消息落盘、回复挂起** —— 判定点插在「user 行已落盘之后、调主模型之前」；拦截时 user 行照常写入 `raw_logs.jsonl`（只增不改 + 消息不丢），不检索 / 不拼 prompt / 不调主模型 / 不写 assistant 行 / 不推气泡（用户侧 = 已读不回）；`pending_inbox` **只记未回复水位**（内存队列 + `system_state` 键，重启可从 `raw_logs` 重建，不另存正文、不写 `memory/`）；放行后由下一条新消息**搭便车**并进同一轮（走 `prepare / generate / commit`，绝不重复 append user 行）；管理员斜杠命令、B4.2 fallback、B4 后台代谢**均不受闸门影响**；无 mod / `enabled=false` / mod 异常 → **一律放行（fail-open）**。
 
-**【历史记录 · 下文提到的 `heartbeat_mind` / `human_state` / `ambient_context` / `mood_state` 四个初代 mod 已于 2026-12-14 删除，仓库中不再存在，代码仅可从 Git 历史追溯；宿主接口本身仍然有效】** **宿主后台模型口 + mod 参数外置（已完成 `7cc0817`，2026-12-12；规格 `PLAN.md` §11.10.2）**：① **`ModHost.background_client(name, *, json_schema, result_key, tail)`** —— 按 mod 声明的 schema **现造** `AgyCliClient`（复用 `purify_backend` + `fast_worker_a`，与 `session_digest.build_digest_client` 同构），`_load()` 后经 mod 可选的 `bind_background_client(client)` 注入（走 `call()` 隔离）；关闭态 / 配置不全 → `None` + 限频 WARNING；**`app/**` 仅 `mod_host.py` 净增 42 行**。**动机**：宿主对 mod 的调用全部无参，mod 此前拿不到任何 `ChatClient`。② **首个消费者 `heartbeat_mind` 重做**：定时把「未完话题 / 时间提及 / 本地时刻 / 互动轮廓 / 已搁置方向」喂给后台模型，一次产出 ≥ 5 条 `{direction, text, score, reason, anchor_msg_id}`；**mod 只做纯规则放行**（`score >= send_threshold`(7) 的最高分者出站，受 6h 限频），未达线点子留池、下次把方向回喂模型换方向；提示词含打分锚定（10/7/5/3/1）与「大多数点子应 3–5 分，≥7 须指出真实由头」压高分倾向；无模型 → 零出站。③ **四 mod 参数外置** `modsdata/<name>/params.yaml`（首次启动生成带注释模板；未知键忽略、类型错回退、import 时零 IO）；坐标默认**示例城市 39.90/116.40**，作息默认**0–8 点**。`<verify_cmd>` **1709 passed / 0 skipped**。
+**【历史记录 · 下文提到的 `heartbeat_mind` / `human_state` / `ambient_context` / `mood_state` 四个初代 mod 已于 2026-12-14 删除，仓库中不再存在，代码仅可从 Git 历史追溯；宿主接口本身仍然有效】** **宿主后台模型口 + mod 参数外置（已完成 `7cc0817`，2026-12-12；规格 `PLAN.md` §11.10.2）**：① **`ModHost.background_client(name, *, json_schema, result_key, tail)`** —— 按 mod 声明的 schema **现造** `AgyCliClient`（复用 `purify_backend` + `fast_worker_a`，与 `session_digest.build_digest_client` 同构），`_load()` 后经 mod 可选的 `bind_background_client(client)` 注入（走 `call()` 隔离）；关闭态 / 配置不全 → `None` + 限频 WARNING；**`app/**` 仅 `mod_host.py` 净增 42 行**。**动机**：宿主对 mod 的调用全部无参，mod 此前拿不到任何 `ChatClient`。② **首个消费者 `heartbeat_mind` 重做**：定时把「未完话题 / 时间提及 / 本地时刻 / 互动轮廓 / 已搁置方向」喂给后台模型，一次产出 ≥ 5 条 `{direction, text, score, reason, anchor_msg_id}`；**mod 只做纯规则放行**（`score >= send_threshold`(7) 的最高分者出站，受 6h 限频），未达线点子留池、下次把方向回喂模型换方向；提示词含打分锚定（10/7/5/3/1）与「大多数点子应 3–5 分，≥7 须指出真实由头」压高分倾向；无模型 → 零出站。③ **四 mod 参数外置** `modsdata/<name>/params.yaml`（首次启动生成带注释模板；未知键忽略、类型错回退、import 时零 IO）；坐标与作息区间均由配置外置，默认作息 **0–8 点**。`<verify_cmd>` **1709 passed / 0 skipped**。
 
 **v0.3 C0 双版本地基（已完成 `d2c73e6`，2026-12-12；规格 `PLAN.md` §11.13）**：
 
@@ -151,7 +154,7 @@ companion-core/
 ```xml
 <user_profile>
 <name>你的名字</name>
-<location>示例地区</location>
+<location>&lt;地区/城市&gt;</location>
 <background>学业/长期背景</background>
 <schedule>作息特征</schedule>
 <interests>日常爱好（不硬编码具体私有项目词条）</interests>
@@ -282,7 +285,7 @@ CREATE TABLE memories (
 
 ## 8. 分阶段工程路线图（v0.1 → v0.4；**v0.5 已作废并入 v0.4**）
 
-> **当前：v0.1.6（2026-12-09）。** v0.1 / v0.1.5 / v0.1.6 全部里程碑已勾选；v0.2 待排期。
+> **当前版本：v0.3.1。** v0.1 ～ v0.3.1 核心里程碑均已落地；下方各节保留演进期规划与验收记录。
 
 ### v0.1：伪无限上下文底座 + CLI 稳定化（S0–S5.21 → S6）
 - **已完成（S0–S5.20）：** `handle_turn` + `35k/15k` 换页 + GLM-5.4 提纯 + 三层漏斗检索 + XML 缓存锁死拼装 + 动态防抖/抢占协调层（`TurnCoordinator`）+ 终端原子输出与本地斜杠命令（`/stats`、`/evict`、`/search`、`/prompt`、`/history`）。
@@ -298,7 +301,7 @@ CREATE TABLE memories (
 
 ### v0.1.6：收尾加固与记忆快照（S5.27 / S5.28，2026-12-09）
 - **定位：** v0.1 的最后一次收尾。两条补丁 + 一项新能力，之后进入 v0.2 记忆管线升级。
-- **S5.27（提纯契约加固）：** `fast_worker_a` 经同原料 A/B 实测定为 `openai-relay/glm-5.4`（覆盖度与稳定性均优于 relay `gpt-6.2-sol`，后者稳定丢失专业背景 / 长期计划 / 双方约定）；针对其「把 assistant 言行当用户事实入库」的硬伤，`PURIFY_INSTRUCTION` 升 v5（禁记 assistant 言行 + 「双方约定」不得弱化为「用户希望」）并加确定性正则 R1a/R1b 校验（助手词必须在句首或分句开头，以区分主宾语；主语是用户的「向 AI 承诺」「希望助手提醒」等放行），命中即走既有 `purify_failed` 路径（不入库、游标不推进）。
+- **S5.27（提纯契约加固）：** `fast_worker_a` 经同原料 A/B 实测选用 `GLM-5.4`（覆盖度与稳定性均优于同期对照模型，后者稳定丢失专业背景 / 长期计划 / 双方约定）；针对其「把 assistant 言行当用户事实入库」的硬伤，`PURIFY_INSTRUCTION` 升 v5（禁记 assistant 言行 + 「双方约定」不得弱化为「用户希望」）并加确定性正则 R1a/R1b 校验（助手词必须在句首或分句开头，以区分主宾语；主语是用户的「向 AI 承诺」「希望助手提醒」等放行），命中即走既有 `purify_failed` 路径（不入库、游标不推进）。
 - **S5.28（`/snapshot` 快照推送）：** `app/commands.py` 指令注册表 + `app/snapshot.py` 快照器 + CLI/QQ 双入口。管理员在对话里敲 `/snapshot` 即把 `persona/`（SOUL/USER）、`logs/raw_logs.jsonl`、`archive/*.json`、`db/episodic.sqlite`（**`sqlite3` backup 一致性导出**，线上 WAL 模式禁止直接拷贝）、`media-manifest.json`（不含原件）与 `config/`·`modsdata/` 整目录推送到 GitHub **私有**仓库；`/snapshot dry` 只导出不推。**三道安全网**：密钥扫描命中即整次中止（真密钥前缀 + 「密钥字段名 = 24+ 位值」；裸 UUID/sha256 不拦）、扩展名白名单、单文件 20 MB 上限。凭据走 `GIT_ASKPASS`（token 经环境变量进 askpass 脚本，**永不进命令行 / 日志 / manifest**），`credential.helper=` 置空不回退凭据管理器。零 `config.yaml` 新字段（配置走 `data/snapshot.json`，token 走 `data/snapshot_token.txt`，均 gitignored）。**QQ 网关从此冻结**：`_handle_command` 仅链尾查扩展表，新指令只注册不改网关。
 - **服务器同步（待用户）：** `git pull` + 重启 → 放 `data/snapshot.json` 与 `data/snapshot_token.txt` → QQ 发 `/snapshot dry` → `/snapshot`。
 
@@ -315,7 +318,7 @@ CREATE TABLE memories (
 - **原 v0.3 的 S9 睡眠状态机 / S7b 日结 / `<mood_momentum>` 已下沉 mod**（`human-state` / `sleep-consolidation` / `mood-state`），不再是内核 Stage。
 
 ### v0.4：真实信号流（mod）+ MCP 工具沙箱（内核）（**2026-12-12 用户拍板；完整规格见 `PLAN.md` §12**）
-- **mod 侧（真实信号替代假事件池）**：`web-surfer`（真实 RSS 文章 + 独立音乐库）、`ambient-context`（示例地区实时天气 / 跑步导出 / PC 深夜活跃暗线，低侵入注入）、`heartbeat-mind`（主动唤醒）；依赖宿主挂钩 2 / 5 / 6 + 网络出口白名单。
+- **mod 侧（真实信号替代假事件池）**：`web-surfer`（真实 RSS 文章 + 独立音乐库）、`ambient-context`（<地区/城市> 实时天气 / 跑步导出 / PC 深夜活跃暗线，低侵入注入）、`heartbeat-mind`（主动唤醒）；依赖宿主挂钩 2 / 5 / 6 + 网络出口白名单。
 - **内核侧：MCP 工具沙箱**（**原 v0.5 提前并入**）：轻量级无头 Docker 沙箱 + MCP 协议挂载 `bash`、`filesystem`、`Playwright`。**归内核的理由**：沉浸式体验 = 工具由**模型自己**判断要不要调；且要改主链路调用参数、工具 schema 进上下文（`mods/AGENTS.md` §1 五问第 1 / 3 条 → 不能做 mod）。
 - **MCP 五口径**：① 工具 schema 挂请求 `tools` 字段、**绝不进 `system_instruction`**；② 日常闲聊**零工具**，仅显式触发 / 巡检唤醒，**默认关闭**；③ Docker 沙箱 + 权限 deny 列表 + 工具白名单；④ `max_tool_rounds` 上限 + 单工具超时 + **失败降级回纯文本**；⑤ **工具调用不进 `raw_logs.jsonl` 正文**（防撑爆 35k 窗口与污染提纯）。
 
@@ -325,11 +328,9 @@ CREATE TABLE memories (
 - **C2c OpenAI 兼容多模态（2026-12-12 L1 自决；C0 后收窄）**：`OpenAICompatClient.chat_rich()` **已在 C0 落地**（`d2c73e6`，图片走**请求体内** data URI，仅内存、绝不落 `raw_logs` / `media_refs` / `memory/`）；**C2c 剩余** = 协调器 / `core._rich_request` 的 OpenAI 侧置位接线 + `main_chat_protocol: openai` 下的能力声明核对 + C5 素材准备；仍**不并入 C2a**，C5 排在 C2c 之后，不阻断 v0.3 收口。
 - **C5 多模态实测对比（非内核施工）**：国产（MiniMax-M4 / GLM-5.4）vs 海外（Gemini 4 Hydrogen），图片 / 语音 / 图文混合 × 3 档难度；国产侧需 `chat_rich()` 的 OpenAI 兼容形态（**请求体内 data URI 仅内存，绝不落 `raw_logs` / `media_refs` / `memory/`**）；结论回填 `PLAN.md` §4，**不作为 v0.3 阻断项**。
 
-### v0.3.1：极简 Web / PWA 客户端与 HTTPS 部署（**2026-12-12 用户拍板；规格见 `PLAN.md` §13**）
-- **前端交互壳**：`web/`（PWA「添加到主屏幕」全屏）+ `app/web_server.py`（FastAPI 静态托管 + `/api/*`，经 `TurnCoordinator`）；承接**语音录制**（MediaRecorder → 服务端转 WAV 走 C2b 链路）、**图片发送**、**`|||` 拆条气泡**。
-- **玻璃盒面板**：记忆库检索展示（双通道 + 分数 + `channel` 标签）、`SOUL.md` / `USER.md` 在线查看编辑（**用户手写通道**，写入前 `memory/` 内 `git commit`）、Mod 状态开关。
-- **零成本 HTTPS**：自用 / 演示 = **Tailscale Serve**；公网域名 = **Caddy**。**强制鉴权 + 默认只绑 tailnet / `127.0.0.1`；无鉴权不得上线**。
-- **依赖豁免**：`fastapi` / `uvicorn`（+ `python-multipart`）须 L1 豁免，与代码同沙箱同步 `requirements.txt`。
+### v0.3.1：独立桌面客户端拆分与引擎库化（已演进落地）
+- **仓际拆分**：Web / PWA 与玻璃盒客户端已拆入独立闭源仓库 `companion-core-client`（本仓不含 `web/` 与 `app/web_server.py`），本仓作为开源引擎库（AGPL-3.0）经 `app/bootstrap.py::build_runtime` 提供统一运行时装配。
+- **BYOK 与双轨升级**：新增 1-Key BYOK 最小配置模板 `config.byok.example.yaml`、远程 `openai_api` Embedding 双轨与维度锁 / `app/reembed.py`、可控 Thinking + B6 四层防泄露护栏、K-06 工具调用式联网与 C7 v8 双后端等价支持。
 
 ### v0.3.2：本地一键桌面包（**2026-12-12 用户拍板；规格见 `PLAN.md` §15.1**）
 - 复用 v0.3.1 `web/` 前端 + **Tauri 2.0 + Sidecar** 打包 Python 后端，双击即用；**BYOK**（密钥落本地用户配置，**不入库 / 不进安装包 / 不进快照**）；零服务器成本验证付费意愿。

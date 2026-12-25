@@ -1,7 +1,7 @@
 # Companion-Core: memory/ as its own Git repository + hourly auto-commit.
 #   -Init : create memory/.git if missing (identity CompanionBot), first commit, register hourly task
 #   (no args): one commit if anything changed; silently exit 0 when clean
-# The main repository ignores memory/ entirely (AGENTS.md §2), so this never touches main history.
+# The main repository ignores memory/ entirely (AGENTS.md section 2), so this never touches main history.
 param(
     [switch]$Init
 )
